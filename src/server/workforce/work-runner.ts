@@ -5,7 +5,7 @@ import { runSocialPerformanceReviewJob } from "@/server/workforce/social-review"
 import { runReceivablesReviewJob } from "@/server/workforce/receivables-review";
 import { runReputationReviewJob } from "@/server/workforce/reputation-review";
 import crypto from "node:crypto";
-import { withSystem, withUser, type Queryable } from "@/server/db";
+import { withSystem, withUser } from "@/server/db";
 import { jobBlockCode, jobGate } from "@/server/automation/job-gate";
 import {
   appendWorkEvent,
@@ -99,18 +99,6 @@ async function requesterGate(job: WorkJobRow): Promise<RequesterGateResult> {
     detail: "The requester no longer has the permissions required for this employee work. Nothing was executed.",
   };
 }
-/**
- * What a capability's own record says when its job was blocked by a pause before it ran. A lead research request that stayed "queued" for a job that will not run would look busy for
- * ever, so it goes back to "waiting for the agent" with the reason, which is the state the person can retry from.
- */
-const BLOCKED_HOOKS: Record<string, (db: Queryable, job: WorkJobRow, detail: string) => Promise<void>> = {
-  lead_research: async (db, job, detail) => {
-    await db.query(
-      "update lead_research_requests set status = 'waiting_for_agent', failure_reason = $3 where org_id = $1 and work_job_id = $2 and status = 'queued'",
-      [job.org_id, job.id, detail.slice(0, 500)],
-    );
-  },
-};
 
 function workerId() {
   return `worker-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
@@ -159,7 +147,7 @@ export async function runWorkJob(jobId: string): Promise<boolean> {
     const gate = await withSystem((db) => jobGate(db, { orgId: claimed.org_id, agentId: claimed.agent_instance_id }));
     if (!gate.allowed) {
       await withSystem(async (db) => {
-        const finished = await finishWorkJob(db, {
+        await finishWorkJob(db, {
           jobId: claimed.id,
           orgId: claimed.org_id,
           workerId: id,
@@ -174,7 +162,6 @@ export async function runWorkJob(jobId: string): Promise<boolean> {
             data: { reason: gate.reason },
           },
         });
-        if (finished) await BLOCKED_HOOKS[claimed.capability]?.(db, claimed, gate.detail);
       });
       return true;
     }
@@ -188,7 +175,7 @@ export async function runWorkJob(jobId: string): Promise<boolean> {
         jobId: claimed.id, role: abilities.roleKey, reason: `${abilities.reason}: ${abilities.abilities.join(", ")}`,
       });
       await withSystem(async (db) => {
-        const finished = await finishWorkJob(db, {
+        await finishWorkJob(db, {
           jobId: claimed.id,
           orgId: claimed.org_id,
           workerId: id,
@@ -203,7 +190,6 @@ export async function runWorkJob(jobId: string): Promise<boolean> {
             data: { reason: abilities.reason, abilities: abilities.abilities },
           },
         });
-        if (finished) await BLOCKED_HOOKS[claimed.capability]?.(db, claimed, abilities.message);
       });
       return true;
     }

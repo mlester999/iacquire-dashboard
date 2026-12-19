@@ -1,13 +1,14 @@
 import "server-only";
-import { withSystem, withUser } from "@/server/db";
+import { withSystem, withUser, type Queryable } from "@/server/db";
 import { AppError } from "@/server/errors";
 import { recordAudit } from "@/server/audit";
 import { canChat, type WorkforceRoleKey, type AgentStatus } from "@/lib/agents";
-import { capabilityDefinition, type CapabilityKey } from "@/lib/workforce-capabilities";
+import { capabilityDefinition } from "@/lib/workforce-capabilities";
 import { TRIGGER_EVENT_CAPABILITIES } from "@/lib/workforce-triggers";
 import { jobGate } from "@/server/automation/job-gate";
 import { appendWorkEvent, createWorkJob } from "@/server/workforce/jobs";
 import { kickWorkJob } from "@/server/workforce/work-kick";
+import { resolveActorAgent } from "@/server/workforce/partner-runtime";
 import type { OrgContext } from "@/server/tenancy/context";
 
 /**
@@ -35,25 +36,20 @@ export interface TriggerView {
   operatorEnabled: boolean;
 }
 
-type AgentRow = { id: string; role_key: WorkforceRoleKey; display_name: string; enabled: boolean; status: string; active_config_version_id: string | null };
-
-async function resolveAgent(ctx: OrgContext, role: WorkforceRoleKey, capability: CapabilityKey): Promise<AgentRow> {
+function assertTriggerAccess(ctx: OrgContext, eventType: string, capability: string) {
+  if (!ctx.can("agents.use")) throw new AppError("forbidden", "Your role can't start AI work.");
   const definition = capabilityDefinition(capability);
-  if (!definition || !definition.allowedRoles.includes(role) || definition.risk !== "read_only") {
-    throw new AppError("invalid_input", "That capability cannot be used by an event trigger.");
+  if (!definition || definition.risk !== "read_only" || TRIGGER_EVENT_CAPABILITIES[eventType] !== definition.key) {
+    throw new AppError("invalid_input", "That event type is not reviewed for an AI trigger.");
   }
-  const agent = await withSystem(async (db) => {
-    const { rows } = await db.query<AgentRow>(
-      "select id, role_key, display_name, enabled, status, active_config_version_id from agent_instances where org_id = $1 and role_key = $2",
-      [ctx.org.orgId, role],
-    );
-    return rows[0] ?? null;
-  });
-  if (!agent) throw new AppError("not_found", "AI runtime not found.");
-  if (!agent.enabled) throw new AppError("agent_unavailable", "The AI runtime is paused.");
-  if (!agent.active_config_version_id) throw new AppError("agent_unavailable", "The AI runtime needs an applied configuration.");
-  if (!canChat(agent.status as AgentStatus)) throw new AppError("agent_unavailable", "The AI runtime is unavailable for triggered work yet.");
-  return agent;
+  if (!ctx.can(definition.requiredPermission)) throw new AppError("forbidden", "Your role can't run this review.");
+  return definition;
+}
+
+// The database key is per agent. Serialize saves and resumes with one another and with
+// runtime migration, including when there is no trigger row yet to lock.
+async function lockTriggerConfiguration(db: Queryable, orgId: string) {
+  await db.query("select id from organizations where id = $1 for no key update", [orgId]);
 }
 
 export async function listTriggers(ctx: OrgContext): Promise<TriggerView[]> {
@@ -87,15 +83,23 @@ export async function listTriggers(ctx: OrgContext): Promise<TriggerView[]> {
 
 export async function saveTrigger(ctx: OrgContext, input: { eventType: string; enabled: boolean }): Promise<{ id: string; enabled: boolean }> {
   if (!ctx.can("agents.configure")) throw new AppError("forbidden", "Only owners and admins can manage AI triggers.");
-  if (!ctx.can("agents.use")) throw new AppError("forbidden", "Your role can't start AI work.");
   const capability = TRIGGER_EVENT_CAPABILITIES[input.eventType];
-  if (!capability) throw new AppError("invalid_input", "That event type is not reviewed for an AI trigger.");
-  const definition = capabilityDefinition(capability);
-  const role = definition?.allowedRoles[0];
-  if (!definition || !role) throw new AppError("invalid_input", "That capability has no eligible employee role.");
-  if (!ctx.can(definition.requiredPermission)) throw new AppError("forbidden", "Your role can't run this review.");
-  const agent = await resolveAgent(ctx, role, capability);
+  const definition = assertTriggerAccess(ctx, input.eventType, capability);
   const saved = await withSystem(async (db) => {
+    await lockTriggerConfiguration(db, ctx.org.orgId);
+    const agent = await resolveActorAgent(db, ctx.org.orgId, definition.allowedRoles[0]);
+    if (!agent || !definition.allowedRoles.includes(agent.roleKey)) throw new AppError("not_found", "AI runtime not found.");
+    const existing = await db.query(
+      `select id from ai_work_triggers where org_id = $1 and event_type = $2
+         and (agent_instance_id <> $3 or capability <> $4) limit 1`,
+      [ctx.org.orgId, input.eventType, agent.agentId, capability],
+    );
+    if (existing.rows.length) {
+      throw new AppError("conflict", "This event already has a trigger on another AI profile. Manage the existing trigger before creating a new one.");
+    }
+    if (!agent.enabled) throw new AppError("agent_unavailable", "The AI runtime is paused.");
+    if (!agent.activeConfigVersionId) throw new AppError("agent_unavailable", "The AI runtime needs an applied configuration.");
+    if (!canChat(agent.status as AgentStatus)) throw new AppError("agent_unavailable", "The AI runtime is unavailable for triggered work yet.");
     const current = await db.query<{ id: string }>("select coalesce(max(id),0)::bigint as id from crm_events where org_id = $1", [ctx.org.orgId]);
     const latestEventId = Number(current.rows[0]?.id ?? 0);
     const { rows } = await db.query<{ id: string; enabled: boolean }>(
@@ -106,7 +110,7 @@ export async function saveTrigger(ctx: OrgContext, input: { eventType: string; e
          last_event_id = case when excluded.enabled then excluded.last_event_id else ai_work_triggers.last_event_id end,
          updated_at = now()
        returning id, enabled`,
-      [ctx.org.orgId, agent.id, ctx.user.id, capability, input.eventType, Boolean(input.enabled), latestEventId],
+      [ctx.org.orgId, agent.agentId, ctx.user.id, capability, input.eventType, Boolean(input.enabled), latestEventId],
     );
     await recordAudit({
       orgId: ctx.org.orgId,
@@ -126,6 +130,20 @@ export async function saveTrigger(ctx: OrgContext, input: { eventType: string; e
 export async function setTriggerEnabled(ctx: OrgContext, triggerId: string, enabled: boolean): Promise<void> {
   if (!ctx.can("agents.configure")) throw new AppError("forbidden", "Only owners and admins can manage AI triggers.");
   await withSystem(async (db) => {
+    if (enabled) {
+      await lockTriggerConfiguration(db, ctx.org.orgId);
+      const { rows } = await db.query<{ event_type: string; capability: string; another_enabled: boolean }>(
+        `select t.event_type, t.capability, exists (
+           select 1 from ai_work_triggers other
+            where other.org_id = t.org_id and other.event_type = t.event_type and other.id <> t.id and other.enabled
+         ) as another_enabled
+         from ai_work_triggers t where t.id = $1 and t.org_id = $2 for update of t`,
+        [triggerId, ctx.org.orgId],
+      );
+      if (!rows[0]) throw new AppError("not_found", "Trigger not found.");
+      assertTriggerAccess(ctx, rows[0].event_type, rows[0].capability);
+      if (rows[0].another_enabled) throw new AppError("conflict", "Pause the other trigger for this event before enabling this one.");
+    }
     const latest = await db.query<{ id: string }>("select coalesce(max(id),0)::bigint as id from crm_events where org_id = $1", [ctx.org.orgId]);
     const { rowCount } = await db.query(
       `update ai_work_triggers
@@ -184,6 +202,11 @@ export async function runDueTriggers(options: { limit?: number } = {}): Promise<
             order by e.id asc limit 1
          ) e on true
         where t.enabled
+          -- Leave ambiguous pre-existing assignments untouched until an owner chooses one.
+          and not exists (
+            select 1 from ai_work_triggers other
+             where other.org_id = t.org_id and other.event_type = t.event_type and other.id <> t.id and other.enabled
+          )
         order by e.id asc
         for update of t skip locked
         limit $1`,

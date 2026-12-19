@@ -329,6 +329,7 @@ export async function setScheduleEnabledInTransaction(
   if (!ctx.can("agents.configure")) throw new AppError("forbidden", "Only owners and admins can manage AI schedules.");
   const { rows } = await db.query<{
     id: string;
+    capability: string;
     cadence: string;
     interval_minutes: number;
     timezone: string;
@@ -336,7 +337,7 @@ export async function setScheduleEnabledInTransaction(
     enabled: boolean;
     updated_at: string;
   }>(
-    `select id, cadence, interval_minutes, timezone, recurrence_rule, enabled, updated_at::text as updated_at
+    `select id, capability, cadence, interval_minutes, timezone, recurrence_rule, enabled, updated_at::text as updated_at
        from ai_work_schedules where id = $1 and org_id = $2 for update`,
     [scheduleId, ctx.org.orgId],
   );
@@ -347,6 +348,10 @@ export async function setScheduleEnabledInTransaction(
   }
   let nextRunAt = new Date();
   if (enabled) {
+    const definition = assertSchedulableCapability(schedule.capability);
+    if (!ctx.can("agents.use") || !ctx.can(definition.requiredPermission)) {
+      throw new AppError("forbidden", "Your role can't run this work.");
+    }
     const rule = validateWorkforceScheduleRule(schedule.recurrence_rule);
     if (schedule.recurrence_rule !== null && schedule.recurrence_rule !== undefined && !rule) {
       throw new AppError("invalid_input", "This saved recurrence needs correction before it can be enabled.");

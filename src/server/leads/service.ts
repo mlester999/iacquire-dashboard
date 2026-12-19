@@ -220,9 +220,19 @@ export async function retryResearchRequest(ctx: OrgContext, requestId: string) {
     const request = rows[0];
     if (!request) throw new AppError("not_found", "Request not found.");
     if (!["waiting_for_agent", "failed", "cancelled"].includes(request.status)) throw new AppError("conflict", "This request is already running or finished.");
+    if (request.work_job_id) {
+      // The Work Board and worker lock the job before touching its linked research request.
+      const job = await db.query(
+        "select id from ai_work_jobs where id = $1 and org_id = $2 and capability = 'lead_research' for update",
+        [request.work_job_id, ctx.org.orgId],
+      );
+      if (!job.rows.length) throw new AppError("conflict", "The associated work job is no longer eligible to retry.");
+    }
     const { rows: updated } = await db.query(
-      "update lead_research_requests set status = 'queued', agent_role = $3, failure_reason = null, completed_at = null where id = $1 and org_id = $2 and status in ('waiting_for_agent', 'failed', 'cancelled') returning id",
-      [requestId, ctx.org.orgId, agentRole],
+      `update lead_research_requests set status = 'queued', agent_role = $3, failure_reason = null, completed_at = null
+        where id = $1 and org_id = $2 and work_job_id is not distinct from $4::uuid
+          and status in ('waiting_for_agent', 'failed', 'cancelled') returning id`,
+      [requestId, ctx.org.orgId, agentRole, request.work_job_id],
     );
     if (!updated.length) throw new AppError("conflict", "This request is already running or finished.");
     if (request.work_job_id) {
@@ -556,14 +566,14 @@ export async function requestCrmImport(ctx: OrgContext, leadIds: string[]) {
     const { rows: partnerRows } = await db.query<{ agent_id: string; conversation_id: string }>(
       `select a.id as agent_id, c.id as conversation_id
          from ai_growth_partners p
-         join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id and a.role_key = 'growth_partner' and a.enabled
+         join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id and a.role_key = 'growth_partner' and a.enabled and a.mode <> 'paused'
          join chat_conversations c on c.growth_partner_id = p.id and c.agent_instance_id = a.id and c.org_id = p.org_id and c.deleted_at is null
         where p.org_id = $1 and p.status <> 'paused'
         limit 1`,
       [ctx.org.orgId],
     );
     const partner = partnerRows[0];
-    if (!partner) throw new AppError("conflict", "Set up the AI Growth Partner's permanent conversation before requesting a CRM import.");
+    if (!partner) throw new AppError("conflict", "Set up or resume the AI Growth Partner and its permanent conversation before requesting a CRM import.");
 
     const leadIdList = rows.map((row) => row.id).sort();
     const serializedIds = JSON.stringify(leadIdList);

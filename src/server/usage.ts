@@ -79,8 +79,8 @@ export function customerReplyCapReached(summary: UsageSummary): boolean {
 }
 
 /** Throws when a hard limit would be exceeded. Called before any costly operation starts. */
-export async function assertWithinLimits(orgId: string, kind: "agent_message" | "lead_research" | "help_request") {
-  const summary = await withSystem((db) => usageSummary(db, orgId));
+export async function assertWithinLimits(orgId: string, kind: "agent_message" | "lead_research" | "help_request", db?: Queryable) {
+  const summary = db ? await usageSummary(db, orgId) : await withSystem((tx) => usageSummary(tx, orgId));
   const { limits } = summary;
   const checks: Array<[boolean, string]> = [
     [kind === "agent_message" && summary.agentMessages >= limits.monthly_agent_messages, "Your workspace has reached its monthly AI message limit."],

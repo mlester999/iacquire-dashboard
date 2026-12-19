@@ -1,6 +1,7 @@
 import "server-only";
 import { withSystem, withUser, type Queryable } from "@/server/db";
 import { AppError } from "@/server/errors";
+import { assertWithinLimits } from "@/server/usage";
 import type { OrgContext } from "@/server/tenancy/context";
 import { signalWorkJobCancellation } from "@/server/workforce/work-cancel";
 import { capabilityDefinition } from "@/lib/workforce-capabilities";
@@ -444,7 +445,9 @@ async function notifyWorkJobFailureAndPauseSchedule(db: Queryable, input: { jobI
 
 /** Sets a terminal (or approval-waiting) state. Idempotent: a second finish returns false. */
 export async function finishWorkJob(db: Queryable, input: FinishWorkJobInput): Promise<boolean> {
-  const { rows } = await db.query<{ id: string; status: WorkJobStatus; cancelled_by_request: boolean }>(
+  const { rows } = await db.query<{
+    id: string; capability: string; status: WorkJobStatus; failure_message: string | null; cancelled_by_request: boolean;
+  }>(
     `with finished as (
        update ai_work_jobs
           set status = case when cancel_requested_at is not null and $3 <> 'cancelled' then 'cancelled' else $3 end,
@@ -457,7 +460,7 @@ export async function finishWorkJob(db: Queryable, input: FinishWorkJobInput): P
               lease_owner = null, lease_expires_at = null, finished_at = now()
         where id = $1 and org_id = $2 and status in ('running', 'waiting_for_approval', 'blocked')
           and lease_owner = $10 and lease_expires_at > now()
-        returning id, org_id, status, (cancel_requested_at is not null and $3 <> 'cancelled') as cancelled_by_request
+        returning id, org_id, capability, status, failure_message, (cancel_requested_at is not null and $3 <> 'cancelled') as cancelled_by_request
      ),
      finished_event as (
        insert into ai_work_events (job_id, org_id, kind, stage, message, data)
@@ -470,7 +473,7 @@ export async function finishWorkJob(db: Queryable, input: FinishWorkJobInput): P
         where $13::text is not null or f.cancelled_by_request
        returning id
      )
-     select f.id, f.status, f.cancelled_by_request
+     select f.id, f.capability, f.status, f.failure_message, f.cancelled_by_request
        from finished f cross join (select count(*) from finished_event) event_count`,
     [
       input.jobId,
@@ -489,13 +492,24 @@ export async function finishWorkJob(db: Queryable, input: FinishWorkJobInput): P
       JSON.stringify(input.event?.data ?? {}),
     ],
   );
-  if (!rows.length) return false;
-  if (rows[0].status === "failed" || rows[0].status === "blocked") {
+  const finished = rows[0];
+  if (!finished) return false;
+  // A worker can stop before the research handler runs. Only settle a still-active request,
+  // preserving any more specific outcome the handler already recorded.
+  if (finished.capability === "lead_research" && ["failed", "blocked", "cancelled"].includes(finished.status)) {
+    await db.query(
+      `update lead_research_requests
+          set status = $3, failure_reason = $4, completed_at = case when $3 = 'waiting_for_agent' then null else now() end
+        where org_id = $1 and work_job_id = $2 and status in ('queued', 'running')`,
+      [input.orgId, finished.id, finished.status === "blocked" ? "waiting_for_agent" : finished.status, finished.failure_message?.slice(0, 500) ?? null],
+    );
+  }
+  if (finished.status === "failed" || finished.status === "blocked") {
     await notifyWorkJobFailureAndPauseSchedule(db, { jobId: input.jobId, orgId: input.orgId, now: input.now });
   }
   // A persisted stop wins over a worker's late result, and false prevents success-only follow-up
   // (such as publishing a review report) from running after this update.
-  return !rows[0].cancelled_by_request;
+  return !finished.cancelled_by_request;
 }
 
 /** Locks a live lease while a worker persists a capability-specific side effect. */
@@ -555,18 +569,26 @@ export async function requestWorkJobCancel(db: Queryable, input: { jobId: string
 
 /** Re-queues a finished job. The next claim increments the attempt count; the input is unchanged. */
 export async function retryWorkJob(db: Queryable, input: { jobId: string; orgId: string }): Promise<boolean> {
-  const { rowCount } = await db.query(
+  const { rows } = await db.query<{ capability: string }>(
     `update ai_work_jobs
         set status = 'queued', stage = null, lease_owner = null, lease_expires_at = null,
             cancel_requested_at = null, failure_code = null, failure_message = null,
             finished_at = null, max_attempts = greatest(max_attempts, attempts + 1)
-      where id = $1 and org_id = $2 and status in ('failed', 'blocked', 'cancelled')`,
+      where id = $1 and org_id = $2 and status in ('failed', 'blocked', 'cancelled')
+      returning capability`,
     [input.jobId, input.orgId],
   );
-  if (rowCount) {
-    await appendWorkEvent(db, { jobId: input.jobId, orgId: input.orgId, kind: "notice", message: "Work was queued to run again." });
+  if (!rows[0]) return false;
+  if (rows[0].capability === "lead_research") {
+    await db.query(
+      `update lead_research_requests
+          set status = 'queued', failure_reason = null, completed_at = null
+        where org_id = $1 and work_job_id = $2 and status in ('waiting_for_agent', 'failed', 'cancelled')`,
+      [input.orgId, input.jobId],
+    );
   }
-  return rowCount > 0;
+  await appendWorkEvent(db, { jobId: input.jobId, orgId: input.orgId, kind: "notice", message: "Work was queued to run again." });
+  return true;
 }
 
 export async function getWorkJob(db: Queryable, orgId: string, jobId: string): Promise<WorkJobRow | null> {
@@ -788,19 +810,22 @@ export interface WorkJobView {
   events: Array<{ id: string; kind: WorkJobEventRow["kind"]; stage: string | null; stageLabel: string | null; message: string; data: Record<string, unknown>; createdAt: string }>;
 }
 
-const CAPABILITY_CANCEL_PERMISSION: Record<string, string> = {
-  lead_research: "leads.research",
-};
-
-function canActOnJob(ctx: OrgContext, job: WorkJobRow, permission: string): boolean {
-  if (ctx.can(permission as Parameters<OrgContext["can"]>[0])) return true;
-  // The person who requested the work may stop or retry their own job when they can still see it.
-  return job.requested_by === ctx.user.id && ctx.can("agents.use");
-}
-
 function canViewJob(ctx: OrgContext, job: WorkJobRow): boolean {
   if (job.requested_by === ctx.user.id) return true;
   return ctx.can("activity.view");
+}
+
+function canStopJob(ctx: OrgContext, job: WorkJobRow): boolean {
+  if (!ctx.can("agents.use") || !canViewJob(ctx, job)) return false;
+  // A requester may still stop their own research after losing authority to start another run.
+  return job.capability !== "lead_research" || job.requested_by === ctx.user.id || ctx.can("leads.research");
+}
+
+function canRetryJob(ctx: OrgContext, job: WorkJobRow): boolean {
+  if (!ctx.can("agents.use") || !canViewJob(ctx, job)) return false;
+  const definition = capabilityDefinition(job.capability);
+  if (!definition || !ctx.can(definition.requiredPermission)) return false;
+  return (definition.additionalPermissions ?? []).every((permission) => ctx.can(permission));
 }
 
 const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -891,7 +916,6 @@ export async function getWorkJobView(ctx: OrgContext, jobId: string, options: { 
   if (!data) return null;
   if (!canViewJob(ctx, data.job)) throw new AppError("forbidden", "You don't have access to this work.");
   const job = data.job;
-  const cancelPermission = CAPABILITY_CANCEL_PERMISSION[job.capability] ?? "agents.use";
   const recoveryPending = job.status === "running" && !job.lease_active;
   const elapsedEnd = job.finished_at ? new Date(job.finished_at).getTime() : Date.now();
   const started = job.started_at ? new Date(job.started_at).getTime() : null;
@@ -920,8 +944,8 @@ export async function getWorkJobView(ctx: OrgContext, jobId: string, options: { 
       : null,
     attempts: job.attempts,
     cancelRequested: Boolean(job.cancel_requested_at),
-    canCancel: job.capability !== "crm_lead_import" && !isTerminalWorkJobStatus(job.status) && !job.cancel_requested_at && canActOnJob(ctx, job, cancelPermission),
-    canRetry: job.capability !== "crm_lead_import" && ["failed", "blocked", "cancelled"].includes(job.status) && canActOnJob(ctx, job, cancelPermission),
+    canCancel: job.capability !== "crm_lead_import" && !isTerminalWorkJobStatus(job.status) && !job.cancel_requested_at && canStopJob(ctx, job),
+    canRetry: job.capability !== "crm_lead_import" && ["failed", "blocked", "cancelled"].includes(job.status) && canRetryJob(ctx, job),
     canCreateTask: job.status === "completed" && ctx.can("tasks.manage"),
     conversationId: job.conversation_id,
     createdAt: new Date(job.created_at).toISOString(),
@@ -945,8 +969,7 @@ export async function cancelWorkJob(ctx: OrgContext, jobId: string): Promise<"ca
     const job = await getWorkJob(db, ctx.org.orgId, jobId);
     if (!job) throw new AppError("not_found", "Work job not found.");
     if (job.capability === "crm_lead_import") throw new AppError("forbidden", "Use the CRM import approval to decide this Work Board item.");
-    const permission = CAPABILITY_CANCEL_PERMISSION[job.capability] ?? "agents.use";
-    if (!canActOnJob(ctx, job, permission)) throw new AppError("forbidden", "You can't stop this work.");
+    if (!canStopJob(ctx, job)) throw new AppError("forbidden", "You can't stop this work.");
     const outcome = await requestWorkJobCancel(db, { jobId, orgId: ctx.org.orgId });
     if (outcome === "cancelled") {
       await db.query(
@@ -967,8 +990,8 @@ export async function retryWorkJobForUser(ctx: OrgContext, jobId: string): Promi
     const job = await getWorkJob(db, ctx.org.orgId, jobId);
     if (!job) throw new AppError("not_found", "Work job not found.");
     if (job.capability === "crm_lead_import") throw new AppError("forbidden", "Request a new CRM import approval before retrying this work.");
-    const permission = CAPABILITY_CANCEL_PERMISSION[job.capability] ?? "agents.use";
-    if (!canActOnJob(ctx, job, permission)) throw new AppError("forbidden", "You can't retry this work.");
+    if (!canRetryJob(ctx, job)) throw new AppError("forbidden", "You can't retry this work.");
+    if (job.capability === "lead_research") await assertWithinLimits(ctx.org.orgId, "lead_research", db);
     const retried = await retryWorkJob(db, { jobId, orgId: ctx.org.orgId });
     if (!retried) throw new AppError("conflict", "This work can't be retried from its current state.");
   });

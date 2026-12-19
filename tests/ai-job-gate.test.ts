@@ -2,13 +2,14 @@ import crypto from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { withSystem } from "@/server/db";
 import { addMember, agentId, createOrg, createUser, ctxFor } from "./support/fixtures";
-import { createConfigVersion } from "@/server/workforce/service";
+import { createGrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
+import { createConfigVersion, ensureGrowthPartnerRuntime } from "@/server/workforce/service";
 import { defaultSettings } from "@/server/workforce/compiler";
 import { dispatchCapabilityJob } from "@/server/workforce/capability-dispatch";
-import { retryWorkJob } from "@/server/workforce/jobs";
+import { cancelWorkJob, getWorkJobView, retryWorkJob, retryWorkJobForUser } from "@/server/workforce/jobs";
 import { runWorkJob } from "@/server/workforce/work-runner";
-import { listSchedules, runDueSchedules, saveSchedule } from "@/server/workforce/schedules";
-import { runDueTriggers, saveTrigger } from "@/server/workforce/triggers";
+import { listSchedules, runDueSchedules, saveSchedule, setScheduleEnabled } from "@/server/workforce/schedules";
+import { listTriggers, runDueTriggers, saveTrigger, setTriggerEnabled } from "@/server/workforce/triggers";
 import { createResearchRequest, retryResearchRequest } from "@/server/leads/service";
 import { jobBlockCode, jobGate } from "@/server/automation/job-gate";
 
@@ -164,6 +165,63 @@ describe("AI work pause gate", () => {
     expect(saved.rows[0]).toMatchObject({ status: "waiting_for_agent", failure_reason: expect.stringMatching(/paused/) });
   });
 
+  it("keeps another member's work outside the caller's stop and retry permissions", async () => {
+    const member = await createUser();
+    await addMember(org.id, member.id, "member");
+    const other = ctxFor(member, org, "member");
+    const queued = await dispatchCapabilityJob(ctx(), {
+      agentRole: "crm_manager", capability: "crm_quality_review", title: "Owner CRM review", deferKick: true,
+    });
+    await expect(cancelWorkJob(other, queued.jobId)).rejects.toMatchObject({ code: "forbidden" });
+    expect(await cancelWorkJob(ctx(), queued.jobId)).toBe("cancelled");
+    await expect(retryWorkJobForUser(other, queued.jobId)).rejects.toMatchObject({ code: "forbidden" });
+    expect((await jobRow(queued.jobId)).status).toBe("cancelled");
+  });
+
+  it("unblocks the research queue when the requester loses access before the worker starts", async () => {
+    const admin = await createUser();
+    await addMember(org.id, admin.id, "admin");
+    const queued = await createResearchRequest(ctxFor(admin, org, "admin"), {
+      prompt: "Find 2 roofing contractors in Austin",
+      campaignType: "business",
+    }, { deferKick: true });
+    expect(queued.jobId).toBeTruthy();
+    await withSystem((db) => db.query(
+      "update organization_memberships set role = 'member' where org_id = $1 and user_id = $2",
+      [org.id, admin.id],
+    ));
+
+    await runWorkJob(queued.jobId!);
+    const job = await jobRow(queued.jobId!);
+    expect(job).toMatchObject({ status: "blocked", failure_code: "permission_revoked" });
+    const saved = await withSystem((db) => db.query(
+      "select status, failure_reason, agent_run_id from lead_research_requests where org_id = $1 and id = $2",
+      [org.id, queued.requestId],
+    ));
+    expect(saved.rows[0]).toEqual({ status: "waiting_for_agent", failure_reason: job.failure_message, agent_run_id: null });
+    const demoted = ctxFor(admin, org, "member");
+    expect(await getWorkJobView(demoted, queued.jobId!)).toMatchObject({ canRetry: false });
+    await expect(retryWorkJobForUser(demoted, queued.jobId!)).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  it("queues the linked research request again when retrying a cancelled Work Board job", async () => {
+    const queued = await createResearchRequest(ctx(), {
+      prompt: "Find 2 independent dental clinics in Singapore",
+      campaignType: "business",
+    }, { deferKick: true });
+    expect(queued.jobId).toBeTruthy();
+    expect(await cancelWorkJob(ctx(), queued.jobId!)).toBe("cancelled");
+
+    const retried = await withSystem((db) => retryWorkJob(db, { jobId: queued.jobId!, orgId: org.id }));
+    expect(retried).toBe(true);
+    const saved = await withSystem((db) => db.query(
+      "select status, failure_reason, completed_at from lead_research_requests where org_id = $1 and id = $2",
+      [org.id, queued.requestId],
+    ));
+    expect(saved.rows[0]).toEqual({ status: "queued", failure_reason: null, completed_at: null });
+    await cancelWorkJob(ctx(), queued.jobId!);
+  });
+
   it("records a skipped schedule while paused and creates a real durable job after resume", async () => {
     const saved = await saveSchedule(ctx(), { capability: "proactive_review", cadence: "daily", enabled: true });
     const now = new Date("2026-10-26T10:00:00.000Z");
@@ -198,4 +256,83 @@ describe("AI work pause gate", () => {
     expect(skipped.skipped).toBeGreaterThanOrEqual(1);
     expect(await jobCount()).toBe(before);
   }, 30000);
+
+  it("runs appointment triggers on the bound Growth Partner and checks the current operator before resuming work", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    const ownerCtx = tenant.ownerCtx;
+    const { ctx: admin } = await tenant.member("admin");
+    const restrictedAdmin = {
+      ...admin,
+      can: (permission: Parameters<typeof admin.can>[0]) => permission !== "appointments.view" && admin.can(permission),
+    };
+    const trigger = await saveTrigger(ownerCtx, { eventType: "appointment.cancelled", enabled: false });
+    const schedule = await saveSchedule(ownerCtx, { capability: "appointment_review", cadence: "daily", enabled: false });
+    await expect(setTriggerEnabled(restrictedAdmin, trigger.id, true)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(setScheduleEnabled(restrictedAdmin, schedule.id, true)).rejects.toMatchObject({ code: "forbidden" });
+    expect(await listTriggers(ownerCtx)).toMatchObject([{ id: trigger.id, employeeRole: "growth_partner", enabled: false }]);
+    expect(await listSchedules(ownerCtx)).toMatchObject([{ id: schedule.id, employeeRole: "growth_partner", enabled: false }]);
+
+    await setTriggerEnabled(ownerCtx, trigger.id, true);
+    await withSystem((db) => db.query(
+      `insert into crm_events (org_id, type, entity_type, payload, dedupe_key, actor_kind)
+       values ($1, 'appointment.cancelled', 'appointment', '{}'::jsonb, $2, 'system')`,
+      [tenant.org.id, crypto.randomUUID()],
+    ));
+    const tick = await runDueTriggers();
+    expect(tick.created).toBe(1);
+    expect((await waitForJob(tick.jobIds[0])).status).toBe("completed");
+    expect(await tenant.legacyAgentRowCount()).toBe(0);
+    await setTriggerEnabled(restrictedAdmin, trigger.id, false);
+    expect(await listTriggers(ownerCtx)).toMatchObject([{ id: trigger.id, enabled: false }]);
+  });
+
+  it("keeps an existing trigger on its original runtime without allowing two reviews of the same event", async () => {
+    const mixed = await createOrg();
+    await addMember(mixed.id, owner.id, "owner");
+    const mixedCtx = ctxFor(owner, mixed, "owner");
+    const eventType = "appointment.rescheduled";
+    const ready = async (id: string, role: "appointment_setter" | "growth_partner") => withSystem(async (db) => {
+      await createConfigVersion(db, {
+        orgId: mixed.id, agentId: id, settings: defaultSettings(role), source: "onboarding", userId: owner.id, apply: true,
+      });
+      await db.query("update agent_instances set status = 'online', enabled = true where org_id = $1 and id = $2", [mixed.id, id]);
+    });
+    await ready(await agentId(mixed.id, "appointment_setter"), "appointment_setter");
+    const legacy = await saveTrigger(mixedCtx, { eventType, enabled: true });
+    const partnerId = await withSystem((db) => ensureGrowthPartnerRuntime(mixed.id, db));
+    await ready(partnerId, "growth_partner");
+
+    await expect(saveTrigger(mixedCtx, { eventType, enabled: true })).rejects.toMatchObject({ code: "conflict" });
+    await expect(saveTrigger(mixedCtx, { eventType, enabled: false })).rejects.toMatchObject({ code: "conflict" });
+    expect(await listTriggers(mixedCtx)).toMatchObject([{ id: legacy.id, employeeRole: "appointment_setter", enabled: true }]);
+
+    // The old per-agent unique key permits both rows, even when both are active.
+    const duplicate = await withSystem((db) => db.query<{ id: string }>(
+      `insert into ai_work_triggers (org_id, agent_instance_id, created_by, capability, event_type, enabled)
+       values ($1, $2, $3, 'appointment_review', $4, false) returning id`,
+      [mixed.id, partnerId, owner.id, eventType],
+    ));
+    const partnerTrigger = duplicate.rows[0].id;
+    await expect(setTriggerEnabled(mixedCtx, partnerTrigger, true)).rejects.toMatchObject({ code: "conflict" });
+    await withSystem(async (db) => {
+      await db.query("update ai_work_triggers set enabled = true where id = $1", [partnerTrigger]);
+      await db.query(
+        `insert into crm_events (org_id, type, entity_type, payload, dedupe_key, actor_kind)
+         values ($1, $2, 'appointment', '{}'::jsonb, $3, 'system')`,
+        [mixed.id, eventType, crypto.randomUUID()],
+      );
+    });
+    expect((await runDueTriggers()).created).toBe(0);
+    expect((await listTriggers(mixedCtx)).filter((row) => row.enabled)).toHaveLength(2);
+    await setTriggerEnabled(mixedCtx, partnerTrigger, false);
+    const tick = await runDueTriggers();
+    expect(tick.created).toBe(1);
+    expect((await waitForJob(tick.jobIds[0])).status).toBe("completed");
+    expect(await listTriggers(mixedCtx)).toContainEqual(expect.objectContaining({ id: legacy.id, lastJobId: tick.jobIds[0] }));
+    expect((await runDueTriggers()).created).toBe(0);
+    await setTriggerEnabled(mixedCtx, legacy.id, false);
+    await setTriggerEnabled(mixedCtx, partnerTrigger, true);
+    await expect(setTriggerEnabled(mixedCtx, legacy.id, true)).rejects.toMatchObject({ code: "conflict" });
+    expect((await runDueTriggers()).created).toBe(0);
+  });
 });

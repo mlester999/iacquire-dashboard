@@ -162,6 +162,59 @@ describe("Lead Hunter durable research", () => {
     }
   });
 
+  it("checks the daily cap on Work Board retry and again before a queued research run starts", async () => {
+    const ctx = ctxFor(owner, org, "owner");
+    const created = await createResearchRequest(ctx, {
+      prompt: "Find two independent dental practices in Miami.",
+      campaignType: "business",
+    }, { deferKick: true });
+    expect(created.jobId).toBeTruthy();
+    const jobId = created.jobId!;
+    expect(await cancelWorkJob(ctx, jobId)).toBe("cancelled");
+    const setCap = (limit: number, hardStop: boolean) => withSystem((db) => db.query(
+      "update usage_limits set daily_lead_research = $2, hard_stop = $3 where org_id = $1",
+      [org.id, limit, hardStop],
+    ));
+    const state = async () => (await withSystem((db) => db.query(
+      `select j.status as job, j.failure_code, r.status as request, r.agent_run_id,
+              (select count(*)::int from usage_events where org_id = j.org_id and kind = 'lead_research') as charges
+         from ai_work_jobs j join lead_research_requests r on r.work_job_id = j.id and r.org_id = j.org_id
+        where j.id = $1 and j.org_id = $2`,
+      [jobId, org.id],
+    ))).rows[0];
+    const before = await state();
+    const runs = mock.runs.size;
+    afterState.autoRun = false;
+    try {
+      await setCap(0, true);
+      await expect(retryWorkJobForUser(ctx, jobId)).rejects.toMatchObject({ code: "usage_limit" });
+      expect(await state()).toEqual(before);
+      expect(afterState.callbacks).toHaveLength(0);
+
+      await setCap(0, false);
+      await retryWorkJobForUser(ctx, jobId);
+      expect(await state()).toMatchObject({ job: "queued", request: "queued" });
+      expect(afterState.callbacks).toHaveLength(1);
+
+      await setCap(0, true);
+      await afterState.callbacks.shift()?.();
+      expect(await state()).toMatchObject({
+        job: "blocked", failure_code: "usage_limit", request: "failed", agent_run_id: null, charges: before.charges,
+      });
+      expect(mock.runs.size).toBe(runs);
+
+      await setCap(5, true);
+      await retryResearchRequest(ctx, created.requestId);
+      expect(await state()).toMatchObject({ job: "queued", request: "queued", failure_code: null });
+      await cancelWorkJob(ctx, jobId);
+      await afterState.callbacks.shift()?.();
+      expect(mock.runs.size).toBe(runs);
+    } finally {
+      afterState.autoRun = true;
+      await setCap(5, true);
+    }
+  }, 30000);
+
   it("executes a real research job, records genuine stages and prepares source-backed leads", async () => {
     const created = await createResearchRequest(ctxFor(owner, org, "owner"), {
       prompt: "Find 3 dental practices in Miami that may need appointment automation.",

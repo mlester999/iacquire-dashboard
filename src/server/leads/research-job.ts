@@ -2,7 +2,7 @@ import "server-only";
 import { withSystem, type Queryable } from "@/server/db";
 import { AppError } from "@/server/errors";
 import { env } from "@/server/env";
-import { recordUsage } from "@/server/usage";
+import { assertWithinLimits, recordUsage } from "@/server/usage";
 import { notifyOrgRoles } from "@/server/notifications";
 import { buildRunInstructions, loadCompanyContext, loadConnection } from "@/server/workforce/service";
 import {
@@ -321,6 +321,10 @@ export async function runLeadResearchJob(
         request.campaign_type,
         company,
       );
+      // Another job can consume the last daily slot after enqueue. Serialize the check and
+      // usage record for this workspace in the setup transaction, before discovery starts.
+      await db.query("select pg_advisory_xact_lock(hashtextextended('lead-research-usage:' || $1::text, 0))", [job.org_id]);
+      await assertWithinLimits(job.org_id, "lead_research", db);
       const idempotencyKey = `research:${requestId}:${job.id}:${job.attempts}`;
       const { rows: run } = await db.query<{ id: string }>(
         `insert into agent_runs (org_id, agent_instance_id, user_id, purpose, idempotency_key, status, config_version_id)
@@ -354,11 +358,11 @@ export async function runLeadResearchJob(
     });
     agentRunId = setup.runId;
   } catch (err) {
-    const blocked = err instanceof ResearchBlocked;
+    const blocked = err instanceof ResearchBlocked || (err instanceof AppError && err.code === "usage_limit") ? err : null;
     await markRequestFailed(job, context.workerId, {
       status: blocked ? "blocked" : "failed",
-      code: blocked && err instanceof ResearchBlocked ? err.code : "setup_failed",
-      message: blocked ? err.message : "The research could not be prepared. No provider run was started.",
+      code: blocked?.code ?? "setup_failed",
+      message: blocked?.message ?? "The research could not be prepared. No provider run was started.",
       requestId,
       agentRunId,
       degradeAgentDetail: err instanceof HermesError && (err.kind === "unreachable" || err.kind === "auth_failed") ? err.message : undefined,
