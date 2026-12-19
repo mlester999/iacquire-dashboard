@@ -1,6 +1,18 @@
 # iAcquireOS Growth Partner release report
 
-November 20, 2026
+## December 19, 2026 release checkpoint
+
+**NO-GO for production migration and authenticated release.** The linked Vercel project reported `dpl_6B8bYUpyPNfKRc5LDPCZVN8fcXfH` ready on [www.iacquire.online](https://www.iacquire.online), from `master` at `c7efb52486ca53dfa25421f652793e5c4c9c0047`. That revision includes the second sign-in design with five capability labels. The follow-up fixes are candidate changes. Only `codex/growth-partner-release-candidate` is targeted for hosted checks, with automatic Vercel deployment disabled.
+
+The local read-only check reached PostgreSQL 17.11 through the expected Supabase project pooler. Client TLS 1.3 validated the certificate and hostname. The database reported no TLS on the backend session. Confirm the pooler's internal transport with the provider. Vercel masks the manual production `DATABASE_URL`. The integration-managed `POSTGRES_URL` and a public project reference cannot prove the deployed driver's effective destination. Do not export or migrate based on this connection alone.
+
+The observed ledger matches 113 of 140 repository files, including the separate 0084 entry in the inventory. All 27 files from 0120 through 0146 remain pending. Absent columns include `tasks.idempotency_key`, `conversation_messages.sender_verified` and `organizations.creation_key`. Task creation, inbound-message handling and workspace creation require particular care. Keep authenticated rollout, imports, schedules, provider writes and outbound activity on hold. An observed SQLSTATE 57014 during setup maintenance means a query was cancelled. The available logs do not establish the cause. The standard CA fallback warnings indicated use of the bundled trust root.
+
+The [current tracker](MASTER_COMPLETION_TRACKER.md) records the fixes under evaluation. Use fresh receipts on the pushed SHA for release decisions. Synthetic restore and model tests cannot establish production backup integrity, real inference quality or live provider acceptance. A production export, migration, deployment and authenticated smoke test each require a separate owner decision.
+
+## Historical record from November 20, 2026
+
+The sections below describe earlier source revisions. Branch status, screenshots, test counts, approval requests and readiness estimates are historical.
 
 ## Completion mission
 

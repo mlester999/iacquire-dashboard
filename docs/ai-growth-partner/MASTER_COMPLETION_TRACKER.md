@@ -1,8 +1,24 @@
 # AI Growth Partner completion tracker
 
-Last updated November 20, 2026. This tracker records implementation and test evidence for the unified Growth Partner release. The detailed [requirements tracker](tracker/) records source files, verification and remaining work by domain.
+Last updated December 19, 2026. The detailed [requirements tracker](tracker/) records implementation by domain.
 
-## Completion mission
+## December release validation
+
+The candidate builds on `c7efb524` and includes the second sign-in design. Release remains on hold. The [release report](release-report.md) separates the observed database from the unconfirmed deployment binding. Follow the [runbook](release-runbook.md) before any external action.
+
+| Area | Current implementation | Acceptance gate |
+| --- | --- | --- |
+| Authentication and Partner chat | Related auth forms share field, action and focus styles. The composer respects input method composition and disables sending during refresh. | Review responsive captures, sign-in, session and logout on the current source. |
+| Acquisition and approvals | All three expiry paths settle the linked job and leads. Execution rechecks the original Partner and conversation. Unapplied proposals no longer carry an approved-write label. | Check the isolated regression suite. Review historical stranded requests separately before any repair. |
+| Work Board | Block and retry transitions update the linked research request. Resuming schedules and triggers checks current access. Event routing supports a workspace with a single Partner. | Check isolated restart, permissions and scheduler tests. Hosted scheduling stays off. |
+| Knowledge providers | Connection verification observes the provider retry window. | Contract tests use fake transports. Live OAuth consent and provider acceptance remain external. |
+| Infrastructure | The documented Supabase root is bundled for Vercel. Setup reconciliation clears stale completion time on reclaim. | Verify the deployment binding, the trust chain and schema compatibility before production approval. |
+
+The first regression batch passed 53 tests in five files. A second batch passed 41 in four files including the revised setup lease, durable research quotas, schedules and triggers. These batches overlap on the lease suite. The final mixed-workspace permission and trigger suite passed 13 tests. A late setup runner can no longer overwrite a replacement's completion. Lead research checks the daily cap again before reserving usage, and conflicting active triggers wait for a single assignment. The synthetic PostgreSQL 17 restore matched 8,219 rows, 113 ledger entries and 20,308 catalog facts before the upgrade.
+
+Use the workflow receipts for the exact candidate SHA. Prior green checks and the historical counts below do not certify this candidate.
+
+## November 20 historical checkpoint
 
 Work resumed from `7f934022596f8399c581d8f2b3d51a2b511ae388` on `codex/growth-partner-release-candidate`. The recovered branch already held the approved migration preparation, first Business Brain confirmation, agency-reviewed restoration, and Food Standards Agency discovery changes. The figures below the current checkpoint are historical. See the [release report](release-report.md) for the latest verification record.
 

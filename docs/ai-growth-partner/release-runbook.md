@@ -49,6 +49,50 @@ Current source inspection and local test contracts establish the following. No e
 
 The Integrations hub uses the signed-in member’s recorded Google and Outlook connection states for native calendars. It links authorized users to Calendar Connections. Slack displays the workspace’s managed-plan eligibility and recorded webhook verification, with a link for eligible users. Notion and Airtable show the current connection status and authorized management actions. An app without registration shows setup required. Customer messaging displays the environment’s outbound pause.
 
+## Database compatibility and recovery rehearsal
+
+1. Record UTC, project ID, production deployment ID, live alias, immutable commit and environment scope. Resolve the effective driver and connection target through approved private configuration metadata. Compare project ref, database, endpoint type and port to the connection used for the audit. A masked value, a matching public API URL or a different integration variable is insufficient. Keep credentials and connection strings out of reports. Confirm certificate and hostname validation to the endpoint, and establish the provider's internal transport protections. Stop on mismatch or uncertainty.
+2. Use a read-only, repeatable-read transaction with a short statement timeout. Inspect server version, database name, visible ledger, object inventory, RLS, grants, extensions, open transactions and anticipated blockers. Compare the exact ledger to the ordered files at the candidate SHA. Compare schema facts against the restored baseline and expected final schema. A matching migration name alone does not prove object integrity. Roll back this read transaction. Do not invoke a migration runner for this probe.
+3. Before an export, obtain approval for the exact database, time, PostgreSQL 17 tools, scope, encrypted destination, access list, retention deadline and disposal method. Confirm provider snapshot/PITR coverage and recovery of managed roles, authentication, file storage and other dependencies outside the logical dump. Prefer a verified direct or session endpoint. Use preconfigured private libpq service references, with `sslmode=verify-full` and the approved root. Use a separate encrypted volume outside the repository. Do not create a plaintext intermediate copy elsewhere.
+4. For the approved export only, use a read-capable role with complete visibility. Check for RLS-filtered or excluded objects. Coordinate a consistent row-count and row-digest manifest using a shared exported snapshot, or a confirmed write freeze. The commands below assume an open repeatable-read snapshot until the dump completes, an empty protected destination and preapproved service profiles. Resolve each placeholder privately before asking for the exact action. Check each exit code. Record archive size, SHA-256 and archive inventory, with no data or secrets in the report.
+
+   ```powershell
+   pg_dump --dbname="service=approved_source" --format=custom --snapshot="$snapshotId" --lock-wait-timeout=5s --no-password --file="$archive"
+   Get-FileHash -LiteralPath $archive -Algorithm SHA256
+   pg_restore --list --file="$inventory" "$archive"
+   ```
+
+5. Restore in a network-isolated PostgreSQL 17 environment, matching extensions, encoding, collation and approved role definitions. Keep provider sockets, workers, schedulers, mail, billing and customer access disabled. Preflight database identity, free space and lock capacity. In the eight-connection synthetic cluster the default 64 locks per transaction exhausted the shared pool during single-transaction restore. A fresh disposable cluster with 1,024 succeeded at the restore step. Size the recovery target independently. This finding does not authorize any production setting change.
+
+   ```powershell
+   pg_restore --dbname="service=isolated_rehearsal" --exit-on-error --single-transaction --no-password "$archive"
+   pg_restore --dbname="service=isolated_recovery" --exit-on-error --single-transaction --no-password "$archive"
+   ```
+
+6. Before upgrading either copy, verify both against the snapshot manifest, including row identities and digests, sequence high-water marks, object definitions, grants, ownership, forced RLS, policy expressions, function privileges and ledger. Retain the second copy for recovery. In a clean checkout without hosted environment files, point the app runner exclusively at the first isolated database. Check `npm run db:migrate -- --dry-run` there. For the observed 0119 baseline, start with `npm run db:migrate -- --only 0120_ai_growth_partner_foundation`. Repeat with one exact file stem at a time in ascending order through `0146_workspace_knowledge_sources`. Stop on unexpected versions, locks, row changes, constraint or access failures. Never run an unrestricted catch-up on a hosted target.
+7. Capture each transaction's duration, maximum lock modes and row changes. Compare against an independent clean replay. Verify protected sender state, tenant denials, idempotency, saved history, relationship counts and intended copy updates. Rehearse interrupted apply and recovery on clones. Estimate the maintenance window from a representative restore plus measured lock waits, validation and contingency. Tiny synthetic timings cannot predict customer downtime. Present the evidence and rollback limitations before any separate migration approval. Recheck the live target and snapshot freshness immediately before a proposed write.
+
+### Historical approvals and post-migration smoke
+
+Use this aggregate on a verified clone with 0129 and its prerequisites. It detects a stale waiting job linked to an already expired import. Investigate separately if the count is nonzero. Review leads still marked `awaiting_approval` against newer pending requests before proposing any repair. Never resubmit an expired import automatically.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SELECT count(*) AS expired_imports_with_waiting_jobs
+FROM approval_requests a
+JOIN ai_work_jobs j
+  ON j.org_id = a.org_id AND j.id::text = a.action->>'workJobId'
+WHERE a.kind = 'lead_import' AND a.status = 'expired'
+  AND j.capability = 'crm_lead_import' AND j.status = 'waiting_for_approval';
+ROLLBACK;
+```
+
+1. Reconfirm the live SHA and effective binding. Review logs before and after public GETs to `/login`, `/forgot-password` and `/get-started`. Open no invitation or reset token. Do not follow provider or billing flows.
+2. Wait for exact approval of a designated synthetic account, workspace, role and sign-in. Use the approved sign-in once, refresh, navigate away and back, and verify the same tenant and session. Keep secrets, cookies, query strings and customer content out of evidence.
+3. Check overview, onboarding, the single Growth Partner, permanent history, Business Brain, CRM, Work Board, calendar, approvals and integration states. Confirm role-appropriate navigation, tenant label, visible records, correct redirects and no query errors. Skip any route that implicitly provisions a runtime, schedules work or contacts a provider. Do not submit forms, run discovery, retry work, generate text or change configuration.
+4. With a separately approved Super Admin test identity, check fleet and detail views for the designated workspace. Inspect deployment errors, denied permissions and DB query failures. Record redacted route, status, UTC, SHA and result. Verify logout and denial on refresh. Any missing evidence or unexpected write keeps the gate closed.
+
 ## Recovery and rollback
 
 - Stop and report any unexpected production or server change. Each authorized action must record the UTC timestamp, exact command or click, target, result and evidence. Use a forward-fix commit on the current production lineage for application recovery and get approval for its release. Redeploying an older deployment rolls back live code and is prohibited.
