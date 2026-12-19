@@ -70,7 +70,7 @@ async function createPostgresDriver(connectionString: string): Promise<Driver> {
   try {
     const ca = loadDatabaseCa({ caFile, inlinePem: e.DATABASE_SSL_CA });
     caPem = ca.pem;
-    if (ca.source === "bundled") {
+    if (ca.source === "fallback") {
       console.warn("[iacquire] configured Supabase root CA file was absent from the function path; using the bundled Supabase Root 2021 CA");
     }
   } catch (cause) {

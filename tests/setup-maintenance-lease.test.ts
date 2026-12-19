@@ -11,6 +11,11 @@ const ageLease = (set: string) =>
 const checklists = (orgId: string) =>
   withSystem((db) => db.query("select 1 from client_setup_instances where org_id = $1", [orgId])).then((r) => r.rows.length);
 const setupEvidenceJob = () => JOBS.find((job) => job.name === "setupEvidence")!;
+async function takeLease() {
+  const lease = await claimSetupEvidenceReconcile();
+  if (!lease) throw new Error("Expected an available setup lease");
+  return lease;
+}
 
 /**
  * Setup-checklist backfill and evidence reconciliation are expensive (about two transactions per
@@ -22,26 +27,26 @@ describe("setup maintenance runs once per fleet, not once per server instance", 
   beforeEach(resetLease);
 
   it("lets exactly one runner claim the walk", async () => {
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
-    expect(await claimSetupEvidenceReconcile()).toBe(false);
-    await finishSetupEvidenceReconcile(true);
+    const claim = await takeLease();
+    expect(await claimSetupEvidenceReconcile()).toBeNull();
+    await finishSetupEvidenceReconcile(claim, true);
   });
 
   it("counts the fifteen-minute interval from the last success", async () => {
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
-    await finishSetupEvidenceReconcile(true);
-    expect(await claimSetupEvidenceReconcile()).toBe(false);
+    await finishSetupEvidenceReconcile(await takeLease(), true);
+    expect(await claimSetupEvidenceReconcile()).toBeNull();
     await ageLease("last_success_at = now() - interval '16 minutes', last_finished_at = now() - interval '16 minutes'");
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
-    await finishSetupEvidenceReconcile(true);
+    const renewal = await takeLease();
+    expect(await claimSetupEvidenceReconcile()).toBeNull();
+    await finishSetupEvidenceReconcile(renewal, true);
   });
 
   it("does not retry a failed run until the overlap window has passed", async () => {
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
-    await finishSetupEvidenceReconcile(false, new Error("connection terminated unexpectedly"));
-    expect(await claimSetupEvidenceReconcile()).toBe(false);
+    await finishSetupEvidenceReconcile(await takeLease(), false, new Error("connection terminated unexpectedly"));
+    expect(await claimSetupEvidenceReconcile()).toBeNull();
     await ageLease("last_finished_at = now() - interval '31 seconds'");
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
+    const retry = await takeLease();
+    expect(await claimSetupEvidenceReconcile()).toBeNull();
     const row = (
       await withSystem((db) => db.query<{ consecutive_failures: number; last_error: string | null }>(
         "select consecutive_failures, last_error from worker_job_runs where job_name = $1",
@@ -50,15 +55,21 @@ describe("setup maintenance runs once per fleet, not once per server instance", 
     ).rows[0];
     expect(row.consecutive_failures).toBe(1);
     expect(row.last_error).toMatch(/^Error: connection terminated unexpectedly$/);
-    await finishSetupEvidenceReconcile(true);
+    await finishSetupEvidenceReconcile(retry, true);
   });
 
-  it("reclaims a runner that crashed without releasing the lease", async () => {
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
+  it("reclaims a stalled lease and ignores a late completion by the previous runner", async () => {
+    const old = await takeLease();
     // Five minutes of no heartbeat is a dead runner, exactly like the scheduler tick lease.
     await ageLease("last_started_at = now() - interval '5 minutes 1 second'");
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
-    await finishSetupEvidenceReconcile(true);
+    const replacement = await takeLease();
+    await finishSetupEvidenceReconcile(old, true);
+    const result = await withSystem((db) => db.query(
+      "select last_finished_at, last_success_at from worker_job_runs where job_name = $1",
+      [SETUP_EVIDENCE_LEASE],
+    ));
+    expect(result.rows[0]).toEqual({ last_finished_at: null, last_success_at: null });
+    await finishSetupEvidenceReconcile(replacement, true);
   });
 
   it("replaces the per-instance boot walk instead of removing it", async () => {
@@ -94,7 +105,7 @@ describe("setup maintenance runs once per fleet, not once per server instance", 
   it("retries an interrupted boot walk on the next instance while the scheduler is disabled", async () => {
     const org = await createOrg({ name: "Interrupted Walk Co" });
     // A boot that the platform freezes mid-walk claims the lease and never releases it.
-    expect(await claimSetupEvidenceReconcile()).toBe(true);
+    await takeLease();
     expect(await checklists(org.id)).toBe(0);
 
     // The scheduler is off in production, so the retry path is the next cold instance. It is refused

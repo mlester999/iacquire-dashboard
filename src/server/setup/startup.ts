@@ -20,14 +20,15 @@ export interface SetupMaintenanceResult {
  * same walk once per function and consuming the connection pool the first user requests need.
  */
 export async function runSetupMaintenance(): Promise<SetupMaintenanceResult> {
-  if (!(await claimSetupEvidenceReconcile())) return { ran: false, created: 0, updated: 0 };
+  const claim = await claimSetupEvidenceReconcile();
+  if (!claim) return { ran: false, created: 0, updated: 0 };
   try {
     const created = (await backfillSetupInstances()).length;
     const updated = await reconcileAllSetupInstances();
-    await finishSetupEvidenceReconcile(true);
+    await finishSetupEvidenceReconcile(claim, true);
     return { ran: true, created, updated };
   } catch (error) {
-    await finishSetupEvidenceReconcile(false, error);
+    await finishSetupEvidenceReconcile(claim, false, error);
     throw error;
   }
 }

@@ -90,11 +90,21 @@ describe("database CA loading", () => {
     expect(SUPABASE_PROD_ROOT_CA.trim()).toBe(certificate);
   });
 
-  it("uses the bundled public root when Vercel cannot resolve the traced CA file", () => {
+  it("uses the pinned root in Vercel functions only for the repository CA path", () => {
+    vi.stubEnv("VERCEL", "1");
+    const loaded = loadDatabaseCa({ caFile: "./certs/prod-ca-2021.crt" });
+    expect(loaded).toEqual({ pem: SUPABASE_PROD_ROOT_CA, source: "bundled" });
+    expect(planPostgresTls({ connectionString: POOLER, caPem: loaded.pem, requireVerified: true }).ssl)
+      .toEqual({ ca: SUPABASE_PROD_ROOT_CA, rejectUnauthorized: true });
+    expect(() => loadDatabaseCa({ caFile: "private/custom-ca.crt", cwd: os.tmpdir() })).toThrow();
+  });
+
+  it("falls back to the pinned public root when the repository certificate is missing elsewhere", () => {
+    vi.stubEnv("VERCEL", "");
     const cwd = mkdtempSync(path.join(os.tmpdir(), "iacquire-ca-test-"));
     try {
       const loaded = loadDatabaseCa({ caFile: "certs/prod-ca-2021.crt", cwd });
-      expect(loaded).toEqual({ pem: SUPABASE_PROD_ROOT_CA, source: "bundled" });
+      expect(loaded).toEqual({ pem: SUPABASE_PROD_ROOT_CA, source: "fallback" });
       expect(planPostgresTls({ connectionString: POOLER, caPem: loaded.pem, requireVerified: true })).toMatchObject({
         verified: true,
         ssl: { ca: SUPABASE_PROD_ROOT_CA, rejectUnauthorized: true },

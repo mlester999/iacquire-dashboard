@@ -160,24 +160,25 @@ export async function listJobRuns(): Promise<JobRunRow[]> {
  */
 export const SETUP_EVIDENCE_LEASE = "setup_evidence_reconcile";
 
-/** Atomically claims the setup-evidence lease. Returns false when another runner has it or ran it recently. */
-export async function claimSetupEvidenceReconcile(minutes = 15): Promise<boolean> {
+/** Preserve PostgreSQL timestamp precision so only this runner can finish its claim. */
+export async function claimSetupEvidenceReconcile(minutes = 15): Promise<string | null> {
   const { rows } = await withSystem((db) =>
-    db.query<{ job_name: string }>(
+    db.query<{ claimed_at: string }>(
       `insert into worker_job_runs (job_name, last_started_at) values ($1, now())
-       on conflict (job_name) do update set last_started_at = now()
+       -- The previous finish time must not make a fresh claim immediately eligible again.
+       on conflict (job_name) do update set last_started_at = now(), last_finished_at = null
        where (worker_job_runs.last_success_at is null or worker_job_runs.last_success_at < now() - make_interval(mins => $2::int))
          and (worker_job_runs.last_started_at < now() - interval '5 minutes'
               or (worker_job_runs.last_finished_at is not null and worker_job_runs.last_finished_at < now() - interval '30 seconds'))
-       returning job_name`,
+       returning last_started_at::text as claimed_at`,
       [SETUP_EVIDENCE_LEASE, minutes],
     ),
   );
-  return rows.length > 0;
+  return rows[0]?.claimed_at ?? null;
 }
 
 /** Releases the setup-evidence lease. Best effort: a failure here is reclaimed by the stale-run rule. */
-export async function finishSetupEvidenceReconcile(ok: boolean, error?: unknown): Promise<void> {
+export async function finishSetupEvidenceReconcile(claimedAt: string, ok: boolean, error?: unknown): Promise<void> {
   await withSystem((db) =>
     db.query(
       `update worker_job_runs set last_finished_at = now(),
@@ -185,8 +186,8 @@ export async function finishSetupEvidenceReconcile(ok: boolean, error?: unknown)
          last_failure_at = case when $2 then last_failure_at else now() end,
          consecutive_failures = case when $2 then 0 else consecutive_failures + 1 end,
          last_error = case when $2 then null else $3 end
-       where job_name = $1`,
-      [SETUP_EVIDENCE_LEASE, ok, ok ? null : sanitizeErrorText(error)],
+       where job_name = $1 and last_started_at = $4::timestamptz and last_finished_at is null`,
+      [SETUP_EVIDENCE_LEASE, ok, ok ? null : sanitizeErrorText(error), claimedAt],
     ),
   ).catch(() => undefined);
 }

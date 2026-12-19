@@ -45,16 +45,22 @@ export function loadDatabaseCa(input: {
   caFile?: string;
   inlinePem?: string;
   cwd?: string;
-}): { pem?: string; source: "file" | "environment" | "bundled" | "none" } {
+}): { pem?: string; source: "file" | "environment" | "bundled" | "fallback" | "none" } {
   const caFile = input.caFile?.trim();
   if (caFile) {
+    const normalizedFile = caFile.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    const knownRoot = normalizedFile === "certs/prod-ca-2021.crt";
+    // Vercel middleware and route functions have different file trees. The compiled
+    // copy is checked against the repository certificate in the release suite.
+    if (knownRoot && process.env.VERCEL === "1") {
+      return { pem: SUPABASE_PROD_ROOT_CA, source: "bundled" };
+    }
     try {
       return { pem: fs.readFileSync(path.resolve(/* turbopackIgnore: true */ input.cwd ?? process.cwd(), caFile), "utf8"), source: "file" };
     } catch (error) {
       const isMissingFile = typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
-      const normalizedFile = caFile.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-      if (isMissingFile && normalizedFile === "certs/prod-ca-2021.crt") {
-        return { pem: SUPABASE_PROD_ROOT_CA, source: "bundled" };
+      if (isMissingFile && knownRoot) {
+        return { pem: SUPABASE_PROD_ROOT_CA, source: "fallback" };
       }
       throw error;
     }
