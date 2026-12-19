@@ -59,7 +59,7 @@ export function FormAlert({ state }: { state: FormState }) {
   );
 }
 
-function PasswordInput({ id, name, autoComplete, invalid, onValue, className }: { id: string; name: string; autoComplete: string; invalid?: boolean; onValue?: (v: string) => void; className?: string }) {
+function PasswordInput({ id, name, autoComplete, invalid, onValue }: { id: string; name: string; autoComplete: string; invalid?: boolean; onValue?: (v: string) => void }) {
   const [show, setShow] = React.useState(false);
   return (
     <div className="relative">
@@ -71,7 +71,7 @@ function PasswordInput({ id, name, autoComplete, invalid, onValue, className }: 
         required
         maxLength={200}
         aria-invalid={invalid || undefined}
-        className={cn("pr-12", className)}
+        className="pr-12"
         onChange={(e) => onValue?.(e.target.value)}
       />
       <button
@@ -116,17 +116,16 @@ function StrengthMeter({ value }: { value: string }) {
 
 export function LoginForm({ next, notice }: { next?: string; notice?: string }) {
   const [state, action, pending] = useActionState(loginAction, notice ? { success: notice } : undefined);
-  const inputStyle = styles.authInput;
   return (
-    <form action={action} className={styles.signInForm}>
+    <form action={action}>
       <FormAlert state={state} />
       <input type="hidden" name="next" value={next ?? "/"} />
       <div className="space-y-4">
         <Field label="Work email" htmlFor="email">
-          <Input id="email" name="email" type="email" autoComplete="email" inputMode="email" required placeholder="you@company.com" maxLength={254} className={inputStyle} />
+          <Input id="email" name="email" type="email" autoComplete="email" inputMode="email" required placeholder="you@company.com" maxLength={254} />
         </Field>
         <Field label="Password" htmlFor="password">
-          <PasswordInput id="password" name="password" autoComplete="current-password" className={inputStyle} />
+          <PasswordInput id="password" name="password" autoComplete="current-password" />
         </Field>
       </div>
       <div className="mb-2 flex justify-end">
@@ -134,7 +133,7 @@ export function LoginForm({ next, notice }: { next?: string; notice?: string }) 
           Forgot password?
         </Link>
       </div>
-      <Button type="submit" variant="primary" size="lg" className={cn(styles.authSubmit, "w-full")} loading={pending}>
+      <Button type="submit" variant="primary" size="lg" className="w-full" loading={pending}>
         {pending ? "Signing in…" : <>Sign in <ArrowRight className="size-4" aria-hidden /></>}
       </Button>
     </form>

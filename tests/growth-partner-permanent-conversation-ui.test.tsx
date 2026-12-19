@@ -51,8 +51,12 @@ describe("permanent Growth Partner conversation UI", () => {
     expect(screen.queryByText(/new chat|new conversation|create conversation/i)).toBeNull();
     expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("value", "Review the latest qualified leads.");
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Message the AI Growth Partner" }), { target: { value: "Keep using the shared thread." } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const composer = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    fireEvent.change(composer, { target: { value: "Keep using the shared thread." } });
+    fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(composer, { key: "Enter", shiftKey: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.keyDown(composer, { key: "Enter" });
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
     const request = fetchMock.mock.calls[0][1] as RequestInit;

@@ -477,7 +477,7 @@ export function PermanentGrowthPartnerConversation({
         <div>
           <ButtonLink href="/growth-partner" variant="ghost" size="sm" className="mb-3 -ml-2"><ArrowLeft className="size-4" aria-hidden /> Partner Control Center</ButtonLink>
           <div className="flex flex-wrap items-center gap-2"><h1 className="text-[26px] font-semibold tracking-[-0.035em] text-ink sm:text-[30px]">AI Growth Partner</h1><Badge tone={initial ? "success" : "warning"}>{initial ? "One shared conversation" : "Setup in progress"}</Badge></div>
-          <p className="mt-1.5 max-w-2xl text-[14px] leading-relaxed text-muted">Your workspace shares one lasting conversation with the AI Growth Partner. There are no separate chats for roles, tasks or scheduled work.</p>
+          <p className="mt-1.5 max-w-2xl text-[14px] leading-relaxed text-muted">Ask about your pipeline, review progress or plan the next follow-up.</p>
         </div>
         {initial?.conversation.lastMessageAt && <span className="inline-flex items-center gap-1.5 text-[12px] text-faint"><Clock3 className="size-3.5" aria-hidden /> Updated {new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone }).format(new Date(initial.conversation.lastMessageAt))}</span>}
       </div>
@@ -532,7 +532,7 @@ export function PermanentGrowthPartnerConversation({
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                     event.preventDefault();
                     event.currentTarget.form?.requestSubmit();
                   }
@@ -544,8 +544,8 @@ export function PermanentGrowthPartnerConversation({
                 className="min-h-[84px] w-full resize-y rounded-lg border border-line bg-surface px-3 py-2.5 text-[16px] text-ink outline-none transition placeholder:text-faint focus:border-primary/50 focus:ring-2 focus:ring-primary/10 disabled:opacity-60"
               />
               <div className="mt-2 flex flex-col-reverse justify-between gap-2 sm:flex-row sm:items-center">
-                <p className="text-[12px] leading-relaxed text-muted">Each member sees the same thread. Work that changes records or contacts people remains permission and approval gated.</p>
-                <Button type="submit" variant="primary" size="sm" loading={sending} disabled={!input.trim() || sending}>
+                <p className="text-[12px] leading-relaxed text-muted">Your workspace permissions and approval rules apply to record changes and outreach.</p>
+                <Button type="submit" variant="primary" size="sm" loading={sending} disabled={!input.trim() || sending || refreshing}>
                   <Send className="size-3.5" aria-hidden /> Send
                 </Button>
               </div>

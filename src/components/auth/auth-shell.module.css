@@ -93,7 +93,8 @@
 .brand:focus-visible,
 .footer a:focus-visible,
 .authLink:focus-visible,
-.signInForm .authSubmit:focus-visible {
+.panel button[type="submit"]:focus-visible,
+.panel a:focus-visible {
   outline: 2px solid var(--auth-action);
   outline-offset: 3px;
 }
@@ -295,6 +296,7 @@
 .capabilities {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 6px 13px;
   margin: 0;
   padding: 11px 16px 13px;
@@ -324,6 +326,12 @@
 }
 
 .panel {
+  --ink: var(--auth-ink);
+  --ink-2: var(--auth-ink);
+  --muted: var(--auth-muted);
+  --primary: var(--auth-action);
+  --surface: var(--auth-field);
+  --line-strong: var(--auth-field-line);
   width: 100%;
   max-width: 468px;
   min-width: 0;
@@ -391,37 +399,44 @@
   font-size: 14px;
 }
 
-.signInForm label {
-  color: var(--auth-ink);
-}
-
-.signInForm .authInput {
-  min-height: 50px;
-  border-color: var(--auth-field-line);
+.panel input:not([type="checkbox"], [type="hidden"]),
+.panel textarea {
   border-radius: 10px;
-  background: var(--auth-field);
-  color: var(--auth-ink);
   font-size: 16px;
 }
 
-.signInForm .authInput::placeholder {
+.panel input:not([type="checkbox"], [type="hidden"]) {
+  min-height: 50px;
+}
+
+.panel input::placeholder,
+.panel textarea::placeholder {
   color: var(--auth-placeholder);
 }
 
-.signInForm .authInput:focus {
+.panel input:not([type="checkbox"]):focus,
+.panel textarea:focus {
   border-color: var(--auth-action);
   box-shadow: 0 0 0 2px var(--auth-action);
 }
 
-.signInForm .authSubmit {
+.panel button[type="submit"],
+.panel a:global(.brand-gradient) {
   min-height: 50px;
+  height: auto;
+  padding-block: 12px;
   border-radius: 10px;
   background: var(--auth-button);
   color: var(--auth-button-ink);
+  box-shadow: none;
+  white-space: normal;
+  text-align: center;
 }
 
-.signInForm .authSubmit:hover {
+.panel button[type="submit"]:hover,
+.panel a:global(.brand-gradient):hover {
   background: var(--auth-button-hover);
+  filter: none;
 }
 
 @media (min-width: 620px) {
