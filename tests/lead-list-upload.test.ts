@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { addLeadCompanyEvidenceAction, uploadLeadListAction, type LeadListUploadActionState } from "@/app/actions/leads";
 import { LEAD_LIST_HEADERS, LEAD_LIST_MAX_ROWS } from "@/lib/lead-list-upload";
-import { decideApproval } from "@/server/approvals/service";
+import { decideApproval, expireAllStaleApprovals, listApprovals } from "@/server/approvals/service";
 import { withSystem } from "@/server/db";
 import { saveLeadListUpload } from "@/server/leads/lead-list-upload";
 import { addLeadCompanyEvidence, listLeads, listResearchRequests, requestCrmImport, reviewLeads, saveTargeting } from "@/server/leads/service";
@@ -129,6 +129,81 @@ describe("workspace CSV lead intake", () => {
     [workspace, other] = await Promise.all([createWorkspace(), createWorkspace()]);
     await saveTargeting(workspace.context, { industries: ["Roofing"], regions: ["Central Florida"], countries: ["United States"], excluded: ["Plumbing"] });
     await withSystem((db) => db.query("insert into crm_companies (org_id, name, domain) values ($1, 'Already in CRM', 'existing.test')", [workspace.org.id]));
+  });
+
+  it.each(["decision", "inbox", "sweep"])("releases an expired import once and permits a new request via %s", async (entry) => {
+    const { context, org } = await createWorkspace();
+    await saveLeadListUpload(context, [HEADERS, ACME].join("\n"), true);
+    const [lead] = await listLeads(context);
+    await reviewLeads(context, [lead.id], "approve");
+    const approvalId = await requestCrmImport(context, [lead.id]);
+    await withSystem((db) => db.query(
+      "update approval_requests set expires_at = now() - interval '1 minute' where org_id = $1 and id = $2",
+      [org.id, approvalId],
+    ));
+    if (entry === "decision") {
+      await expect(decideApproval(context, approvalId, "approve")).rejects.toThrow(/expired/);
+    } else if (entry === "inbox") {
+      await listApprovals(context);
+    } else {
+      await expireAllStaleApprovals();
+    }
+    await expireAllStaleApprovals();
+    const { rows } = await withSystem((db) => db.query(
+      `select a.status, j.status as work_status, l.crm_sync_status, l.crm_company_id,
+              (select count(*)::int from approval_events where approval_id = a.id and event = 'expired') as expirations,
+              (select array_agg(evidence ->> 'class') from chat_messages where org_id = a.org_id and work_job_id = j.id and role = 'notice') as notices,
+              (select count(*)::int from crm_companies where org_id = a.org_id) as companies
+         from approval_requests a
+         join ai_work_jobs j on j.org_id = a.org_id and j.id = (a.action ->> 'workJobId')::uuid
+         join leads l on l.org_id = a.org_id and l.id = $3
+        where a.org_id = $1 and a.id = $2`,
+      [org.id, approvalId, lead.id],
+    ));
+    expect(rows).toEqual([{
+      status: "expired", work_status: "cancelled", crm_sync_status: "blocked", crm_company_id: null,
+      expirations: 1, notices: ["proposed_change"], companies: 0,
+    }]);
+    const retryId = await requestCrmImport(context, [lead.id]);
+    expect(retryId).not.toBe(approvalId);
+    expect((await decideApproval(context, retryId, "approve")).outcome).toMatchObject({ status: "succeeded" });
+    const retry = await withSystem((db) => db.query(
+      "select evidence ->> 'class' as evidence from chat_messages where org_id = $1 and client_message_id = $2",
+      [org.id, `lead-import-${retryId}`],
+    ));
+    expect(retry.rows).toEqual([{ evidence: "approved_write" }]);
+  });
+
+  it.each(["partner paused", "runtime disabled", "runtime paused"])("holds a pending CRM import when its original authorization changes (%s)", async (change) => {
+    const { context, org } = await createWorkspace();
+    await saveLeadListUpload(context, [HEADERS, ACME].join("\n"), true);
+    const [lead] = await listLeads(context);
+    await reviewLeads(context, [lead.id], "approve");
+    const approvalId = await requestCrmImport(context, [lead.id]);
+    await withSystem(async (db) => {
+      if (change === "partner paused") {
+        await db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [org.id]);
+      } else if (change === "runtime disabled") {
+        await db.query("update agent_instances set enabled = false where org_id = $1 and role_key = 'growth_partner'", [org.id]);
+      } else {
+        await db.query("update agent_instances set mode = 'paused' where org_id = $1 and role_key = 'growth_partner'", [org.id]);
+      }
+    });
+    expect((await decideApproval(context, approvalId, "approve")).outcome).toMatchObject({ status: "blocked" });
+    const result = await withSystem((db) => db.query(
+      `select j.status, l.crm_sync_status, l.crm_company_id, m.evidence ->> 'class' as evidence,
+              (select count(*)::int from crm_companies where org_id = a.org_id) as companies
+         from approval_requests a
+         join ai_work_jobs j on j.org_id = a.org_id and j.id = (a.action ->> 'workJobId')::uuid
+         join chat_messages m on m.org_id = a.org_id and m.work_job_id = j.id and m.role = 'notice'
+         join leads l on l.org_id = a.org_id and l.id = $3
+        where a.org_id = $1 and a.id = $2`,
+      [org.id, approvalId, lead.id],
+    ));
+    expect(result.rows).toEqual([{
+      status: "blocked", crm_sync_status: "blocked", crm_company_id: null, evidence: "proposed_change", companies: 0,
+    }]);
+    await expect(requestCrmImport(context, [lead.id])).rejects.toThrow(/resume/);
   });
 
   it("stages only new company rows, records provenance and waits for both review and import approval", async () => {

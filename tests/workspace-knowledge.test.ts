@@ -5,7 +5,7 @@ import { resetEnvCache } from "@/server/env";
 import {
   browseWorkspaceKnowledge, listWorkspaceKnowledge, previewWorkspaceKnowledge, reviewWorkspaceKnowledge, syncWorkspaceKnowledge,
 } from "@/server/integrations/workspace-knowledge";
-import { completeWorkspaceOAuth, disconnectWorkspaceOAuth, startWorkspaceOAuth } from "@/server/integrations/workspace-oauth";
+import { checkWorkspaceOAuth, completeWorkspaceOAuth, disconnectWorkspaceOAuth, startWorkspaceOAuth } from "@/server/integrations/workspace-oauth";
 import { encryptSecret } from "@/server/security/crypto";
 import { employeeKnowledgeContext } from "@/server/workforce/knowledge";
 import { addMember, createOrg, createUser, ctxFor } from "./support/fixtures";
@@ -194,6 +194,7 @@ describe("tenant workspace knowledge", () => {
     await expect(syncWorkspaceKnowledge(ctx, "notion")).rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: 30 });
     expect(await listWorkspaceKnowledge(ctx)).toContainEqual(expect.objectContaining({ retryAfter: expect.any(String), status: "retry", activeReference: true }));
     await expect(browseWorkspaceKnowledge(ctx, "notion", {})).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(checkWorkspaceOAuth(ctx, "notion")).rejects.toMatchObject({ code: "rate_limited" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     fetchMock.mockResolvedValueOnce(result({}));

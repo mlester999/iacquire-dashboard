@@ -77,7 +77,14 @@ function leadImportIds(action: Record<string, unknown>): string[] {
   return [...new Set(action.leadIds.filter((id): id is string => typeof id === "string" && UUID.test(id)))].slice(0, 100);
 }
 
-function insertLeadImportNotice(db: Queryable, input: { orgId: string; conversationId: string | null; workJobId: string; approvalId: string; content: string }) {
+function insertLeadImportNotice(db: Queryable, input: {
+  orgId: string;
+  conversationId: string | null;
+  workJobId: string;
+  approvalId: string;
+  content: string;
+  evidenceClass: "proposed_change" | "approved_write";
+}) {
   if (!input.conversationId) return Promise.resolve();
   return db.query(
     `insert into chat_messages (conversation_id, org_id, role, content, status, work_job_id, evidence, client_message_id)
@@ -86,7 +93,7 @@ function insertLeadImportNotice(db: Queryable, input: { orgId: string; conversat
       where c.id = $1 and c.org_id = $2 and c.growth_partner_id is not null and c.deleted_at is null
      on conflict (conversation_id, client_message_id) do nothing`,
     [input.conversationId, input.orgId, input.workJobId, `lead-import-${input.approvalId}`, input.content,
-      JSON.stringify({ v: 1, class: "approved_write", ledger: { kind: "work_job", id: input.workJobId } })],
+      JSON.stringify({ v: 1, class: input.evidenceClass, ledger: { kind: "work_job", id: input.workJobId } })],
   ).then(async (result) => {
     if (result.rowCount) await db.query("update chat_conversations set last_message_at = now() where id = $1 and org_id = $2", [input.conversationId, input.orgId]);
   });
@@ -128,6 +135,7 @@ async function settleLeadImportWithoutWrite(
     conversationId: rows[0].conversation_id,
     workJobId,
     approvalId: input.approvalId,
+    evidenceClass: "proposed_change",
     content: `${message} No CRM records were created and no customer message was sent.`,
   });
 }
@@ -160,6 +168,7 @@ function companyLocation(value: string | null): { city?: string; region?: string
 async function executeApprovedLeadImport(input: {
   orgId: string;
   approvalId: string;
+  agentId: string | null;
   action: Record<string, unknown>;
   actorUserId: string;
 }): Promise<ExecOutcome> {
@@ -168,12 +177,25 @@ async function executeApprovedLeadImport(input: {
   if (!leadIds.length || !workJobId) return { status: "failed", detail: "The reviewed CRM import request is incomplete. No CRM records were changed." };
 
   return withSystem(async (db) => {
-    const { rows: jobs } = await db.query<{ id: string; status: string; conversation_id: string | null }>(
-      `select id, status, conversation_id from ai_work_jobs
-        where id = $1 and org_id = $2 and capability = $3 for update`,
-      [workJobId, input.orgId, LEAD_IMPORT_JOB_CAPABILITY],
+    // An approval may wait for days. Recheck the original partner and conversation under lock
+    // before writing to the CRM, even when the request was valid when it was submitted.
+    const { rows: jobs } = await db.query<{ status: string; conversation_id: string }>(
+      `select j.status, j.conversation_id
+         from ai_work_jobs j
+         join agent_instances a on a.org_id = j.org_id and a.id = j.agent_instance_id
+         join ai_growth_partners p on p.org_id = j.org_id and p.runtime_agent_instance_id = a.id
+         join chat_conversations c on c.org_id = j.org_id and c.id = j.conversation_id
+           and c.growth_partner_id = p.id and c.agent_instance_id = a.id
+        where j.id = $1 and j.org_id = $2 and j.capability = $3 and a.id = $4
+          and a.role_key = 'growth_partner' and a.enabled and a.mode <> 'paused'
+          and p.status <> 'paused' and c.deleted_at is null
+        for update of j, c for share of a, p`,
+      [workJobId, input.orgId, LEAD_IMPORT_JOB_CAPABILITY, input.agentId],
     );
-    if (!jobs[0] || jobs[0].status !== "waiting_for_approval") {
+    if (!jobs[0]) {
+      return { status: "blocked", detail: "The original Growth Partner or its conversation is unavailable. Check the workspace before requesting a new import." };
+    }
+    if (jobs[0].status !== "waiting_for_approval") {
       return { status: "blocked", detail: "This CRM import is no longer waiting for approval. No CRM records were changed." };
     }
 
@@ -270,7 +292,10 @@ async function executeApprovedLeadImport(input: {
       [workJobId, input.orgId, JSON.stringify({ approvalId: input.approvalId, imported: leads.length, publicContactsCreated: contactCount, companiesReused: reusedCount }), detail.slice(0, 1000), leads.length],
     );
     await appendWorkEvent(db, { jobId: workJobId, orgId: input.orgId, kind: "evidence", stage: "completed", message: detail });
-    await insertLeadImportNotice(db, { orgId: input.orgId, conversationId: jobs[0]!.conversation_id, workJobId, approvalId: input.approvalId, content: `CRM import approved and completed. ${detail}` });
+    await insertLeadImportNotice(db, {
+      orgId: input.orgId, conversationId: jobs[0]!.conversation_id, workJobId, approvalId: input.approvalId,
+      evidenceClass: "approved_write", content: `CRM import approved and completed. ${detail}`,
+    });
     return { status: "succeeded", detail };
   });
 }
@@ -367,24 +392,27 @@ export async function createApproval(
   return id;
 }
 
-async function expireStale(orgId: string) {
-  await withSystem(async (db) => {
-    const { rows } = await db.query<{ id: string; kind: ApprovalKind; action: Record<string, unknown> }>(
-      `update approval_requests set status = 'expired'
-       where org_id = $1 and status = 'pending' and expires_at is not null and expires_at <= now() returning id, kind, action`,
-      [orgId],
-    );
-    for (const r of rows) {
-      await db.query("insert into approval_events (approval_id, org_id, actor_kind, event) values ($1, $2, 'system', 'expired')", [r.id, orgId]);
-      if (r.kind === "lead_import") await settleLeadImportWithoutWrite(db, {
-        orgId,
-        approvalId: r.id,
-        action: r.action,
-        outcome: "expired",
-        detail: "The CRM import approval expired before a decision was made.",
-      });
-    }
-  });
+/** Settle the associated work in the same transaction, whichever caller first observes expiry. */
+async function expireStale(db: Queryable, scope: { orgId: string; approvalId?: string } | "all") {
+  const { rows } = await db.query<{ id: string; org_id: string; kind: ApprovalKind; action: Record<string, unknown> }>(
+    `update approval_requests set status = 'expired'
+      where status = 'pending' and expires_at <= now()
+        and ($1::boolean or org_id = $2)
+        and ($3::uuid is null or id = $3)
+      returning id, org_id, kind, action`,
+    scope === "all" ? [true, null, null] : [false, scope.orgId, scope.approvalId ?? null],
+  );
+  for (const row of rows) {
+    await db.query("insert into approval_events (approval_id, org_id, actor_kind, event) values ($1, $2, 'system', 'expired')", [row.id, row.org_id]);
+    if (row.kind === "lead_import") await settleLeadImportWithoutWrite(db, {
+      orgId: row.org_id,
+      approvalId: row.id,
+      action: row.action,
+      outcome: "expired",
+      detail: "The CRM import approval expired before a decision was made.",
+    });
+  }
+  return rows.length;
 }
 
 const LIST_SQL = `
@@ -399,7 +427,7 @@ const LIST_SQL = `
   left join users du on du.id = a.decided_by`;
 
 export async function listApprovals(ctx: OrgContext, filter: "pending" | "history" | "all" = "pending"): Promise<ApprovalRow[]> {
-  await expireStale(ctx.org.orgId);
+  await withSystem((db) => expireStale(db, { orgId: ctx.org.orgId }));
   const listed = await withUser(ctx.user.id, async (db) => {
     const where =
       filter === "pending" ? "a.status = 'pending'" : filter === "history" ? "a.status <> 'pending'" : "true";
@@ -483,8 +511,8 @@ export async function decideApproval(ctx: OrgContext, approvalId: string, decisi
   if (decision === "request_changes" && !cleanNote) throw new AppError("invalid_input", "Tell the team what should change.");
 
   const decided = await withSystem(async (db) => {
-    const { rows: current } = await db.query<{ risk: Risk; status: string; expires_at: Date | null }>(
-      "select risk, status, expires_at from approval_requests where id = $1 and org_id = $2",
+    const { rows: current } = await db.query<{ risk: Risk; status: string }>(
+      "select risk, status from approval_requests where id = $1 and org_id = $2",
       [approvalId, ctx.org.orgId],
     );
     const row = current[0];
@@ -504,10 +532,8 @@ export async function decideApproval(ctx: OrgContext, approvalId: string, decisi
     );
     const updated = rows[0];
     if (!updated) {
-      if (row.status === "pending" && row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) {
+      if (row.status === "pending" && await expireStale(db, { orgId: ctx.org.orgId, approvalId })) {
         // Commit the expiry (returning instead of throwing keeps this transaction from rolling back).
-        await db.query("update approval_requests set status = 'expired' where id = $1 and status = 'pending'", [approvalId]);
-        await db.query("insert into approval_events (approval_id, org_id, actor_kind, event) values ($1, $2, 'system', 'expired')", [approvalId, ctx.org.orgId]);
         return "expired" as const;
       }
       throw new AppError("conflict", "This approval was already decided.");
@@ -687,7 +713,7 @@ async function runExecutor(
       return { status: "succeeded", detail: "Hermes accepted the approval and resumed the run." };
     }
     case "lead_import": {
-      return executeApprovedLeadImport({ orgId, approvalId, action: a.action, actorUserId });
+      return executeApprovedLeadImport({ orgId, approvalId, agentId: a.agent_instance_id, action: a.action, actorUserId });
     }
     case "crm_update": {
       // A change a client's own AI employee asked to make through the CRM tools: re-validated and carried out now, as that employee.
@@ -760,11 +786,5 @@ export async function createStandingAuthorization(
 
 /** Marks every pending approval whose time has run out as expired. Safe to run repeatedly; it never decides anything. */
 export async function expireAllStaleApprovals(): Promise<number> {
-  return withSystem(async (db) => {
-    const { rows } = await db.query<{ id: string; org_id: string }>(
-      "update approval_requests set status = 'expired' where status = 'pending' and expires_at is not null and expires_at <= now() returning id, org_id",
-    );
-    for (const r of rows) await db.query("insert into approval_events (approval_id, org_id, actor_kind, event) values ($1, $2, 'system', 'expired')", [r.id, r.org_id]);
-    return rows.length;
-  });
+  return withSystem((db) => expireStale(db, "all"));
 }

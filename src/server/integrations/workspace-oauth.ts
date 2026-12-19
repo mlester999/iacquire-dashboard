@@ -257,7 +257,7 @@ export async function withWorkspaceOAuthRead<T>(
     if (!row?.credentials || row.status === "disconnected" || row.status === "needs_reauth") {
       throw new AppError("conflict", "Reconnect the provider to restore access.");
     }
-    if (!lifecycle.verify && row.knowledge_retry_at && new Date(row.knowledge_retry_at).getTime() > Date.now()) {
+    if (row.knowledge_retry_at && new Date(row.knowledge_retry_at).getTime() > Date.now()) {
       const retryAfterSeconds = Math.ceil((new Date(row.knowledge_retry_at).getTime() - Date.now()) / 1000);
       throw new AppError("rate_limited", "The provider asked us to wait before reading again.", { retryAfterSeconds });
     }
