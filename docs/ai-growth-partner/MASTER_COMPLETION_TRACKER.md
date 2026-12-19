@@ -8,7 +8,8 @@ The candidate builds on `c7efb524` and includes the second sign-in design. Relea
 
 | Area | Current implementation | Acceptance gate |
 | --- | --- | --- |
-| Authentication and Partner chat | Related auth forms share field, action and focus styles. The composer respects input method composition and disables sending during refresh. | Review responsive captures, sign-in, session and logout on the current source. |
+| Authentication and Partner chat | Related auth forms share field, action and focus styles. The composer respects input method composition and disables sending during refresh. The demo header, optional field marker and onboarding time-zone control fit 320px screens. | Local login passed 20 viewport and theme combinations, including session and logout checks. Onboarding passed 73 browser checks. Real devices and hosted identity remain external. |
+| Partner availability | Leads and Appointments use the bound Partner’s recorded state. Saving a request cannot start research. Running or retrying requires a current access and availability check. | The original Leads response had HTTP 200 with a loading shell. Both pages rendered after the fix. A 375px local save survived refresh once. The selector fit all seven widths. The 21 focused tests include permission, pause, retention and lost-response cases. |
 | Acquisition and approvals | All three expiry paths settle the linked job and leads. Execution rechecks the original Partner and conversation. Unapplied proposals no longer carry an approved-write label. | Check the isolated regression suite. Review historical stranded requests separately before any repair. |
 | Work Board | Block and retry transitions update the linked research request. Resuming schedules and triggers checks current access. Event routing supports a workspace with a single Partner. | Check isolated restart, permissions and scheduler tests. Hosted scheduling stays off. |
 | Knowledge providers | Connection verification observes the provider retry window. | Contract tests use fake transports. Live OAuth consent and provider acceptance remain external. |
@@ -16,7 +17,7 @@ The candidate builds on `c7efb524` and includes the second sign-in design. Relea
 
 The first regression batch passed 53 tests in five files. A second batch passed 41 in four files including the revised setup lease, durable research quotas, schedules and triggers. These batches overlap on the lease suite. The final mixed-workspace permission and trigger suite passed 13 tests. A late setup runner can no longer overwrite a replacement's completion. Lead research checks the daily cap again before reserving usage, and conflicting active triggers wait for a single assignment. The synthetic PostgreSQL 17 restore matched 8,219 rows, 113 ledger entries and 20,308 catalog facts before the upgrade.
 
-Use the workflow receipts for the exact candidate SHA. Prior green checks and the historical counts below do not certify this candidate.
+The synthetic PostgreSQL 17 upgrade and second recovery restore passed. The linked database still lacks the required schema. See the [database checkpoint](release-report.md#database-compatibility) for the count, downtime limitations and next decision. The file-backed restart test recovered the thread, search, memory, approved knowledge, goals, paused schedule and completed task. The hosted worker and two-tenant synthetic Hermes runs passed on `8013b315`. Use the workflow receipts for the exact candidate SHA. Prior green checks and the historical counts below do not certify this candidate.
 
 ## November 20 historical checkpoint
 

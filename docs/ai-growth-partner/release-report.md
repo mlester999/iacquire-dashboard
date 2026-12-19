@@ -8,6 +8,18 @@ The local read-only check reached PostgreSQL 17.11 through the expected Supabase
 
 The observed ledger matches 113 of 140 repository files, including the separate 0084 entry in the inventory. All 27 files from 0120 through 0146 remain pending. Absent columns include `tasks.idempotency_key`, `conversation_messages.sender_verified` and `organizations.creation_key`. Task creation, inbound-message handling and workspace creation require particular care. Keep authenticated rollout, imports, schedules, provider writes and outbound activity on hold. An observed SQLSTATE 57014 during setup maintenance means a query was cancelled. The available logs do not establish the cause. The standard CA fallback warnings indicated use of the bundled trust root.
 
+### Database compatibility
+
+Only the expected changes from 0119 to 0146 were checked against the linked endpoint. The catalog check used a read-only, repeatable-read transaction and rolled it back. Fourteen new tables, 184 columns, seven functions, 53 indexes, eight triggers, 161 constraints, 91 non-owner grants, 12 policies and 14 table-level RLS settings were absent. The existing `chat_conversations.user_id` disallows the null user required by a shared conversation. The existing default and check constraint for `web_chat_widgets.ai_role_key` still lack the Growth Partner behavior. A full comparison of managed roles, effective privileges and pre-existing definitions belongs in the approved target rehearsal.
+
+| Synthetic PostgreSQL 17.12 check | Evidence |
+| --- | --- |
+| Baseline | Four fictional workspaces, 18 people, 384 application tables and 113 ledger entries. Managed Supabase objects were emulated. |
+| Custom archive | 3,165,342 bytes, 5,760 archive entries, SHA-256 `dab994bcaf8715e7bb28461cdc8a24b42d6c2780547f6075fd1cae8a4ba4b5b4`. |
+| Two isolated restores | Both matched 8,219 rows and 20,308 normalized catalog facts. Four CHECK expressions had equivalent grouping of range bounds. The two restores took 27.621 and 15.906 seconds. |
+| Upgrade | All 27 files matched an independent clean bootstrap after each step. Final inventory was 140 ledger entries, 398 tables, 8,232 rows and 20,978 schema facts. Of 2,715 historical sender flags, 600 were verified with zero mismatches. Tenant checks found no violations across 124 populated tables. |
+| Locks and recovery | Transactions took 1.925 seconds in total without competing traffic. Exclusive locks included conversations and messages at 0121, tasks at 0137, inbound message history at 0140 and organizations at 0141. Production downtime remains unknown. A second restore recovered the baseline. Intervening production writes would require reconciliation. |
+
 The [current tracker](MASTER_COMPLETION_TRACKER.md) records the fixes under evaluation. Use fresh receipts on the pushed SHA for release decisions. Synthetic restore and model tests cannot establish production backup integrity, real inference quality or live provider acceptance. A production export, migration, deployment and authenticated smoke test each require a separate owner decision.
 
 ## Historical record from November 20, 2026
