@@ -8,7 +8,7 @@ import { dispatchCapabilityJob } from "@/server/workforce/capability-dispatch";
 import { runWorkJob } from "@/server/workforce/work-runner";
 import { addMember, createOrg, createUser, ctxFor } from "./support/fixtures";
 
-async function setup() {
+async function setup({ bound = true } = {}) {
   const org = await createOrg({ name: "Unified Partner Dispatch" });
   const owner = await createUser();
   const member = await createUser();
@@ -20,6 +20,12 @@ async function setup() {
        values ($1, 'growth_partner', 'AI Growth Partner', 'online', 'autonomous') returning id`,
       [org.id],
     );
+    if (bound) {
+      await db.query(
+        "insert into ai_growth_partners (org_id, runtime_agent_instance_id, status) values ($1, $2, 'configured')",
+        [org.id, agent.rows[0].id],
+      );
+    }
     const version = await db.query<{ id: string }>(
       `insert into agent_config_versions
          (org_id, agent_instance_id, version, settings, summary, compiled_instructions, policy_version, source, status, applied_at)
@@ -54,6 +60,18 @@ async function disableAbilities(orgId: string, agentId: string, disabledTools: s
 }
 
 describe("Growth Partner capability dispatch", () => {
+  it("refuses an online runtime that is not bound to the workspace Partner", async () => {
+    const state = await setup({ bound: false });
+    await expect(dispatchCapabilityJob(state.ownerContext, {
+      agentRole: AI_GROWTH_PARTNER_ROLE_KEY,
+      capability: "performance_snapshot",
+      title: "Review acquisition results",
+      deferKick: true,
+    })).rejects.toMatchObject({ code: "agent_unavailable" });
+    const jobs = await withSystem((db) => db.query("select 1 from ai_work_jobs where org_id = $1", [state.org.id]));
+    expect(jobs.rows).toHaveLength(0);
+  });
+
   it("queues a real reviewed Work Board job under its one runtime row", async () => {
     const state = await setup();
     const result = await dispatchCapabilityJob(state.ownerContext, {
