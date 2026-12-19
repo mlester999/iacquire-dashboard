@@ -69,6 +69,23 @@ try {
       await context.close();
     }
   }
+  const zonePage = await browser.newPage({ viewport: { width: 320, height: 812 }, timezoneId: "America/Argentina/Buenos_Aires" });
+  await zonePage.goto(base);
+  await zonePage.getByRole("heading", { name: "Tell us what your business does." }).waitFor();
+  await zonePage.evaluate(() => {
+    const key = "iaq-onboarding-preview:empty";
+    const state = JSON.parse(sessionStorage.getItem(key));
+    sessionStorage.setItem(key, JSON.stringify({ ...state, current: "a.timezone" }));
+  });
+  await zonePage.reload();
+  const deviceZone = zonePage.getByRole("button", { name: /Use my device.s time zone/ });
+  await deviceZone.waitFor();
+  check("device time zone fits a 320px phone", await deviceZone.evaluate((button) =>
+    button.getBoundingClientRect().right <= button.parentElement.getBoundingClientRect().right + 1 &&
+    button.scrollWidth <= button.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+  check("onboarding section names fit their buttons", await zonePage.locator(".onboarding-stage").evaluateAll((buttons) =>
+    buttons.length > 0 && buttons.every((button) => button.scrollWidth <= button.clientWidth)));
+  await zonePage.close();
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   page.on("pageerror", (error) => report.errors.push(error.stack ?? error.message));
   await page.goto(base);

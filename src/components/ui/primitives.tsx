@@ -130,8 +130,8 @@ export function Field({
   return (
     <div className={cn("space-y-1.5", className)}>
       <div className="flex items-baseline justify-between gap-2">
-        <Label htmlFor={htmlFor}>{label}</Label>
-        {optional && <span className="text-[12px] text-faint">Optional</span>}
+        <Label htmlFor={htmlFor} className="min-w-0">{label}</Label>
+        {optional && <span className="shrink-0 whitespace-nowrap text-[12px] text-faint">Optional</span>}
       </div>
       {children}
       {error ? (

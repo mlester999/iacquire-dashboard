@@ -3,7 +3,7 @@ import Link from "next/link";
 import { CircleAlert, CircleCheck, type LucideIcon } from "lucide-react";
 import { Logo } from "@/components/brand";
 import { Badge } from "@/components/ui/primitives";
-import { ThemeSwitch } from "@/components/demo/showroom/theme-switch";
+import { ThemeCycle, ThemeSwitch } from "@/components/demo/showroom/theme-switch";
 import type { Notice } from "@/lib/demo/outcomes";
 import "@/components/demo/showroom/showroom.css";
 
@@ -24,7 +24,8 @@ export function DemoShell({ children, wide = false }: { children: React.ReactNod
           </Link>
           <div className="flex items-center gap-2">
             <Badge tone="primary">Demo</Badge>
-            <ThemeSwitch />
+            <ThemeSwitch className="hidden min-[375px]:inline-flex" />
+            <ThemeCycle tone="surface" className="min-[375px]:hidden" />
           </div>
         </div>
       </header>

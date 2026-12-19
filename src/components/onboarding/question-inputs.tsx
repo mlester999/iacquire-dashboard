@@ -126,8 +126,8 @@ function TimezoneInput({ q, value, error, onChange, inputId = INPUT_ID }: InputP
         ))}
       </Select>
       {device && device !== current && (
-        <Button type="button" variant="soft" size="sm" onClick={() => onChange(device)}>
-          Use my device&apos;s time zone ({device.replace(/_/g, " ")})
+        <Button type="button" variant="soft" size="sm" className="h-auto min-h-11 max-w-full whitespace-normal py-2 sm:h-auto" onClick={() => onChange(device)}>
+          <span className="min-w-0 text-balance [overflow-wrap:anywhere]">Use my device&apos;s time zone ({device.replace(/_/g, " ")})</span>
         </Button>
       )}
     </div>

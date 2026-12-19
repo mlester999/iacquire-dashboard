@@ -40,6 +40,10 @@ try {
   const formViolations = (await axe(form)).filter((v) => v.impact === "serious" || v.impact === "critical");
   check(report, "1: the request page has no serious/critical axe violations at 375", formViolations.length === 0, JSON.stringify(formViolations));
   await shot(form, report, "demo-mobile-form");
+  await form.setViewportSize({ width: 320, height: 812 });
+  const theme = form.getByRole("button", { name: /^Colour theme:/ });
+  const box = await theme.boundingBox();
+  check(report, "1: the compact theme control is fully usable at 320", box && box.x >= 0 && box.x + box.width <= 320 && box.width >= 44 && box.height >= 44);
   await formContext.close();
 
   // 2. A registration through the same public API the form uses (the signed marketing door calls the same service).

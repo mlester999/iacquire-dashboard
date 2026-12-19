@@ -144,6 +144,15 @@ try {
     await page.getByRole("link", { name: "Get started" }).click();
     await page.waitForURL("**/get-started");
     await page.getByRole("heading", { level: 1 }).waitFor();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => document.fonts.ready);
+    const optional = page.getByText("Optional", { exact: true });
+    assert.equal(await optional.count(), 2);
+    assert.ok(await optional.evaluateAll((labels) => labels.every((label) => {
+      const box = label.getBoundingClientRect();
+      return box.height <= parseFloat(getComputedStyle(label).lineHeight) + 1 && box.right <= innerWidth;
+    })), "Optional labels must stay on one line on narrow phones");
+    await page.setViewportSize({ width: 390, height: 844 });
     await open(page, "/login?next=%2Fgrowth-partner");
     await page.getByRole("button", { name: "Switch to dark theme" }).click();
     await page.locator('html[data-theme="dark"]').waitFor();

@@ -74,7 +74,7 @@ export function OnboardingProgress({ current, progress, welcome, position, saveS
       </div>
 
       <nav aria-label="Setup sections" className="mt-3 md:mt-2">
-        <ol className="grid grid-cols-3 gap-1.5 md:grid-cols-6 md:gap-2">
+        <ol className="grid grid-cols-2 gap-1.5 min-[375px]:grid-cols-3 md:grid-cols-6 md:gap-2">
           {stages.map((stage) => (
             <li key={stage.id} className="min-w-0">
               <button type="button" data-state={stage.state} onClick={() => onSelect(stage.id)} disabled={disabled} aria-current={stage.state === "current" ? "step" : undefined} className="onboarding-stage">
