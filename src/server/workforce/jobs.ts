@@ -2,6 +2,7 @@ import "server-only";
 import { withSystem, withUser, type Queryable } from "@/server/db";
 import { AppError } from "@/server/errors";
 import { assertWithinLimits } from "@/server/usage";
+import { assertJobAllowed, jobGate } from "@/server/automation/job-gate";
 import type { OrgContext } from "@/server/tenancy/context";
 import { signalWorkJobCancellation } from "@/server/workforce/work-cancel";
 import { capabilityDefinition } from "@/lib/workforce-capabilities";
@@ -945,7 +946,8 @@ export async function getWorkJobView(ctx: OrgContext, jobId: string, options: { 
     attempts: job.attempts,
     cancelRequested: Boolean(job.cancel_requested_at),
     canCancel: job.capability !== "crm_lead_import" && !isTerminalWorkJobStatus(job.status) && !job.cancel_requested_at && canStopJob(ctx, job),
-    canRetry: job.capability !== "crm_lead_import" && ["failed", "blocked", "cancelled"].includes(job.status) && canRetryJob(ctx, job),
+    canRetry: job.capability !== "crm_lead_import" && ["failed", "blocked", "cancelled"].includes(job.status) && canRetryJob(ctx, job)
+      && (await withSystem((db) => jobGate(db, { orgId: ctx.org.orgId, agentId: job.agent_instance_id }))).allowed,
     canCreateTask: job.status === "completed" && ctx.can("tasks.manage"),
     conversationId: job.conversation_id,
     createdAt: new Date(job.created_at).toISOString(),
@@ -991,6 +993,7 @@ export async function retryWorkJobForUser(ctx: OrgContext, jobId: string): Promi
     if (!job) throw new AppError("not_found", "Work job not found.");
     if (job.capability === "crm_lead_import") throw new AppError("forbidden", "Request a new CRM import approval before retrying this work.");
     if (!canRetryJob(ctx, job)) throw new AppError("forbidden", "You can't retry this work.");
+    await assertJobAllowed(db, { orgId: ctx.org.orgId, agentId: job.agent_instance_id });
     if (job.capability === "lead_research") await assertWithinLimits(ctx.org.orgId, "lead_research", db);
     const retried = await retryWorkJob(db, { jobId, orgId: ctx.org.orgId });
     if (!retried) throw new AppError("conflict", "This work can't be retried from its current state.");

@@ -3,6 +3,7 @@ import { withSystem, type Queryable } from "@/server/db";
 import { AppError } from "@/server/errors";
 import { env } from "@/server/env";
 import { assertWithinLimits, recordUsage } from "@/server/usage";
+import { jobBlockCode, jobGate } from "@/server/automation/job-gate";
 import { notifyOrgRoles } from "@/server/notifications";
 import { buildRunInstructions, loadCompanyContext, loadConnection } from "@/server/workforce/service";
 import {
@@ -84,6 +85,11 @@ class ResearchBlocked extends Error {
     super(message);
     this.name = "ResearchBlocked";
   }
+}
+
+async function checkResearchAutomation(db: Queryable, job: WorkJobRow) {
+  const gate = await jobGate(db, { orgId: job.org_id, agentId: job.agent_instance_id });
+  if (!gate.allowed) throw new ResearchBlocked(gate.detail, jobBlockCode(gate.reason));
 }
 
 function missingGrowthPartnerDiscoverySource() {
@@ -324,6 +330,8 @@ export async function runLeadResearchJob(
       // Another job can consume the last daily slot after enqueue. Serialize the check and
       // usage record for this workspace in the setup transaction, before discovery starts.
       await db.query("select pg_advisory_xact_lock(hashtextextended('lead-research-usage:' || $1::text, 0))", [job.org_id]);
+      // A pause can land while waiting for the quota lock or between discovery and inference.
+      await checkResearchAutomation(db, job);
       await assertWithinLimits(job.org_id, "lead_research", db);
       const idempotencyKey = `research:${requestId}:${job.id}:${job.attempts}`;
       const { rows: run } = await db.query<{ id: string }>(
@@ -405,7 +413,10 @@ export async function runLeadResearchJob(
       requestId,
       targeting: setup.targeting,
       workerId: context.workerId,
-      beforeProviderRequest: () => assertNoToolRunScopeAvailable(setup.conn),
+      beforeProviderRequest: async () => {
+        await withSystem((db) => checkResearchAutomation(db, job));
+        await assertNoToolRunScopeAvailable(setup.conn);
+      },
       dependencies: dependencies.researchSources,
       onProgress: async (stage) => {
         await noteStage(job, context.workerId, stage, counters);
@@ -423,6 +434,7 @@ export async function runLeadResearchJob(
       throw missingGrowthPartnerDiscoverySource();
     }
     if (context.controller.signal.aborted || await requestCancelled(job.id, job.org_id)) throw new Error("work_cancelled");
+    await withSystem((db) => checkResearchAutomation(db, job));
     const started = await startAgentRun(job.agent_instance_id, job.org_id, setup.conn, {
       input: setup.input,
       instructions: setup.instructions,

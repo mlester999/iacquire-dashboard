@@ -3,6 +3,9 @@ import { createResearchAction, retryResearchAction } from "@/app/actions/leads";
 import { TOOL_INVENTORY_CONTRACT } from "@/lib/hermes-tool-inventory";
 import { withSystem } from "@/server/db";
 import { createResearchRequest, listResearchRequests } from "@/server/leads/service";
+import { cancelWorkJob, getWorkJobView, retryWorkJobForUser } from "@/server/workforce/jobs";
+import { runWorkJob } from "@/server/workforce/work-runner";
+import { automationGate } from "@/server/automation/gate";
 import { ensureAgentInstances, getAgentByRole, getGrowthPartnerAvailability, listAgents } from "@/server/workforce/service";
 import { createGrowthPartnerOnlyTenant, createLegacySixRoleTenant, type GrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
 
@@ -64,6 +67,50 @@ describe("Partner availability on Leads and Appointments", () => {
     expect((await retryResearchAction(saved.data.requestId)).ok).toBe(true);
     expect(await createResearchAction(prompt, "business", "run")).toMatchObject({ ok: true, data: { status: "queued", jobId: expect.any(String) } });
     expect(kick).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks Work Board retries and queued work when only the logical Partner is paused", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    await recordHealthyRuntime(tenant);
+    const ctx = tenant.ownerCtx;
+    const orgId = tenant.org.id;
+    const actor = { orgId, agentId: tenant.runtimeAgentId };
+    const setStatus = (status: string) => withSystem((db) => db.query(
+      "update ai_growth_partners set status = $2 where org_id = $1", [orgId, status],
+    ));
+    const saved = await createResearchRequest(ctx, {
+      prompt: "Find independent dental clinics in Singapore", campaignType: "business",
+    }, { deferKick: true, portalIntent: "run" });
+    const jobId = saved.jobId;
+    if (!jobId) throw new Error("Expected a queued Partner research job");
+    const read = async () => (await withSystem((db) => db.query(
+      `select j.status as job, j.failure_code, r.status as request, r.agent_run_id,
+              (select count(*)::int from usage_events where org_id = j.org_id and kind = 'lead_research') as charges
+         from ai_work_jobs j join lead_research_requests r on r.org_id = j.org_id and r.work_job_id = j.id
+        where j.org_id = $1 and j.id = $2`, [orgId, jobId],
+    ))).rows[0];
+    kick.mockClear();
+    expect(await cancelWorkJob(ctx, jobId)).toBe("cancelled");
+    await setStatus("paused");
+    expect(await getWorkJobView(ctx, jobId)).toMatchObject({ canRetry: false });
+    await expect(retryWorkJobForUser(ctx, jobId)).rejects.toMatchObject({ code: "agent_unavailable", message: expect.stringMatching(/paused/) });
+    expect(await read()).toMatchObject({ job: "cancelled", request: "cancelled", charges: 0 });
+    for (const scope of ["job", "reply", "followup", "outbound"] as const) {
+      expect(await withSystem((db) => automationGate(db, { ...actor, scope }))).toMatchObject({ decision: "blocked", reason: "agent_paused" });
+    }
+    await setStatus("migration_required");
+    await expect(retryWorkJobForUser(ctx, jobId)).rejects.toMatchObject({ code: "agent_unavailable" });
+    expect(kick).not.toHaveBeenCalled();
+    await setStatus("configured");
+    expect(await getWorkJobView(ctx, jobId)).toMatchObject({ canRetry: true });
+    await retryWorkJobForUser(ctx, jobId);
+    expect(kick).toHaveBeenCalledExactlyOnceWith(jobId);
+    expect(await read()).toMatchObject({ job: "queued", request: "queued" });
+    await setStatus("paused");
+    await runWorkJob(jobId);
+    expect(await read()).toMatchObject({
+      job: "blocked", failure_code: "automation_agent_paused", request: "waiting_for_agent", agent_run_id: null, charges: 0,
+    });
   });
 
   it("requires verified evidence on the bound runtime and respects membership, permissions and revocation", async () => {

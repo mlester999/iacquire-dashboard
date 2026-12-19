@@ -1,6 +1,7 @@
 import "server-only";
 import type { Queryable } from "@/server/db";
 import { AppError } from "@/server/errors";
+import { AI_GROWTH_PARTNER_ROLE_KEY } from "@/lib/agents";
 import { RUNTIME_ONLINE_STATUSES } from "@/lib/employee-runtime";
 
 /**
@@ -51,6 +52,7 @@ interface GateRow {
   org_status: string;
   pauses: string[] | null;
   agent_found: boolean;
+  role_key: string | null;
   enabled: boolean | null;
   status: string | null;
   mode: AgentMode | null;
@@ -73,7 +75,7 @@ export async function automationGate(
     `select o.status as org_status,
        (select array_agg(p.scope) from automation_pauses p join organizations po on po.id = p.org_id
          where p.active and (p.org_id = o.id or (po.kind = 'agency' and p.scope = 'agency'))) as pauses,
-       a.id is not null as agent_found, a.enabled, a.status, a.mode
+       a.id is not null as agent_found, a.enabled, a.status, a.mode, a.role_key
      from organizations o left join agent_instances a on a.org_id = o.id and a.id = $2
      where o.id = $1`,
     [input.orgId, input.agentId],
@@ -92,6 +94,20 @@ export async function automationGate(
   if (!row.enabled) return { decision: "blocked", reason: "agent_disabled", detail: "The AI runtime is disabled in this workspace." };
   const mode = row.mode ?? "approval_required";
   if (mode === "paused") return { decision: "blocked", reason: "agent_paused", detail: AI_RUNTIME_PAUSED_DETAIL };
+  // The workspace can pause its Partner independently of the connected runtime.
+  // Retained profiles continue to use their own controls and need no Partner row.
+  if (row.role_key === AI_GROWTH_PARTNER_ROLE_KEY) {
+    const { rows: [partner] } = await db.query<{ status: string }>(
+      "select status from ai_growth_partners where org_id = $1 and runtime_agent_instance_id = $2",
+      [input.orgId, input.agentId],
+    );
+    if (partner?.status === "paused") {
+      return { decision: "blocked", reason: "agent_paused", detail: "AI Growth Partner is paused." };
+    }
+    if (!partner || partner.status === "migration_required") {
+      return { decision: "blocked", reason: "agent_not_ready", detail: "Finish connecting AI Growth Partner to this workspace before running work." };
+    }
+  }
   if (!READY_STATUSES.has(row.status ?? "")) {
     return { decision: "blocked", reason: "agent_not_ready", detail: "The AI runtime needs a successful connection check." };
   }
