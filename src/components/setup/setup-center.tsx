@@ -36,6 +36,15 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
     },
   });
 
+  // The server and the first browser render must share the snapshot clock, even across a minute boundary.
+  const [clock, setClock] = React.useState(0);
+  const now = Math.max(Date.parse(data.generatedAt), clock);
+  React.useEffect(() => {
+    if (preview) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [preview]);
+
   const bySection = (section: Section) => data.tasks.filter((t) => t.section === section);
   const p = data.progress;
   const working = p.counts.in_progress + p.counts.ready_for_review;
@@ -90,7 +99,7 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
                 </span>
               )}
               <span title={formatDate(data.lastUpdatedAt, timeZone)}>
-                <InfoChip icon={<Clock />}>Last updated {relativeTime(data.lastUpdatedAt)}</InfoChip>
+                <InfoChip icon={<Clock />}>Last updated {relativeTime(data.lastUpdatedAt, now)}</InfoChip>
               </span>
               <LiveBadge connection={connection} syncedAt={syncedAt} preview={preview} />
             </div>
@@ -158,7 +167,7 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
             ) : (
               <ol className="relative space-y-3 border-l-2 border-line pl-4 sm:pl-6">
                 {list.map((t, i) => (
-                  <TaskCard key={t.id} task={t} index={i} timeZone={timeZone} highlight={changed.has(t.id)} onRespond={() => setResponding(t)} />
+                  <TaskCard key={t.id} task={t} index={i} timeZone={timeZone} now={now} highlight={changed.has(t.id)} onRespond={() => setResponding(t)} />
                 ))}
               </ol>
             )}
@@ -239,7 +248,7 @@ function Banner({ tone, icon, children, action }: { tone: "warning" | "primary" 
   );
 }
 
-function TaskCard({ task: t, index, timeZone, highlight, onRespond }: { task: ClientTaskView; index: number; timeZone: string; highlight: boolean; onRespond: () => void }) {
+function TaskCard({ task: t, index, timeZone, now, highlight, onRespond }: { task: ClientTaskView; index: number; timeZone: string; now: number; highlight: boolean; onRespond: () => void }) {
   const reduce = useReducedMotion();
   const actionable = t.action?.available;
   return (
@@ -301,7 +310,7 @@ function TaskCard({ task: t, index, timeZone, highlight, onRespond }: { task: Cl
 
           {t.status === "ready_for_review" && (
             <p className="mt-3 text-[14px] leading-relaxed text-muted">
-              {t.responded ? `Thank you. We received your response ${relativeTime(t.responded.at)} and our team is reviewing it.` : "This is ready and our team is giving it a final check."}
+              {t.responded ? `Thank you. We received your response ${relativeTime(t.responded.at, now)} and our team is reviewing it.` : "This is ready and our team is giving it a final check."}
             </p>
           )}
 
@@ -323,7 +332,7 @@ function TaskCard({ task: t, index, timeZone, highlight, onRespond }: { task: Cl
 
           <div className="mt-3 flex flex-wrap items-center gap-2 text-[12px] text-muted">
             {t.estimatedCompletionAt && t.status !== "completed" && <InfoChip icon={<CalendarClock />}>Estimated {formatDate(`${t.estimatedCompletionAt}T12:00:00Z`, "UTC")}</InfoChip>}
-            <InfoChip icon={<Clock />}>Updated {relativeTime(t.updatedAt)}</InfoChip>
+            <InfoChip icon={<Clock />}>Updated {relativeTime(t.updatedAt, now)}</InfoChip>
             {t.history.length > 0 && (
               <details className="group/h">
                 <summary className="cursor-pointer list-none rounded text-primary hover:underline [&::-webkit-details-marker]:hidden">History</summary>
