@@ -72,13 +72,14 @@ export async function saveTargetingAction(input: unknown) {
   }
 }
 
-export async function createResearchAction(prompt: string, campaignType: "business" | "influencer") {
+export async function createResearchAction(prompt: string, campaignType: "business" | "influencer", intent: "save" | "run" = "save") {
   try {
     const ctx = await requireOrgContextOrThrow("leads.research");
     if (campaignType !== "business" && campaignType !== "influencer") throw new AppError("invalid_input", "Unknown campaign type.");
+    if (intent !== "save" && intent !== "run") throw new AppError("invalid_input", "Choose whether to save or start research.");
     // The Leads workspace is a capability surface of the single client-facing Partner.
     // It must not route new work through the archived Lead Hunter profile.
-    const res = await createResearchRequest(ctx, { prompt, campaignType }, { agentRole: "growth_partner" });
+    const res = await createResearchRequest(ctx, { prompt, campaignType }, { agentRole: "growth_partner", portalIntent: intent });
     revalidatePath("/leads");
     return { ok: true as const, data: res };
   } catch (err) {
@@ -89,7 +90,7 @@ export async function createResearchAction(prompt: string, campaignType: "busine
 export async function retryResearchAction(requestId: string) {
   try {
     const ctx = await requireOrgContextOrThrow("leads.research");
-    await retryResearchRequest(ctx, requestId);
+    await retryResearchRequest(ctx, requestId, { fromPortal: true });
     revalidatePath("/leads");
     return { ok: true as const };
   } catch (err) {

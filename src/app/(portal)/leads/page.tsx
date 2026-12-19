@@ -1,8 +1,7 @@
 import { requireOrgContext } from "@/server/tenancy/context";
 import { getTargeting, listLeads, listResearchRequests } from "@/server/leads/service";
-import { getAgentByRole } from "@/server/workforce/service";
+import { getGrowthPartnerAvailability } from "@/server/workforce/service";
 import { LeadsWorkspace } from "@/components/leads/leads-workspace";
-import { canChat } from "@/lib/agents";
 
 export const metadata = { title: "Leads" };
 
@@ -13,15 +12,15 @@ export default async function LeadsPage({ searchParams }: { searchParams: Promis
     listLeads(ctx, "all"),
     listResearchRequests(ctx),
     getTargeting(ctx),
-    getAgentByRole(ctx.user.id, ctx.org.orgId, "growth_partner"),
+    getGrowthPartnerAvailability(ctx, "lead_research"),
   ]);
   return (
     <LeadsWorkspace
       leads={JSON.parse(JSON.stringify(leads))}
       requests={JSON.parse(JSON.stringify(requests))}
       targeting={targeting}
-      hunterReady={Boolean(partner?.enabled && canChat(partner.status))}
-      hunterStatus={partner?.enabled ? partner.status : "disabled"}
+      hunterReady={partner.ready}
+      hunterStatus={partner.status}
       canResearch={ctx.can("leads.research")}
       canUpload={ctx.can("leads.research") && !ctx.org.isDemo}
       canReview={ctx.can("leads.review")}

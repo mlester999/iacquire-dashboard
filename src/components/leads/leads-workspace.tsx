@@ -82,6 +82,7 @@ interface ResearchRequest {
   created_at: string;
   completed_at: string | null;
   requested_by_name: string | null;
+  retained_profile?: boolean;
   work_job_id: string | null;
   job_status: string | null;
   job_stage: string | null;
@@ -189,6 +190,7 @@ export function LeadsWorkspace(props: {
       <div data-aqi-target="leads.tabs">
       <Tabs
         id="leads-tabs"
+        className="flex-wrap"
         value={tab}
         onValueChange={setTab}
         items={[
@@ -219,7 +221,7 @@ function HunterBanner({ ready, status }: { ready: boolean; status: AgentStatus }
         <p className="flex flex-wrap items-center gap-2 text-[14px] font-semibold">
           AI Growth Partner <AgentStatusBadge status={status} />
         </p>
-        <p className="mt-0.5 text-[14px] text-muted">{ready ? "Research uses only sources enabled with saved request and spend limits in Growth Partner Settings. If no discovery source is enabled, the run stays blocked." : "Research can be saved now, but nothing runs until AI Growth Partner is connected and online."}</p>
+        <p className="mt-0.5 text-[14px] text-muted">{ready ? "Research uses only sources enabled with saved request and spend limits in Growth Partner Settings. If no discovery source is enabled, the run stays blocked." : "You can save research requests now. Choose Run now in Research history when AI Growth Partner is ready."}</p>
       </div>
     </div>
   );
@@ -643,6 +645,7 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
   const [prompt, setPrompt] = React.useState("");
   const [campaign, setCampaign] = React.useState<"business" | "influencer">("business");
   const [pending, setPending] = React.useState(false);
+  const [retrying, setRetrying] = React.useState<string | null>(null);
   const [activeJobId, setActiveJobId] = React.useState<string | null>(null);
   const running = requests.some((r) => r.status === "queued" || r.status === "running" || r.job_status === "queued" || r.job_status === "running");
 
@@ -652,19 +655,40 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
     return () => clearInterval(t);
   }, [running, router]);
 
+  const uncertain = "We couldn't confirm the request. Check Research history before trying again.";
   const submit = async () => {
+    if (pending) return;
     setPending(true);
-    const res = await createResearchAction(prompt, campaign);
-    setPending(false);
-    if (!res.ok) return toast.error(res.error);
-    toast[res.data.status === "queued" ? "success" : "info"](res.data.status === "queued" ? "Research started" : "Request saved — it will run once AI Growth Partner is online");
-    setActiveJobId(res.data.jobId ?? null);
-    setPrompt("");
-    router.refresh();
+    try {
+      const res = await createResearchAction(prompt, campaign, hunterReady ? "run" : "save");
+      if (!res.ok) return toast.error(res.error);
+      toast[res.data.status === "queued" ? "success" : "info"](res.data.status === "queued" ? "Research queued" : "Request saved. Choose Run now in Research history when AI Growth Partner is ready.");
+      setActiveJobId(res.data.jobId ?? null);
+      setPrompt((current) => current === prompt ? "" : current);
+      router.refresh();
+    } catch {
+      toast.error(uncertain);
+    } finally {
+      setPending(false);
+    }
+  };
+  const retry = async (requestId: string) => {
+    if (retrying) return;
+    setRetrying(requestId);
+    try {
+      const res = await retryResearchAction(requestId);
+      if (!res.ok) return toast.error(res.error);
+      toast.success("Research queued");
+      router.refresh();
+    } catch {
+      toast.error(uncertain);
+    } finally {
+      setRetrying(null);
+    }
   };
   const statusBadge = (s: string) => {
     const map: Record<string, ["success" | "primary" | "warning" | "danger" | "neutral", string]> = {
-      waiting_for_agent: ["warning", "Waiting for AI Growth Partner"],
+      waiting_for_agent: ["neutral", "Saved"],
       queued: ["primary", "Queued"],
       running: ["primary", "Researching"],
       completed: ["success", "Completed"],
@@ -681,7 +705,17 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
       <Panel className="lg:col-span-2" icon={<Radar />} tone="primary" title="New research request" description="Describe who you want to find. Your targeting rules are applied automatically." bodyClassName="space-y-4">
-          <Segmented id="campaign" ariaLabel="Campaign type" value={campaign} onChange={setCampaign} options={[{ value: "business", label: "Businesses" }, { value: "influencer", label: "Influencer partners (not available yet)", disabled: !INFLUENCER_RESEARCH_AVAILABLE }]} />
+          <Segmented
+            id="campaign"
+            ariaLabel="Campaign type"
+            value={campaign}
+            onChange={setCampaign}
+            className="grid w-full grid-cols-1 text-balance text-center min-[375px]:grid-cols-[auto_minmax(0,1fr)] [&>label]:min-w-0 [&>label]:px-2 [&>label]:py-1.5"
+            options={[
+              { value: "business", label: "Businesses" },
+              { value: "influencer", label: "Influencer partners (not available yet)", disabled: !INFLUENCER_RESEARCH_AVAILABLE },
+            ]}
+          />
           <Field label="What should AI Growth Partner look for?" htmlFor="research-prompt">
             <Textarea id="research-prompt" data-aqi-target="leads.research" rows={4} maxLength={1000} value={prompt} onChange={(e) => setPrompt(e.target.value)} disabled={!canResearch} placeholder="Find businesses in California that may need appointment automation." />
           </Field>
@@ -692,7 +726,7 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
           )}
           {!hunterReady && (
             <p className="flex items-start gap-2 rounded-xl border border-warning/30 bg-warning-soft/50 p-3 text-[13px] text-warning-ink">
-              <AlertCircle className="mt-0.5 size-3.5 shrink-0" /> AI Growth Partner isn&apos;t online yet, so this request will be saved but not run.
+              <AlertCircle className="mt-0.5 size-3.5 shrink-0" /> This saves your request without starting research.
             </p>
           )}
           <Button variant="brand" className="w-full" loading={pending} disabled={!canResearch || prompt.trim().length < 3} onClick={submit}>
@@ -729,24 +763,23 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
                   )}
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     {r.status === "completed" && <InfoChip icon={<CheckCircle2 />}>{r.result_count} result{r.result_count === 1 ? "" : "s"} added to review</InfoChip>}
-                    {r.status !== "completed" && r.failure_reason && <span className="text-[12px] text-danger-ink">{r.failure_reason}</span>}
+                    {r.status !== "completed" && r.failure_reason && <span className={cn("text-[12px]", r.status === "failed" ? "text-danger-ink" : "text-muted")}>{r.failure_reason}</span>}
                     {r.requested_by_name && <InfoChip>{r.requested_by_name}</InfoChip>}
                   </div>
-                  {(r.status === "waiting_for_agent" || r.status === "failed" || r.status === "cancelled" || r.job_status === "failed") && hunterReady && canResearch && (
+                  {(r.status === "waiting_for_agent" || r.status === "failed" || r.status === "cancelled" || r.job_status === "failed") && canResearch && (r.retained_profile ? (
+                    <p className="mt-2 text-[13px] text-muted">This request belongs to a previous profile. Create a new request to use AI Growth Partner.</p>
+                  ) : hunterReady && (
                     <Button
                       size="sm"
                       variant="ghost"
                       className="-ml-2 mt-1"
-                      onClick={async () => {
-                        const res = await retryResearchAction(r.id);
-                        if (!res.ok) return toast.error(res.error);
-                        toast.success("Research started");
-                        router.refresh();
-                      }}
+                      loading={retrying === r.id}
+                      disabled={retrying !== null}
+                      onClick={() => retry(r.id)}
                     >
                       <RefreshCw className="size-3.5" /> Run now
                     </Button>
-                  )}
+                  ))}
                 </li>
               ))}
             </ul>

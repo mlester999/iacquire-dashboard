@@ -5,6 +5,10 @@ import { withServiceRole, withSystem, withUser, type Queryable } from "@/server/
 import { AppError } from "@/server/errors";
 import { recordAudit } from "@/server/audit";
 import { readinessExtrasFor } from "@/server/workforce/readiness-facts";
+import { isRuntimeOnline, runtimeReadySql } from "@/lib/employee-runtime";
+import { jobGate } from "@/server/automation/job-gate";
+import { jobAbilityRefusal } from "@/server/workforce/abilities";
+import type { OrgContext } from "@/server/tenancy/context";
 import type { ReadinessExtras } from "@/lib/workforce-readiness";
 import { announceHealthObservation, recordHealthObservation, type HealthObservation } from "@/server/workforce/health-alerts";
 import { resolveCredential, saveCredential } from "@/server/security/credentials";
@@ -150,8 +154,8 @@ const AGENT_SELECT = `
   join agent_roles r on r.key = a.role_key
   left join agent_config_versions v on v.id = a.active_config_version_id`;
 
-async function attachCredentialReadiness(agents: AgentInstanceRow[]): Promise<AgentInstanceRow[]> {
-  if (!agents.length) return agents;
+async function attachCredentialReadiness<T extends { id: string }>(agents: T[]): Promise<Array<T & { credential_ready: boolean }>> {
+  if (!agents.length) return [];
   const { rows } = await withServiceRole((db) => db.query<{ agent_id: string; credential_ready: boolean }>(
     `select a.id as agent_id,
             (cred.id is not null and cred.revoked_at is null and
@@ -200,12 +204,48 @@ export async function listAgentsForSystem(orgId: string): Promise<AgentInstanceR
   return attachReadinessExtras(await attachCredentialReadiness(agents));
 }
 
-export async function getAgentByRole(userId: string, orgId: string, role: WorkforceRoleKey): Promise<AgentInstanceRow | null> {
+/** The retained profiles use a six-role requirements matrix. The unified Partner has its own readiness evidence. */
+export async function getAgentByRole(userId: string, orgId: string, role: AgentRoleKey): Promise<AgentInstanceRow | null> {
+  if (!isAgentRoleKey(role)) return null;
   const agent = await withUser(userId, async (db) => {
     const { rows } = await db.query<AgentInstanceRow>(`${AGENT_SELECT} where a.org_id = $1 and a.role_key = $2`, [orgId, role]);
     return rows[0] ?? null;
   });
   return agent ? (await attachReadinessExtras(await attachCredentialReadiness([agent])))[0] : null;
+}
+
+/** Only the two display values are exposed. No legacy fallback, credential retrieval or live health check. */
+export async function getGrowthPartnerAvailability(ctx: OrgContext, purpose: "lead_research" | "chat"): Promise<{ ready: boolean; status: AgentStatus }> {
+  const unavailable = (status: AgentStatus) => ({ ready: false, status });
+  if (!ctx.can("agents.use") || ctx.org.kind !== "client") return unavailable("disabled");
+  const orgId = ctx.org.orgId;
+  const { rows } = await withUser(ctx.user.id, (db) => db.query<{
+    id: string; enabled: boolean; status: AgentStatus; mode: string; partner_status: string; verified: boolean;
+  }>(
+    `select a.id, a.enabled, a.status, a.mode, p.status as partner_status,
+            (${runtimeReadySql("a")} and a.last_health_check_at is not null and a.hermes_profile is not null
+             and p.current_version is not null
+             and exists (select 1 from chat_conversations c where c.org_id = p.org_id
+                         and c.growth_partner_id = p.id and c.agent_instance_id = a.id and c.deleted_at is null)) as verified
+       from ai_growth_partners p
+       join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id and a.role_key = $2
+      where p.org_id = $1`,
+    [orgId, AI_GROWTH_PARTNER_ROLE_KEY],
+  ));
+  const runtime = rows[0];
+  if (!runtime || !runtime.enabled || runtime.partner_status === "paused" || runtime.mode === "paused") return unavailable("disabled");
+  if (runtime.partner_status === "migration_required") return unavailable("setup_required");
+  if (!runtime.verified) return unavailable(isRuntimeOnline(runtime.status) ? "setup_required" : runtime.status);
+  const [connection] = await attachCredentialReadiness([runtime]);
+  if (!connection.credential_ready) return unavailable("setup_required");
+  if (purpose === "lead_research") {
+    const allowed = await withSystem(async (db) => {
+      const actor = { orgId, agentId: runtime.id };
+      return (await jobGate(db, actor)).allowed && !(await jobAbilityRefusal(db, { ...actor, capability: purpose }));
+    });
+    if (!allowed) return unavailable("disabled");
+  }
+  return { ready: true, status: runtime.status };
 }
 
 export async function listConfigVersions(userId: string, agentId: string) {

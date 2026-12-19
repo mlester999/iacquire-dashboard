@@ -377,6 +377,7 @@ export function Segmented<V extends string>({
   id,
   size = "md",
   ariaLabel,
+  className,
 }: {
   value: V;
   onChange: (v: V) => void;
@@ -384,10 +385,11 @@ export function Segmented<V extends string>({
   id: string;
   size?: "sm" | "md";
   ariaLabel: string;
+  className?: string;
 }) {
   const groupName = React.useId();
   return (
-    <div role="radiogroup" aria-label={ariaLabel} className="inline-flex max-w-full overflow-x-auto rounded-xl border border-line bg-surface-2 p-0.5 sm:overflow-visible">
+    <div role="radiogroup" aria-label={ariaLabel} className={cn("inline-flex max-w-full overflow-x-auto rounded-xl border border-line bg-surface-2 p-0.5 sm:overflow-visible", className)}>
       {options.map((o) => (
         <label
           key={o.value}

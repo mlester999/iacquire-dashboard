@@ -1,9 +1,17 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LeadsWorkspace } from "@/components/leads/leads-workspace";
 import { targetingSchema } from "@/lib/leads-targeting";
+import { createResearchAction, retryResearchAction } from "@/app/actions/leads";
+import { toast } from "sonner";
+
+vi.mock("@/app/actions/leads", async (original) => ({
+  ...(await original<typeof import("@/app/actions/leads")>()),
+  createResearchAction: vi.fn(),
+  retryResearchAction: vi.fn(),
+}));
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh() {}, push() {}, replace() {} }),
@@ -11,7 +19,11 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
 
 const baseLead = {
   id: "a8ba9880-2ca7-40f4-9580-0d6711a40001",
@@ -44,7 +56,8 @@ const baseLead = {
   created_at: "2026-11-04T10:00:00.000Z",
 };
 
-function renderWorkspace(lead: React.ComponentProps<typeof LeadsWorkspace>["leads"][number], canUpload = false, initialTab = "review") {
+type WorkspaceProps = React.ComponentProps<typeof LeadsWorkspace>;
+function renderWorkspace(lead: WorkspaceProps["leads"][number], canUpload = false, initialTab = "review", research: Partial<Pick<WorkspaceProps, "requests" | "hunterReady" | "hunterStatus">> = {}) {
   return render(
     <LeadsWorkspace
       leads={[lead]}
@@ -58,11 +71,49 @@ function renderWorkspace(lead: React.ComponentProps<typeof LeadsWorkspace>["lead
       canExport={false}
       initialTab={initialTab}
       timeZone="UTC"
+      {...research}
     />,
   );
 }
 
 describe("lead signal review", () => {
+  it.each([true, false])("keeps the prompt and clears the busy state after a lost response (ready=%s)", async (ready) => {
+    const error = vi.spyOn(toast, "error").mockReturnValue(1);
+    vi.mocked(createResearchAction).mockRejectedValueOnce(new Error("private transport details"));
+    renderWorkspace(baseLead, false, "research", { hunterReady: ready, hunterStatus: ready ? "online" : "setup_required" });
+    const prompt = "Find dental clinics in Singapore";
+    const field = screen.getByLabelText("What should AI Growth Partner look for?");
+    fireEvent.change(field, { target: { value: prompt } });
+    const button = screen.getByRole("button", { name: ready ? "Start research" : "Save request" });
+    fireEvent.click(button);
+    await waitFor(() => expect(error).toHaveBeenCalledWith("We couldn't confirm the request. Check Research history before trying again."));
+    expect(createResearchAction).toHaveBeenCalledExactlyOnceWith(prompt, "business", ready ? "run" : "save");
+    expect(field).toHaveProperty("value", prompt);
+    expect(button).toHaveProperty("disabled", false);
+  });
+
+  it("shows saved requests neutrally, retains previous profiles for review and handles a lost retry response", async () => {
+    const error = vi.spyOn(toast, "error").mockReturnValue(1);
+    vi.mocked(retryResearchAction).mockRejectedValueOnce(new Error("private transport details"));
+    const saved = {
+      id: "saved", prompt: "Find dental clinics", campaign_type: "business", status: "waiting_for_agent",
+      created_at: "2026-11-04T10:00:00.000Z", completed_at: null, result_count: 0, failure_reason: "Saved without starting research.",
+      requested_by_name: null, work_job_id: null, job_status: null, job_stage: null, job_stage_label: null, job_progress: null,
+    };
+    renderWorkspace(baseLead, false, "research", { requests: [
+      saved,
+      { ...saved, id: "old", prompt: "Previous request", retained_profile: true, failure_reason: null },
+    ] });
+    expect(screen.getByText(saved.failure_reason).className).not.toContain("text-danger");
+    expect(screen.getByText("Previous request")).toBeTruthy();
+    expect(screen.getByText(/Create a new request to use AI Growth Partner/)).toBeTruthy();
+    const retry = screen.getByRole("button", { name: "Run now" });
+    fireEvent.click(retry);
+    await waitFor(() => expect(error).toHaveBeenCalledWith("We couldn't confirm the request. Check Research history before trying again."));
+    expect(retryResearchAction).toHaveBeenCalledExactlyOnceWith(saved.id);
+    expect(retry).toHaveProperty("disabled", false);
+  });
+
   it("shows the cited source, timestamp, confidence estimate and server qualification action", async () => {
     renderWorkspace(baseLead);
     fireEvent.click(screen.getByRole("row", { name: /Evidence Clinic/ }));

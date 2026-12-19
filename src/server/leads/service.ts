@@ -19,6 +19,7 @@ import { findLeadDuplicates, lockLeadIntake, normalizeDomain, sanitizeQualificat
 import { parsePublicUrl } from "@/server/onboarding/website";
 import type { OrgContext } from "@/server/tenancy/context";
 import { resolveActorAgent } from "@/server/workforce/partner-runtime";
+import { getGrowthPartnerAvailability } from "@/server/workforce/service";
 
 export { targetingSchema };
 export type { Targeting };
@@ -99,9 +100,10 @@ async function growthPartnerConversationId(db: Queryable, orgId: string, agentId
 export async function createResearchRequest(
   ctx: OrgContext,
   input: { prompt: string; campaignType: "business" | "influencer" },
-  options: { conversationId?: string | null; deferKick?: boolean; agentRole?: WorkforceRoleKey } = {},
+  options: { conversationId?: string | null; deferKick?: boolean; agentRole?: WorkforceRoleKey; portalIntent?: "save" | "run" } = {},
 ) {
   if (!ctx.can("leads.research")) throw new AppError("forbidden", "Only owners and admins can request lead research.");
+  if (options.portalIntent === "run" && !ctx.can("agents.use")) throw new AppError("forbidden", "You don't have access to run AI research.");
   const selection = await withSystem(async (db) => {
     const resolved = options.agentRole ? null : await resolveActorAgent(db, ctx.org.orgId, "lead_hunter");
     const role = options.agentRole ?? (resolved?.viaPartner ? resolved.roleKey : "lead_hunter");
@@ -131,11 +133,18 @@ export async function createResearchRequest(
   const gate = connected && agent
     ? await withSystem((db) => jobGate(db, { orgId: ctx.org.orgId, agentId: agent.id }))
     : null;
-  const ready = connected && gate?.allowed === true;
-  const waitingReason = agentRole === "growth_partner" && !partnerConversationId
+  // A save is never an authorization to run, even if setup finished after the page loaded.
+  // Internal callers keep their existing runtime-specific gates. The portal only offers the bound Partner.
+  const ready = connected && gate?.allowed === true && (options.portalIntent === undefined
+    || (options.portalIntent === "run" && agentRole === "growth_partner" && (await getGrowthPartnerAvailability(ctx, "lead_research")).ready));
+  const waitingReason = options.portalIntent === "save"
+    ? "Saved without starting research. Choose Run now when you're ready."
+    : agentRole === "growth_partner" && !partnerConversationId
     ? "The permanent AI Growth Partner conversation is not available yet, so no research has run."
     : gate && !gate.allowed
     ? gate.detail
+    : options.portalIntent === "run"
+    ? "AI Growth Partner is not ready for research. Check setup and allowed actions before trying again."
     : workforceRoleShortName(agentRole) + " isn't connected yet, so no research has run.";
   if (ready) await assertWithinLimits(ctx.org.orgId, "lead_research");
 
@@ -174,8 +183,9 @@ export async function createResearchRequest(
 }
 
 /** Re-runs a saved research request after its assigned runtime becomes available. Never automatic. */
-export async function retryResearchRequest(ctx: OrgContext, requestId: string) {
+export async function retryResearchRequest(ctx: OrgContext, requestId: string, options: { fromPortal?: boolean } = {}) {
   if (!ctx.can("leads.research")) throw new AppError("forbidden", "Only owners and admins can run lead research.");
+  if (options.fromPortal && !ctx.can("agents.use")) throw new AppError("forbidden", "You don't have access to run AI research.");
   const selection = await withSystem(async (db) => {
     const roleRow = (await db.query<{ agent_role: string }>(
       "select agent_role from lead_research_requests where id = $1 and org_id = $2",
@@ -203,6 +213,12 @@ export async function retryResearchRequest(ctx: OrgContext, requestId: string) {
   }
   const agentRole = selection.role;
   const agent = selection.agent;
+  if (options.fromPortal && agentRole !== "growth_partner") {
+    throw new AppError("conflict", "This request belongs to a previous profile. Create a new request to use AI Growth Partner.");
+  }
+  if (options.fromPortal && !(await getGrowthPartnerAvailability(ctx, "lead_research")).ready) {
+    throw new AppError("agent_unavailable", "AI Growth Partner is not ready for research. Check setup and allowed actions before trying again.");
+  }
   if (!agent?.enabled || !canChat(agent.status)) throw new AppError("agent_unavailable", workforceRoleShortName(agentRole) + " isn't connected yet.");
   const partnerConversationId = agentRole === "growth_partner"
     ? await withSystem((db) => growthPartnerConversationId(db, ctx.org.orgId, agent.id))
@@ -426,10 +442,13 @@ export async function listResearchRequests(ctx: OrgContext) {
   return withUser(ctx.user.id, async (db) => {
     const { rows } = await db.query<{
       id: string; prompt: string; campaign_type: string; status: string; result_count: number; failure_reason: string | null;
-      created_at: Date; completed_at: Date | null; requested_by_name: string | null;
+      created_at: Date; completed_at: Date | null; requested_by_name: string | null; retained_profile: boolean;
       work_job_id: string | null; job_status: string | null; job_stage: string | null; job_stage_label: string | null; job_progress: Record<string, unknown> | null;
     }>(
       `select r.id, r.prompt, r.campaign_type, r.status, r.result_count, r.failure_reason, r.created_at, r.completed_at, u.full_name as requested_by_name,
+              (r.agent_role <> 'growth_partner' and exists (
+                select 1 from agent_instances a where a.org_id = r.org_id and a.role_key = r.agent_role
+              )) as retained_profile,
               r.work_job_id, j.status as job_status, j.stage as job_stage, j.progress as job_progress
        from lead_research_requests r
        left join users u on u.id = r.requested_by

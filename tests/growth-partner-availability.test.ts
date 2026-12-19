@@ -1,0 +1,122 @@
+import { describe, expect, it, vi } from "vitest";
+import { createResearchAction, retryResearchAction } from "@/app/actions/leads";
+import { TOOL_INVENTORY_CONTRACT } from "@/lib/hermes-tool-inventory";
+import { withSystem } from "@/server/db";
+import { createResearchRequest, listResearchRequests } from "@/server/leads/service";
+import { ensureAgentInstances, getAgentByRole, getGrowthPartnerAvailability, listAgents } from "@/server/workforce/service";
+import { createGrowthPartnerOnlyTenant, createLegacySixRoleTenant, type GrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
+
+const { kick, requireContext } = vi.hoisted(() => ({ kick: vi.fn(), requireContext: vi.fn() }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("@/server/tenancy/context", async (original) => ({
+  ...(await original<typeof import("@/server/tenancy/context")>()),
+  requireOrgContextOrThrow: requireContext,
+}));
+vi.mock("@/server/workforce/work-kick", async (original) => ({
+  ...(await original<typeof import("@/server/workforce/work-kick")>()),
+  kickWorkJob: kick,
+}));
+
+// Recorded database evidence only. Nothing resolves a secret or opens a provider connection.
+async function recordHealthyRuntime(tenant: GrowthPartnerOnlyTenant) {
+  return withSystem(async (db) => {
+    const { rows } = await db.query<{ id: string }>(
+      "insert into integration_credentials (org_id, provider, label, ciphertext, fingerprint) values ($1, 'hermes', 'fixture', 'x', 'f') returning id",
+      [tenant.org.id],
+    );
+    await db.query(
+      `update agent_instances set last_health_ok = true, last_health_check_at = now(), credential_id = $2,
+              hermes_profile = $3, tool_inventory_contract = $4, tool_inventory_digest = $5,
+              tool_inventory_tool_count = 5, tool_inventory_verified_at = now(), tool_inventory_expires_at = now() + interval '2 minutes'
+        where id = $1 and org_id = $6`,
+      [tenant.runtimeAgentId, rows[0].id, `c-test-${tenant.org.id}`, TOOL_INVENTORY_CONTRACT, "a".repeat(64), tenant.org.id],
+    );
+    return rows[0].id;
+  });
+}
+
+describe("Partner availability on Leads and Appointments", () => {
+  it("never auto-starts a saved request and rechecks both start and retry on the server", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    const ctx = tenant.ownerCtx;
+    requireContext.mockResolvedValue(ctx);
+    const prompt = "Find independent dental clinics in Singapore";
+    expect((await getGrowthPartnerAvailability(ctx, "lead_research")).ready).toBe(false);
+    await recordHealthyRuntime(tenant);
+    const saved = await createResearchAction(prompt, "business", "save");
+    if (!saved.ok) throw new Error(saved.error);
+    expect(saved.data).toMatchObject({ status: "waiting_for_agent", jobId: null });
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [tenant.org.id]));
+    const stale = await createResearchAction(prompt, "business", "run");
+    expect(stale).toMatchObject({ ok: true, data: { status: "waiting_for_agent", jobId: null } });
+    expect((await retryResearchAction(saved.data.requestId)).ok).toBe(false);
+    const held = await withSystem((db) => db.query(
+      "select count(*)::int as jobs from ai_work_jobs where org_id = $1", [tenant.org.id],
+    ));
+    expect(held.rows[0]).toEqual({ jobs: 0 });
+    expect(kick).not.toHaveBeenCalled();
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'configured' where org_id = $1", [tenant.org.id]));
+    requireContext.mockResolvedValue({ ...ctx, can: (permission: Parameters<typeof ctx.can>[0]) => permission !== "agents.use" && ctx.can(permission) });
+    expect((await createResearchAction(prompt, "business", "run")).ok).toBe(false);
+    expect((await retryResearchAction(saved.data.requestId)).ok).toBe(false);
+    expect(kick).not.toHaveBeenCalled();
+    requireContext.mockResolvedValue(ctx);
+    expect((await retryResearchAction(saved.data.requestId)).ok).toBe(true);
+    expect(await createResearchAction(prompt, "business", "run")).toMatchObject({ ok: true, data: { status: "queued", jobId: expect.any(String) } });
+    expect(kick).toHaveBeenCalledTimes(2);
+  });
+
+  it("requires verified evidence on the bound runtime and respects membership, permissions and revocation", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    const ctx = tenant.ownerCtx;
+    expect(await getGrowthPartnerAvailability(ctx, "lead_research")).toEqual({ ready: false, status: "setup_required" });
+    const credentialId = await recordHealthyRuntime(tenant);
+    expect(await getGrowthPartnerAvailability(ctx, "lead_research")).toEqual({ ready: true, status: "online" });
+    expect(await getGrowthPartnerAvailability(ctx, "chat")).toEqual({ ready: true, status: "online" });
+    const other = await createLegacySixRoleTenant();
+    expect((await getGrowthPartnerAvailability({ ...ctx, user: other.ownerCtx.user }, "chat")).ready).toBe(false);
+    expect((await getGrowthPartnerAvailability({ ...ctx, can: () => false }, "lead_research")).ready).toBe(false);
+    await withSystem((db) => db.query("update integration_credentials set revoked_at = now() where id = $1", [credentialId]));
+    expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(false);
+    expect(await tenant.legacyAgentRowCount()).toBe(0);
+  });
+
+  it("does not treat an absent conversation or a missing active Business Brain as ready", async () => {
+    for (const options of [{ conversation: "none" }, { brain: "none" }] as const) {
+      const tenant = await createGrowthPartnerOnlyTenant(options);
+      await recordHealthyRuntime(tenant);
+      expect((await getGrowthPartnerAvailability(tenant.ownerCtx, "lead_research")).ready).toBe(false);
+      expect((await getGrowthPartnerAvailability(tenant.ownerCtx, "chat")).ready).toBe(false);
+    }
+  });
+
+  it("keeps legacy prerequisites separate and never substitutes another profile in a mixed workspace", async () => {
+    const legacy = await createLegacySixRoleTenant();
+    expect((await getGrowthPartnerAvailability(legacy.ownerCtx, "lead_research")).ready).toBe(false);
+    const tenant = await createGrowthPartnerOnlyTenant();
+    const ctx = tenant.ownerCtx;
+    await recordHealthyRuntime(tenant);
+    await withSystem(async (db) => {
+      await ensureAgentInstances(tenant.org.id, db);
+      await db.query("update agent_instances set status = 'online', enabled = true where org_id = $1 and role_key <> 'growth_partner'", [tenant.org.id]);
+    });
+    expect(await listAgents(tenant.owner.id, tenant.org.id)).toHaveLength(6);
+    const hunter = await getAgentByRole(tenant.owner.id, tenant.org.id, "lead_hunter");
+    expect(hunter?.readiness_extras?.requirements).toContainEqual(expect.objectContaining({ key: "lead_targeting", blocking: true, met: false }));
+    expect((await getGrowthPartnerAvailability(ctx, "lead_research")).ready).toBe(true);
+    await withSystem((db) => db.query("insert into automation_pauses (org_id, scope, active) values ($1, 'agency', true)", [tenant.org.id]));
+    const retained = await createResearchRequest(ctx, { prompt: "Find roofing companies in Orlando", campaignType: "business" }, { agentRole: "lead_hunter", deferKick: true });
+    expect(retained.status).toBe("waiting_for_agent");
+    expect((await getGrowthPartnerAvailability(ctx, "lead_research")).ready).toBe(false);
+    expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(true);
+    await withSystem((db) => db.query("delete from automation_pauses where org_id = $1", [tenant.org.id]));
+    requireContext.mockResolvedValue(ctx);
+    expect(await retryResearchAction(retained.requestId)).toMatchObject({ ok: false, error: expect.stringMatching(/previous profile/) });
+    expect(await listResearchRequests(ctx)).toContainEqual(expect.objectContaining({
+      id: retained.requestId, retained_profile: true, status: "waiting_for_agent", work_job_id: null,
+    }));
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [tenant.org.id]));
+    expect(await getGrowthPartnerAvailability(ctx, "lead_research")).toEqual({ ready: false, status: "disabled" });
+    expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(false);
+  });
+});

@@ -50,15 +50,21 @@ describe("Growth Partner research-source settings action", () => {
     mocks.createResearchRequest.mockReset();
   });
 
-  it("routes new Leads workspace research through the unified Growth Partner identity", async () => {
-    await createResearchAction("Find roofing companies in Orlando", "business");
+  it.each(["save", "run", undefined] as const)("passes the user's %s intent only to the unified Growth Partner", async (intent) => {
+    await createResearchAction("Find roofing companies in Orlando", "business", intent);
 
     expect(mocks.requireOrgContextOrThrow).toHaveBeenCalledWith("leads.research");
     expect(mocks.createResearchRequest).toHaveBeenCalledWith(
       mocks.context,
       { prompt: "Find roofing companies in Orlando", campaignType: "business" },
-      { agentRole: "growth_partner" },
+      { agentRole: "growth_partner", portalIntent: intent ?? "save" },
     );
+  });
+
+  it("refuses a malformed research intent before saving or queuing work", async () => {
+    const result = await createResearchAction("Find roofing companies in Orlando", "business", "unknown" as never);
+    expect(result.ok).toBe(false);
+    expect(mocks.createResearchRequest).not.toHaveBeenCalled();
   });
 
   it("requires the lead-research permission and saves bounded OpenStreetMap settings without starting research", async () => {

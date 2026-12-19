@@ -3,12 +3,11 @@ import { requireOrgContext } from "@/server/tenancy/context";
 import { isInternalAgencyCrmMember } from "@/server/crm/actor";
 import { nativeAppointmentsHome } from "@/server/calendars/schedule";
 import { getAppointments } from "@/server/queries/business";
-import { getAgentByRole } from "@/server/workforce/service";
+import { getGrowthPartnerAvailability } from "@/server/workforce/service";
 import { listPendingBookings } from "@/server/appointments/overview";
 import { getPolicyView } from "@/server/appointments/settings";
 import { AppointmentsView } from "@/components/appointments/appointments-view";
 import { NotConnected } from "@/components/not-connected";
-import { canChat } from "@/lib/agents";
 import { CalendarDays } from "lucide-react";
 import { PageHero } from "@/components/ui/workspace";
 
@@ -25,7 +24,7 @@ export default async function AppointmentsPage() {
   }
   const [data, partner, pending, policy] = await Promise.all([
     getAppointments(ctx),
-    getAgentByRole(ctx.user.id, ctx.org.orgId, "growth_partner"),
+    getGrowthPartnerAvailability(ctx, "chat"),
     listPendingBookings(ctx),
     getPolicyView(ctx),
   ]);
@@ -38,7 +37,7 @@ export default async function AppointmentsPage() {
           timeZone={ctx.org.timezone}
           lastSync={data.integration?.last_checked_at ? new Date(data.integration.last_checked_at).toISOString() : null}
           canRefresh={ctx.can("integrations.view") && !ctx.org.isDemo}
-          partnerReady={Boolean(partner?.enabled && canChat(partner.status))}
+          partnerReady={partner.ready}
           pending={pending}
           policy={policy}
           canBook={ctx.can("appointments.book")}
