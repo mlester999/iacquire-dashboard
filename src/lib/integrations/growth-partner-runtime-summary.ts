@@ -1,4 +1,12 @@
-export function growthPartnerRuntimeSummary(online: number, enabled: number) {
+export function growthPartnerRuntimeSummary(online: number, saved: number, paused = false) {
+  if (paused) {
+    return {
+      value: "Paused",
+      status: "paused" as const,
+      detail: "New work is paused for this workspace.",
+      body: "Your AI Growth Partner is paused. A workspace manager can review the settings before resuming work.",
+    };
+  }
   if (online > 0) {
     return {
       value: "Ready",
@@ -7,7 +15,7 @@ export function growthPartnerRuntimeSummary(online: number, enabled: number) {
       body: "Your AI Growth Partner uses one dedicated runtime profile in this private workspace.",
     };
   }
-  if (enabled > 0) {
+  if (saved > 0) {
     return {
       value: "Needs attention",
       status: "degraded" as const,

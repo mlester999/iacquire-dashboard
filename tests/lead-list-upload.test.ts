@@ -174,7 +174,25 @@ describe("workspace CSV lead intake", () => {
     expect(retry.rows).toEqual([{ evidence: "approved_write" }]);
   });
 
-  it.each(["partner paused", "runtime disabled", "runtime paused"])("holds a pending CRM import when its original authorization changes (%s)", async (change) => {
+  it("refuses a new CRM import before creating an approval or job when Partner migration is required", async () => {
+    const { context, org } = await createWorkspace();
+    await saveLeadListUpload(context, [HEADERS, ACME].join("\n"), true);
+    const [lead] = await listLeads(context);
+    await reviewLeads(context, [lead.id], "approve");
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'migration_required' where org_id = $1", [org.id]));
+    await expect(requestCrmImport(context, [lead.id])).rejects.toMatchObject({ code: "conflict" });
+    const result = await withSystem((db) => db.query(
+      `select crm_sync_status, crm_company_id,
+              (select count(*)::int from approval_requests where org_id = $1 and kind = 'lead_import') as approvals,
+              (select count(*)::int from ai_work_jobs where org_id = $1 and capability = 'crm_lead_import') as jobs,
+              (select count(*)::int from crm_companies where org_id = $1) as companies
+         from leads where org_id = $1 and id = $2`,
+      [org.id, lead.id],
+    ));
+    expect(result.rows).toEqual([{ crm_sync_status: "not_synced", crm_company_id: null, approvals: 0, jobs: 0, companies: 0 }]);
+  });
+
+  it.each(["partner paused", "migration required", "runtime disabled", "runtime paused"])("holds a pending CRM import when its original authorization changes (%s)", async (change) => {
     const { context, org } = await createWorkspace();
     await saveLeadListUpload(context, [HEADERS, ACME].join("\n"), true);
     const [lead] = await listLeads(context);
@@ -183,6 +201,8 @@ describe("workspace CSV lead intake", () => {
     await withSystem(async (db) => {
       if (change === "partner paused") {
         await db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [org.id]);
+      } else if (change === "migration required") {
+        await db.query("update ai_growth_partners set status = 'migration_required' where org_id = $1", [org.id]);
       } else if (change === "runtime disabled") {
         await db.query("update agent_instances set enabled = false where org_id = $1 and role_key = 'growth_partner'", [org.id]);
       } else {

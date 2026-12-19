@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { createResearchAction, retryResearchAction } from "@/app/actions/leads";
 import { TOOL_INVENTORY_CONTRACT } from "@/lib/hermes-tool-inventory";
+import { getGrowthPartnerControlState } from "@/server/ai-growth-partner/service";
 import { withSystem } from "@/server/db";
 import { createResearchRequest, listResearchRequests } from "@/server/leads/service";
 import { cancelWorkJob, getWorkJobView, retryWorkJobForUser } from "@/server/workforce/jobs";
 import { runWorkJob } from "@/server/workforce/work-runner";
 import { automationGate } from "@/server/automation/gate";
-import { ensureAgentInstances, getAgentByRole, getGrowthPartnerAvailability, listAgents } from "@/server/workforce/service";
+import { ensureAgentInstances, getAgentByRole, getGrowthPartnerAvailability, integrationRuntimeSummary, listAgents } from "@/server/workforce/service";
 import { createGrowthPartnerOnlyTenant, createLegacySixRoleTenant, type GrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
 
 const { kick, requireContext } = vi.hoisted(() => ({ kick: vi.fn(), requireContext: vi.fn() }));
@@ -69,6 +70,45 @@ describe("Partner availability on Leads and Appointments", () => {
     expect(kick).toHaveBeenCalledTimes(2);
   });
 
+  it("shows a healthy but mode-paused runtime as paused on the Work Board without hiding migration review", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant({ mode: "paused" });
+    await recordHealthyRuntime(tenant);
+    const read = () => getGrowthPartnerControlState(tenant.ownerCtx);
+    expect(await integrationRuntimeSummary(tenant.ownerCtx)).toMatchObject({ value: "Paused" });
+    expect(await read()).toMatchObject({
+      status: "paused", runtimeEnabled: true, runtimeStatus: "online", runtimeHealthOk: true,
+    });
+    await withSystem((db) => db.query(
+      "update agent_instances set mode = 'approval_required' where id = $1 and org_id = $2",
+      [tenant.runtimeAgentId, tenant.org.id],
+    ));
+    expect(await read()).toMatchObject({ status: "configured" });
+    await withSystem(async (db) => {
+      await db.query("update agent_instances set mode = 'paused' where id = $1 and org_id = $2", [tenant.runtimeAgentId, tenant.org.id]);
+      await db.query("update ai_growth_partners set status = 'migration_required' where org_id = $1", [tenant.org.id]);
+    });
+    expect(await read()).toMatchObject({ status: "migration_required" });
+    expect(await integrationRuntimeSummary(tenant.ownerCtx)).toMatchObject({ value: "Needs attention" });
+  });
+
+  it("does not count a detached, logically paused or hidden profile as connected on Integrations", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    await recordHealthyRuntime(tenant);
+    const ctx = tenant.ownerCtx;
+    expect(await integrationRuntimeSummary(ctx)).toMatchObject({ value: "Ready" });
+    for (const denied of ["agents.use", "integrations.view"]) {
+      expect(await integrationRuntimeSummary({ ...ctx, can: (key) => key !== denied && ctx.can(key) })).toBeNull();
+    }
+    const other = await createGrowthPartnerOnlyTenant({ conversation: "none" });
+    expect(await integrationRuntimeSummary({ ...ctx, user: other.ownerCtx.user })).toMatchObject({ value: "Not set up" });
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [tenant.org.id]));
+    expect(await integrationRuntimeSummary(ctx)).toMatchObject({ value: "Paused" });
+    await recordHealthyRuntime(other);
+    await withSystem((db) => db.query("update ai_growth_partners set runtime_agent_instance_id = null where org_id = $1", [other.org.id]));
+    expect(await integrationRuntimeSummary(other.ownerCtx)).toMatchObject({ value: "Needs attention" });
+    expect((await getGrowthPartnerAvailability(other.ownerCtx, "chat")).ready).toBe(false);
+  });
+
   it("blocks Work Board retries and queued work when only the logical Partner is paused", async () => {
     const tenant = await createGrowthPartnerOnlyTenant();
     await recordHealthyRuntime(tenant);
@@ -124,6 +164,7 @@ describe("Partner availability on Leads and Appointments", () => {
     expect((await getGrowthPartnerAvailability({ ...ctx, user: other.ownerCtx.user }, "chat")).ready).toBe(false);
     expect((await getGrowthPartnerAvailability({ ...ctx, can: () => false }, "lead_research")).ready).toBe(false);
     await withSystem((db) => db.query("update integration_credentials set revoked_at = now() where id = $1", [credentialId]));
+    expect(await integrationRuntimeSummary(ctx)).toMatchObject({ value: "Needs attention" });
     expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(false);
     expect(await tenant.legacyAgentRowCount()).toBe(0);
   });

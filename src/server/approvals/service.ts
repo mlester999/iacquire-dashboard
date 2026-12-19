@@ -188,7 +188,7 @@ async function executeApprovedLeadImport(input: {
            and c.growth_partner_id = p.id and c.agent_instance_id = a.id
         where j.id = $1 and j.org_id = $2 and j.capability = $3 and a.id = $4
           and a.role_key = 'growth_partner' and a.enabled and a.mode <> 'paused'
-          and p.status <> 'paused' and c.deleted_at is null
+          and p.status not in ('paused', 'migration_required') and c.deleted_at is null
         for update of j, c for share of a, p`,
       [workJobId, input.orgId, LEAD_IMPORT_JOB_CAPABILITY, input.agentId],
     );

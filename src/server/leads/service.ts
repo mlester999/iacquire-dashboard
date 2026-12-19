@@ -587,7 +587,7 @@ export async function requestCrmImport(ctx: OrgContext, leadIds: string[]) {
          from ai_growth_partners p
          join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id and a.role_key = 'growth_partner' and a.enabled and a.mode <> 'paused'
          join chat_conversations c on c.growth_partner_id = p.id and c.agent_instance_id = a.id and c.org_id = p.org_id and c.deleted_at is null
-        where p.org_id = $1 and p.status <> 'paused'
+        where p.org_id = $1 and p.status not in ('paused', 'migration_required')
         limit 1`,
       [ctx.org.orgId],
     );

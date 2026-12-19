@@ -307,66 +307,71 @@ export function ProactiveWatch({
   focusReportId,
   canManageSchedules,
 }: {
-  reports: ProactiveReportView[];
-  monitoring: MonitoringStatus;
+  reports: ProactiveReportView[] | null;
+  monitoring?: MonitoringStatus | null;
   timeZone: string;
   focusReportId: string | null;
   canManageSchedules: boolean;
 }) {
   const [showCoverage, setShowCoverage] = React.useState(false);
-  const focused = reports.find((report) => report.id === focusReportId) ?? null;
-  const visible = focused ? [focused, ...reports.filter((report) => report.id !== focused.id)] : reports;
-  const stateTone = monitoring.state === "active" ? "success" : monitoring.state === "paused" ? "warning" : "neutral";
-  const stateLabel = monitoring.state === "active" ? "Monitoring active" : monitoring.state === "paused" ? "Monitoring paused by operator" : "No monitoring schedule";
+  const focused = reports?.find((report) => report.id === focusReportId) ?? null;
+  const visible = reports && focused ? [focused, ...reports.filter((report) => report.id !== focused.id)] : reports;
+  const stateTone = monitoring?.state === "active" ? "success" : monitoring?.state === "paused" ? "warning" : "neutral";
+  const stateLabel = !monitoring ? "Monitoring status unavailable" : monitoring.state === "active" ? "Monitoring active" : monitoring.state === "paused" ? "Monitoring paused by operator" : "No monitoring schedule";
   return (
     <Panel
       icon={<Radar />}
-      tone={monitoring.state === "active" ? "success" : monitoring.state === "paused" ? "warning" : "neutral"}
+      tone={stateTone}
       title="Proactive watch"
       description="Verified reports from work your AI Growth Partner actually ran. A report can recommend an action, but customer-facing or high-impact changes still need a person."
-      action={<StatusPill tone={stateTone} size="sm">{stateLabel}</StatusPill>}
+      action={monitoring !== undefined && <StatusPill tone={stateTone} size="sm">{stateLabel}</StatusPill>}
     >
       <div className="space-y-4">
-        <div className="rounded-xl border border-line bg-surface-2/30 p-3 text-[12px] leading-relaxed text-ink-2">
-          {monitoring.state === "active" ? (
-            <p>
-              {monitoring.schedulesEnabled} schedule{monitoring.schedulesEnabled === 1 ? "" : "s"} and {monitoring.triggersEnabled} event trigger{monitoring.triggersEnabled === 1 ? "" : "s"} are enabled and authorized by the operator.
-              {monitoring.lastVerifiedReportAt ? <> Most recent verified report <span suppressHydrationWarning>{relativeTime(monitoring.lastVerifiedReportAt)}</span>.</> : " No report has completed yet."}
-            </p>
-          ) : monitoring.state === "paused" ? (
-            <p>
-              {monitoring.schedulesEnabled + monitoring.triggersEnabled} monitoring row{monitoring.schedulesEnabled + monitoring.triggersEnabled === 1 ? " is" : "s are"} enabled, but the deployment operator switch is off for{" "}
-              {!monitoring.schedulesOperatorEnabled ? "schedules" : "triggers"}. No recurring job will run until the operator enables it. Reports below are historical.
-            </p>
-          ) : (
-            <p>
-              No recurring monitoring is scheduled. The reports below came from work a person started, or from an event trigger that has since been paused. Nothing is being monitored continuously.
-            </p>
-          )}
-        </div>
+        {monitoring && (
+          <>
+            <div className="rounded-xl border border-line bg-surface-2/30 p-3 text-[12px] leading-relaxed text-ink-2">
+              {monitoring.state === "active" ? (
+                <p>
+                  {monitoring.schedulesEnabled} schedule{monitoring.schedulesEnabled === 1 ? "" : "s"} and {monitoring.triggersEnabled} event trigger{monitoring.triggersEnabled === 1 ? "" : "s"} are enabled and authorized by the operator.
+                  {monitoring.lastVerifiedReportAt ? <> Most recent verified report <span suppressHydrationWarning>{relativeTime(monitoring.lastVerifiedReportAt)}</span>.</> : reports && " No report has completed yet."}
+                </p>
+              ) : monitoring.state === "paused" ? (
+                <p>
+                  {monitoring.schedulesEnabled + monitoring.triggersEnabled} monitoring row{monitoring.schedulesEnabled + monitoring.triggersEnabled === 1 ? " is" : "s are"} enabled, but the deployment operator switch is off for{" "}
+                  {!monitoring.schedulesOperatorEnabled ? "schedules" : "triggers"}. No recurring job will run until the operator enables it. Reports below are historical.
+                </p>
+              ) : (
+                <p>
+                  No recurring monitoring is scheduled. The reports below came from work a person started, or from an event trigger that has since been paused. Nothing is being monitored continuously.
+                </p>
+              )}
+            </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[12px] font-semibold text-ink">Monitoring by AI identity</p>
-          <button type="button" onClick={() => setShowCoverage((value) => !value)} className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary hover:bg-primary-soft/40" aria-expanded={showCoverage}>
-            {showCoverage ? "Hide coverage" : "Review schedule coverage"} {showCoverage ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
-          </button>
-        </div>
-        {showCoverage && (
-          <div className="space-y-3">
-            <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-              {monitoring.byRole.map((row) => <CoverageRow key={row.role} row={row} status={monitoring} />)}
-            </ul>
-            <p className="text-[12px] text-muted">
-              The AI Growth Partner uses one identity across its reviewed capabilities. Saved schedules and event triggers on previous profiles remain visible here. Creating a schedule starts paused; the matching operator switch must also be on before it can run.
-            </p>
-          </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[12px] font-semibold text-ink">Monitoring by AI identity</p>
+              <button type="button" onClick={() => setShowCoverage((value) => !value)} className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary hover:bg-primary-soft/40" aria-expanded={showCoverage}>
+                {showCoverage ? "Hide coverage" : "Review schedule coverage"} {showCoverage ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
+              </button>
+            </div>
+            {showCoverage && (
+              <div className="space-y-3">
+                <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                  {monitoring.byRole.map((row) => <CoverageRow key={row.role} row={row} status={monitoring} />)}
+                </ul>
+                <p className="text-[12px] text-muted">
+                  The AI Growth Partner uses one identity across its reviewed capabilities. Saved schedules and event triggers on previous profiles remain visible here. Creating a schedule starts paused; the matching operator switch must also be on before it can run.
+                </p>
+              </div>
+            )}
+          </>
         )}
-
         {!canManageSchedules && (
           <p className="text-[12px] text-muted">Only an owner or admin can create or enable a monitoring schedule.</p>
         )}
 
-        {visible.length === 0 ? (
+        {visible === null ? (
+          <p className="text-[13px] text-warning-ink">Proactive reports are unavailable right now.</p>
+        ) : visible.length === 0 ? (
           <EmptyState
             icon={<BellRing className="size-5" />}
             title="No proactive reports yet"

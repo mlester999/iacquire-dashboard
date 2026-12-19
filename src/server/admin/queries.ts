@@ -20,6 +20,7 @@ import { readGrowthPartnerOperations, type GrowthPartnerOperations } from "@/ser
 /** The one source of truth for Partner readiness in the fleet KPI, card and tenant detail. */
 function growthPartnerStatusSql(partnerAlias: string, agentAlias: string): string {
   return `case when ${partnerAlias}.status in ('paused','migration_required') then ${partnerAlias}.status
+              when ${agentAlias}.mode = 'paused' then 'paused'
               when ${partnerAlias}.current_version is not null and ${runtimeReadySql(agentAlias, { credentialRevocation: true })} then 'configured'
               when ${agentAlias}.status in ('error','offline') then 'needs_attention'
               when ${agentAlias}.status = 'provisioning' or ${partnerAlias}.status = 'provisioning' then 'provisioning'

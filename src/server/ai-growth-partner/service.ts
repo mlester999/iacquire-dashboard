@@ -501,7 +501,9 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       created_at: Date;
       updated_at: Date;
     }>(
-      `select p.id, p.status, p.runtime_agent_instance_id, p.current_version,
+      `select p.id,
+              case when runtime.mode = 'paused' and p.status <> 'migration_required' then 'paused' else p.status end as status,
+              p.runtime_agent_instance_id, p.current_version,
               runtime.enabled as runtime_enabled, runtime.status as runtime_status, runtime.last_health_ok as runtime_health_ok,
               runtime.hermes_profile as runtime_profile, runtime.active_config_version_id as runtime_active_config_version_id,
               runtime.hermes_profile_config_version_id as runtime_profile_config_version_id,

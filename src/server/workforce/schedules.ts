@@ -7,6 +7,7 @@ import { capabilityDefinition } from "@/lib/workforce-capabilities";
 import { jobBlockCode, jobGate } from "@/server/automation/job-gate";
 import { appendWorkEvent, createWorkJob, staleQueuedJobs, STALE_QUEUED_MS, type WorkJobStatus } from "@/server/workforce/jobs";
 import { kickWorkJob } from "@/server/workforce/work-kick";
+import { boundPartnerRuntime } from "@/server/workforce/partner-runtime";
 import { createScheduledResearchJob } from "@/server/leads/scheduled-research";
 import { parseResearchAssignment } from "@/lib/research-intent";
 import { isWithinBusinessHours, nextSendWindow, validateBusinessHours, type BusinessHours } from "@/lib/messaging";
@@ -212,11 +213,8 @@ export async function saveScheduleInTransaction(
     }
     role = existingRole;
   } else if (!input.agentRole && definition.allowedRoles.includes(AI_GROWTH_PARTNER_ROLE_KEY)) {
-    const { rows: partnerRows } = await db.query<{ id: string }>(
-      "select id from agent_instances where org_id = $1 and role_key = $2 limit 1",
-      [ctx.org.orgId, AI_GROWTH_PARTNER_ROLE_KEY],
-    );
-    if (partnerRows[0]) role = AI_GROWTH_PARTNER_ROLE_KEY;
+    // A staged runtime can be online before it is bound. Match Work Board dispatch for new schedules.
+    if (await boundPartnerRuntime(db, ctx.org.orgId)) role = AI_GROWTH_PARTNER_ROLE_KEY;
   }
   let payload: Record<string, unknown> = {};
   if (definition.key === "lead_research") {

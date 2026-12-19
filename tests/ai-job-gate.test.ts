@@ -286,6 +286,46 @@ describe("AI work pause gate", () => {
     expect(await listTriggers(ownerCtx)).toMatchObject([{ id: trigger.id, enabled: false }]);
   });
 
+  it("ignores an online unbound Partner for new schedules and triggers and keeps existing assignments after binding", async () => {
+    const mixed = await createOrg();
+    await addMember(mixed.id, owner.id, "owner");
+    const mixedCtx = ctxFor(owner, mixed, "owner");
+    const setterId = await agentId(mixed.id, "appointment_setter");
+    const orphanId = await withSystem(async (db) => {
+      const { rows } = await db.query<{ id: string }>(
+        `insert into agent_instances (org_id, role_key, display_name)
+         values ($1, 'growth_partner', 'AI Growth Partner') returning id`, [mixed.id],
+      );
+      for (const [role, id] of [["appointment_setter", setterId], ["growth_partner", rows[0].id]] as const) {
+        await createConfigVersion(db, {
+          orgId: mixed.id, agentId: id, settings: defaultSettings(role), source: "onboarding", userId: owner.id, apply: true,
+        });
+        await db.query("update agent_instances set status = 'online', enabled = true where id = $1", [id]);
+      }
+      return rows[0].id;
+    });
+    expect(await withSystem((db) => jobGate(db, { orgId: mixed.id, agentId: orphanId })))
+      .toMatchObject({ allowed: false, reason: "agent_not_ready" });
+    const trigger = await saveTrigger(mixedCtx, { eventType: "appointment.cancelled", enabled: false });
+    expect(await listTriggers(mixedCtx)).toMatchObject([{ id: trigger.id, employeeRole: "appointment_setter" }]);
+    const saved = await saveSchedule(mixedCtx, {
+      capability: "appointment_review", cadence: "daily", enabled: false, expectedExistingSchedule: null,
+    });
+    const [existing] = await listSchedules(mixedCtx);
+    expect(existing).toMatchObject({ id: saved.id, employeeRole: "appointment_setter" });
+
+    await withSystem((db) => db.query(
+      "insert into ai_growth_partners (org_id, runtime_agent_instance_id, status) values ($1, $2, 'configured')",
+      [mixed.id, orphanId],
+    ));
+    await saveSchedule(mixedCtx, {
+      capability: "appointment_review", cadence: "weekly", enabled: false,
+      expectedExistingSchedule: { id: saved.id, updatedAt: existing.updatedAt },
+    });
+    expect(await listSchedules(mixedCtx)).toMatchObject([{ id: saved.id, employeeRole: "appointment_setter", cadence: "weekly" }]);
+    expect(await listTriggers(mixedCtx)).toMatchObject([{ id: trigger.id, employeeRole: "appointment_setter" }]);
+  });
+
   it("keeps an existing trigger on its original runtime without allowing two reviews of the same event", async () => {
     const mixed = await createOrg();
     await addMember(mixed.id, owner.id, "owner");

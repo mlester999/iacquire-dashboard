@@ -84,6 +84,12 @@ describe("assigned agency Growth Partner fleet", () => {
     expect((await getTenantDetail(manager, assigned.org.id)).growthPartner?.status).toBe("configured");
     expect(await getAdminOverview(manager)).toMatchObject({ growthPartnerRuntimesOnline: 1, growthPartnerRuntimesPreparing: 0, growthPartnerRuntimesNeedsAttention: 0 });
 
+    await withSystem((db) => db.query("update agent_instances set mode = 'paused' where id = $1", [assigned.runtimeAgentId]));
+    expect((await listGrowthPartners(manager))[0].status).toBe("paused");
+    expect((await getTenantDetail(manager, assigned.org.id)).growthPartner?.status).toBe("paused");
+    expect(await getAdminOverview(manager)).toMatchObject({ growthPartnerRuntimesOnline: 0, growthPartnerRuntimesNeedsAttention: 1 });
+    await withSystem((db) => db.query("update agent_instances set mode = 'approval_required' where id = $1", [assigned.runtimeAgentId]));
+
     const credentialId = (await withSystem((db) => db.query<{ credential_id: string }>(
       "select credential_id from agent_instances where id = $1 and org_id = $2",
       [assigned.runtimeAgentId, assigned.org.id],

@@ -7,7 +7,8 @@ import { getProactiveMonitoringStatus, listProactiveReports } from "@/server/wor
 import { getGrowthPartnerControlState } from "@/server/ai-growth-partner/service";
 import { WorkBoard } from "@/components/work/work-board";
 import { AI_GROWTH_PARTNER_ROLE_KEY, canChat, workforceIdentityLabel, workforceRoleShortName, type WorkforceRoleKey } from "@/lib/agents";
-import { CAPABILITY_KEYS, WORKFORCE_CAPABILITIES, type WorkBoardCapabilityAction } from "@/lib/workforce-capabilities";
+import { CAPABILITY_KEYS, WORKFORCE_CAPABILITIES, capabilityDefinition, type WorkBoardCapabilityAction } from "@/lib/workforce-capabilities";
+import { TRIGGER_EVENT_CAPABILITIES } from "@/lib/workforce-triggers";
 
 export const metadata = { title: "AI Work Board" };
 
@@ -17,18 +18,23 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
   const [{ status, job, report, schedule }, ctx] = await Promise.all([searchParams, requireWorkforceContext()]);
   const referenceTime = new Date().toISOString();
   const filter: WorkBoardFilter = status === "active" || status === "attention" || status === "completed" ? status : "all";
+  const canUse = ctx.can("agents.use");
+  const canManage = ctx.can("agents.configure");
+  const canViewReports = ctx.can("activity.view");
   const [jobs, summary, legacyAgents, partner, schedules, triggers, reports, monitoring] = await Promise.all([
     listWorkBoardJobs(ctx, filter),
     workBoardSummary(ctx),
-    listAgents(ctx.user.id, ctx.org.orgId).catch(() => []),
-    ctx.can("agents.use") ? getGrowthPartnerControlState(ctx).catch(() => null) : Promise.resolve(null),
-    listSchedules(ctx).catch(() => []),
-    listTriggers(ctx).catch(() => []),
-    listProactiveReports(ctx, { limit: 24 }).catch(() => []),
-    getProactiveMonitoringStatus(ctx).catch(() => null),
+    listAgents(ctx.user.id, ctx.org.orgId).catch(() => null),
+    canUse ? getGrowthPartnerControlState(ctx).catch(() => undefined) : null,
+    canManage ? listSchedules(ctx).catch(() => null) : [],
+    canManage ? listTriggers(ctx).catch(() => null) : [],
+    canViewReports ? listProactiveReports(ctx, { limit: 24 }).catch(() => null) : undefined,
+    // Schedule and trigger rows require agents.configure under RLS. A restricted read would
+    // otherwise return zero rows and incorrectly claim the workspace has no monitoring.
+    canViewReports && canManage ? getProactiveMonitoringStatus(ctx).catch(() => null) : undefined,
   ]);
   const agents = [
-    ...legacyAgents,
+    ...(legacyAgents ?? []),
     ...(partner?.runtimeAgentInstanceId ? [{
       role_key: AI_GROWTH_PARTNER_ROLE_KEY,
       display_name: "AI Growth Partner",
@@ -39,29 +45,41 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
   ];
   const employeeNames = Object.fromEntries(agents.filter((agent) => agent.enabled).map((agent) => [agent.role_key, agent.display_name])) as Partial<Record<WorkforceRoleKey, string>>;
 
+  function unavailableReason(capability: string, role: WorkforceRoleKey) {
+    const definition = capabilityDefinition(capability);
+    if (!definition?.allowedRoles.includes(role) || (!definition.workBoardAction && capability !== "lead_research")) {
+      return "This work is unavailable for the assigned profile.";
+    }
+    if (!canUse || !ctx.can(definition.requiredPermission) || definition.additionalPermissions?.some((permission) => !ctx.can(permission))) {
+      return "Your role can't start this work.";
+    }
+    const name = workforceRoleShortName(role);
+    if (role === AI_GROWTH_PARTNER_ROLE_KEY) {
+      if (partner === undefined) return "AI Growth Partner status could not be loaded.";
+      if (partner?.status === "paused") return "AI Growth Partner is paused.";
+      if (partner?.status === "migration_required") return "AI Growth Partner needs migration before it can run.";
+    } else if (legacyAgents === null) return "Profile status could not be loaded.";
+    const agent = agents.find((row) => row.role_key === role);
+    if (!agent) return `${name} isn't set up in this workspace.`;
+    if (!agent.enabled || ("mode" in agent && agent.mode === "paused")) return `${name} is paused.`;
+    if (agent.config_version === null) return `${name} needs an applied configuration first.`;
+    if (!canChat(agent.status)) return `${name} is not available yet (${agent.status.replaceAll("_", " ")}).`;
+    return null;
+  }
+
   const capabilityActions: WorkBoardCapabilityAction[] = CAPABILITY_KEYS
     .map((key) => WORKFORCE_CAPABILITIES[key])
     .map((definition) => {
-      const legacyAgent = legacyAgents.find((row) => row.role_key === definition.allowedRoles[0]);
+      const legacyAgent = legacyAgents?.find((row) => row.role_key === definition.allowedRoles[0]);
+      // A failed Partner read cannot establish that a previous profile is the active runtime.
       const usePartner = definition.allowedRoles.includes(AI_GROWTH_PARTNER_ROLE_KEY)
-        && (Boolean(partner?.runtimeAgentInstanceId) || !legacyAgent?.enabled);
+        && (partner === undefined || Boolean(partner?.runtimeAgentInstanceId) || !legacyAgent?.enabled);
       const role = usePartner ? AI_GROWTH_PARTNER_ROLE_KEY : definition.allowedRoles[0];
       const agent = agents.find((row) => row.role_key === role) ?? null;
       const employeeName = role === AI_GROWTH_PARTNER_ROLE_KEY
         ? workforceRoleShortName(role)
         : `Previous profile · ${workforceIdentityLabel(role, agent?.display_name ?? workforceRoleShortName(role))}`;
-      const permission = ctx.can(definition.requiredPermission);
-      const reason = !permission
-        ? "Your role can't start this work."
-        : !agent
-          ? `${employeeName} isn't set up in this workspace.`
-          : !agent.enabled
-            ? `${employeeName} is paused.`
-            : agent.config_version === null
-              ? `${employeeName} needs an applied configuration first.`
-              : !canChat(agent.status)
-                ? `${employeeName} is not available yet (${agent.status.replaceAll("_", " ")}).`
-                : null;
+      const reason = unavailableReason(definition.key, role);
       return {
         capability: definition.key,
         label: definition.label,
@@ -85,11 +103,16 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
       filter={filter}
       reviewActions={reviewActions}
       scheduleActions={scheduleActions}
-      schedules={schedules}
-      canManageSchedules={ctx.can("agents.configure")}
+      schedules={schedules?.map((row) => ({ ...row, unavailableReason: unavailableReason(row.capability, row.employeeRole) })) ?? null}
+      canManageSchedules={canManage}
       scheduleOperatorEnabled={schedulesOperatorEnabled()}
-      triggers={triggers}
-      canManageTriggers={ctx.can("agents.configure")}
+      triggers={triggers?.map((row) => ({
+        ...row,
+        unavailableReason: TRIGGER_EVENT_CAPABILITIES[row.eventType] === row.capability
+          ? unavailableReason(row.capability, row.employeeRole)
+          : "This trigger no longer has an eligible review.",
+      })) ?? null}
+      canManageTriggers={canManage}
       triggerOperatorEnabled={triggersOperatorEnabled()}
       timeZone={ctx.org.timezone}
       focusJobId={typeof job === "string" && UUID.test(job) ? job : null}

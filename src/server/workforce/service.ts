@@ -6,6 +6,7 @@ import { AppError } from "@/server/errors";
 import { recordAudit } from "@/server/audit";
 import { readinessExtrasFor } from "@/server/workforce/readiness-facts";
 import { isRuntimeOnline, runtimeReadySql } from "@/lib/employee-runtime";
+import { growthPartnerRuntimeSummary } from "@/lib/integrations/growth-partner-runtime-summary";
 import { jobGate } from "@/server/automation/job-gate";
 import { jobAbilityRefusal } from "@/server/workforce/abilities";
 import type { OrgContext } from "@/server/tenancy/context";
@@ -214,32 +215,48 @@ export async function getAgentByRole(userId: string, orgId: string, role: AgentR
   return agent ? (await attachReadinessExtras(await attachCredentialReadiness([agent])))[0] : null;
 }
 
-/** Only the two display values are exposed. No legacy fallback, credential retrieval or live health check. */
-export async function getGrowthPartnerAvailability(ctx: OrgContext, purpose: "lead_research" | "chat"): Promise<{ ready: boolean; status: AgentStatus }> {
-  const unavailable = (status: AgentStatus) => ({ ready: false, status });
-  if (!ctx.can("agents.use") || ctx.org.kind !== "client") return unavailable("disabled");
+/** Read the recorded connection for this viewer. A saved profile may exist before the Partner is linked. */
+async function partnerConnection(ctx: OrgContext) {
+  if (!ctx.can("agents.use") || ctx.org.kind !== "client") return null;
   const orgId = ctx.org.orgId;
   const { rows } = await withUser(ctx.user.id, (db) => db.query<{
-    id: string; enabled: boolean; status: AgentStatus; mode: string; partner_status: string; verified: boolean;
+    id: string; enabled: boolean; status: AgentStatus; mode: string; partner_status: string | null; verified: boolean;
   }>(
     `select a.id, a.enabled, a.status, a.mode, p.status as partner_status,
             (${runtimeReadySql("a")} and a.last_health_check_at is not null and a.hermes_profile is not null
              and p.current_version is not null
              and exists (select 1 from chat_conversations c where c.org_id = p.org_id
                          and c.growth_partner_id = p.id and c.agent_instance_id = a.id and c.deleted_at is null)) as verified
-       from ai_growth_partners p
-       join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id and a.role_key = $2
-      where p.org_id = $1`,
+       from agent_instances a
+       left join ai_growth_partners p on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id
+      where a.org_id = $1 and a.role_key = $2`,
     [orgId, AI_GROWTH_PARTNER_ROLE_KEY],
   ));
   const runtime = rows[0];
-  if (!runtime || !runtime.enabled || runtime.partner_status === "paused" || runtime.mode === "paused") return unavailable("disabled");
+  if (!runtime) return null;
+  const paused = runtime.partner_status !== null && runtime.partner_status !== "migration_required"
+    && (runtime.partner_status === "paused" || runtime.mode === "paused");
+  const verified = Boolean(runtime.partner_status) && runtime.partner_status !== "migration_required"
+    && !paused && runtime.verified && (await attachCredentialReadiness([runtime]))[0].credential_ready;
+  return { ...runtime, verified, paused };
+}
+
+export async function integrationRuntimeSummary(ctx: OrgContext) {
+  if (!ctx.can("integrations.view") || !ctx.can("agents.use") || ctx.org.kind !== "client") return null;
+  const runtime = await partnerConnection(ctx);
+  return growthPartnerRuntimeSummary(runtime?.verified ? 1 : 0, runtime ? 1 : 0, runtime?.paused);
+}
+
+/** Only the two display values are exposed. No legacy fallback, credential retrieval or live health check. */
+export async function getGrowthPartnerAvailability(ctx: OrgContext, purpose: "lead_research" | "chat"): Promise<{ ready: boolean; status: AgentStatus }> {
+  const unavailable = (status: AgentStatus) => ({ ready: false, status });
+  const runtime = await partnerConnection(ctx);
+  if (!runtime?.partner_status || !runtime.enabled || runtime.paused) return unavailable("disabled");
   if (runtime.partner_status === "migration_required") return unavailable("setup_required");
   if (!runtime.verified) return unavailable(isRuntimeOnline(runtime.status) ? "setup_required" : runtime.status);
-  const [connection] = await attachCredentialReadiness([runtime]);
-  if (!connection.credential_ready) return unavailable("setup_required");
   if (purpose === "lead_research") {
     const allowed = await withSystem(async (db) => {
+      const orgId = ctx.org.orgId;
       const actor = { orgId, agentId: runtime.id };
       return (await jobGate(db, actor)).allowed && !(await jobAbilityRefusal(db, { ...actor, capability: purpose }));
     });

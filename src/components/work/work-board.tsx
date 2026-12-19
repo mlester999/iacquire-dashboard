@@ -13,7 +13,7 @@ import { Panel } from "@/components/overview/panel";
 import { ProactiveWatch } from "@/components/work/proactive-reports";
 import { WorkBoardKanban } from "@/components/work/work-board-kanban";
 import { deleteScheduleAction, deleteTriggerAction, saveScheduleAction, saveTriggerAction, setScheduleEnabledAction, setTriggerEnabledAction, startReviewAction } from "@/app/actions/work";
-import { TRIGGER_EVENT_LABELS, TRIGGER_EVENT_TYPES } from "@/lib/workforce-triggers";
+import { TRIGGER_EVENT_CAPABILITIES, TRIGGER_EVENT_LABELS, TRIGGER_EVENT_TYPES } from "@/lib/workforce-triggers";
 import type { BusinessHours, Weekday } from "@/lib/messaging";
 import { formatDateTime, relativeTime, sentenceCase } from "@/lib/utils";
 import { AI_GROWTH_PARTNER_ROLE_KEY, workforceIdentityLabel, workforceRoleShortName, type WorkforceRoleKey } from "@/lib/agents";
@@ -27,6 +27,7 @@ import type { WorkBoardJob, WorkBoardSummary, WorkBoardFilter } from "@/server/w
 
 const DAY_LABEL: Record<Weekday, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
 const WEEKDAY_ORDER: Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+type WithAvailability<T> = T & { unavailableReason?: string | null };
 
 function localTimeAt(instant: string, timeZone: string): string {
   return new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(instant));
@@ -61,7 +62,7 @@ export function WorkBoard({
   summary,
   filter,
   reviewActions,
-  schedules,
+  schedules: loadedSchedules,
   canManageSchedules,
   scheduleOperatorEnabled,
   triggers,
@@ -69,8 +70,8 @@ export function WorkBoard({
   triggerOperatorEnabled,
   timeZone,
   focusJobId,
-  reports = [],
-  monitoring = null,
+  reports,
+  monitoring,
   focusReportId = null,
   scheduleActions,
   referenceTime,
@@ -83,21 +84,28 @@ export function WorkBoard({
   reviewActions: WorkBoardCapabilityAction[];
   /** Capabilities that may be scheduled. Includes Lead Hunter research, which is not startable from the review selector. */
   scheduleActions?: WorkBoardCapabilityAction[];
-  schedules: ScheduleView[];
+  schedules: WithAvailability<ScheduleView>[] | null;
   canManageSchedules: boolean;
   scheduleOperatorEnabled: boolean;
-  triggers: TriggerView[];
+  triggers: WithAvailability<TriggerView>[] | null;
   canManageTriggers: boolean;
   triggerOperatorEnabled: boolean;
   timeZone: string;
   focusJobId: string | null;
-  reports?: ProactiveReportView[];
+  reports?: ProactiveReportView[] | null;
   monitoring?: MonitoringStatus | null;
   focusReportId?: string | null;
   referenceTime: string;
   focusScheduleId?: string | null;
 }) {
   const router = useRouter();
+  const schedules = loadedSchedules ?? [];
+  const unavailable = [
+    loadedSchedules === null && "scheduled work",
+    triggers === null && "event triggers",
+    reports === null && "proactive reports",
+    monitoring === null && "monitoring status",
+  ].filter(Boolean);
   const [starting, setStarting] = React.useState(false);
   const [selectedCapability, setSelectedCapability] = React.useState<string>(() => {
     return reviewActions.find((action) => action.available)?.capability ?? reviewActions[0]?.capability ?? "";
@@ -106,7 +114,12 @@ export function WorkBoard({
   const scheduleOptions = scheduleActions ?? reviewActions;
   const initialSchedule = focusScheduleId ? schedules.find((item) => item.id === focusScheduleId) ?? null : null;
   const initialHours = initialSchedule ? simpleBusinessHours(initialSchedule.businessHours) : null;
-  const [scheduleCapability, setScheduleCapability] = React.useState<string>(() => initialSchedule?.capability ?? scheduleOptions.find((action) => action.capability !== "lead_research")?.capability ?? scheduleOptions[0]?.capability ?? "");
+  const [scheduleCapability, setScheduleCapability] = React.useState<string>(() =>
+    initialSchedule?.capability
+      ?? scheduleOptions.find((action) => action.available && action.capability !== "lead_research")?.capability
+      ?? scheduleOptions.find((action) => action.capability !== "lead_research")?.capability
+      ?? scheduleOptions[0]?.capability ?? "",
+  );
   const [leadResearchPrompt, setLeadResearchPrompt] = React.useState(() => initialSchedule?.payload.prompt ?? "");
   const [scheduleCadence, setScheduleCadence] = React.useState<"hourly" | "daily" | "weekly">(() => initialSchedule?.recurrenceRule?.kind ?? initialSchedule?.cadence ?? "daily");
   const [restrictHours, setRestrictHours] = React.useState(() => (initialHours?.days.length ?? 0) > 0);
@@ -122,7 +135,13 @@ export function WorkBoard({
     ? Object.fromEntries(businessDays.map((day) => [day, [[businessStart, businessEnd]]])) as BusinessHours
     : {};
   const businessHoursValid = !restrictHours || (businessDays.length > 0 && businessStart < businessEnd);
-  const selectedScheduleAction = scheduleOptions.find((action) => action.capability === scheduleCapability) ?? scheduleOptions[0] ?? null;
+  const selectedScheduleAction = scheduleOptions.find((action) => action.capability === scheduleCapability);
+  // Editing a retained schedule uses its original runtime, even after a Partner is bound.
+  const savedSchedule = editingSchedule && schedules.find((row) => row.id === editingSchedule.id);
+  const scheduleReason = editingSchedule && !savedSchedule
+    ? "This schedule is no longer available. Refresh to check its status."
+    : savedSchedule?.unavailableReason !== undefined ? savedSchedule.unavailableReason : selectedScheduleAction?.reason;
+  const canSaveSchedule = selectedScheduleAction && !scheduleReason && (savedSchedule?.unavailableReason === null || selectedScheduleAction.available);
   const schedulingLeadResearch = selectedScheduleAction?.capability === "lead_research";
   const schedulePayload = schedulingLeadResearch ? { prompt: leadResearchPrompt.trim() } : undefined;
   const schedulePayloadValid = !schedulingLeadResearch || leadResearchPrompt.trim().length >= 10;
@@ -154,7 +173,7 @@ export function WorkBoard({
   };
 
   const saveSchedule = async () => {
-    if (!scheduleCapability || scheduleBusy) return;
+    if (!canSaveSchedule || scheduleBusy) return;
     if (!businessHoursValid) return toast.error("Choose at least one day and an end time after the start time.");
     if (!recurrenceValid) return toast.error("Choose at least one weekday for this schedule.");
     if (unsupportedBusinessHours) return toast.error("This schedule has business-hour windows the editor cannot preserve. No changes were saved.");
@@ -203,9 +222,10 @@ export function WorkBoard({
 
   const [triggerEvent, setTriggerEvent] = React.useState<string>(() => TRIGGER_EVENT_TYPES[0] ?? "");
   const [triggerBusy, setTriggerBusy] = React.useState<string | null>(null);
+  const selectedTriggerAction = reviewActions.find((action) => action.capability === TRIGGER_EVENT_CAPABILITIES[triggerEvent]);
 
   const saveTrigger = async () => {
-    if (!triggerEvent || triggerBusy) return;
+    if (!selectedTriggerAction?.available || triggerBusy) return;
     setTriggerBusy("save");
     const res = await saveTriggerAction(triggerEvent);
     setTriggerBusy(null);
@@ -289,9 +309,16 @@ export function WorkBoard({
         <MetricCard label="Completed today" value={summary.completedToday} detail="In this workspace's time zone" icon={<CheckCircle2 />} tone="green" />
       </div>
 
-      {monitoring && (
+      {unavailable.length > 0 && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/25 bg-warning-soft/40 px-3 py-2 text-[13px] text-warning-ink">
+          <p>We couldn’t load {unavailable.join(", ")}. Refresh to try again.</p>
+          <Button variant="ghost" size="sm" onClick={() => router.refresh()}>Refresh</Button>
+        </div>
+      )}
+
+      {(monitoring || reports) && (
         <ProactiveWatch
-          reports={reports}
+          reports={reports === undefined ? [] : reports}
           monitoring={monitoring}
           timeZone={timeZone}
           focusReportId={focusReportId}
@@ -299,18 +326,20 @@ export function WorkBoard({
         />
       )}
 
-      <WorkBoardKanban
-        jobs={jobs}
-        employeeNames={employeeNames}
-        schedules={schedules}
-        filter={filter}
-        scheduleOperatorEnabled={scheduleOperatorEnabled}
-        timeZone={timeZone}
-        focusJobId={focusJobId}
-        referenceTime={referenceTime}
-      />
+      {(loadedSchedules !== null || jobs.length > 0 || filter !== "all") && (
+        <WorkBoardKanban
+          jobs={jobs}
+          employeeNames={employeeNames}
+          schedules={schedules}
+          filter={filter}
+          scheduleOperatorEnabled={scheduleOperatorEnabled}
+          timeZone={timeZone}
+          focusJobId={focusJobId}
+          referenceTime={referenceTime}
+        />
+      )}
 
-      {canManageSchedules && (
+      {canManageSchedules && loadedSchedules && (
         <div id="scheduled-work" className="scroll-mt-24">
         <Panel
           icon={<CalendarClock />}
@@ -341,11 +370,12 @@ export function WorkBoard({
                   <option value="weekly">Weekly</option>
                 </Select>
               </label>
-              <Button variant="secondary" onClick={saveSchedule} loading={scheduleBusy === "save"} disabled={!scheduleCapability || scheduleBusy !== null || !businessHoursValid || !recurrenceValid || unsupportedBusinessHours || !schedulePayloadValid || Boolean(selectedScheduleAction && !selectedScheduleAction.available)}>
+              <Button variant="secondary" onClick={saveSchedule} loading={scheduleBusy === "save"} disabled={!canSaveSchedule || scheduleBusy !== null || !businessHoursValid || !recurrenceValid || unsupportedBusinessHours || !schedulePayloadValid}>
                 {editingSchedule ? "Update paused schedule" : "Save paused schedule"}
               </Button>
               {editingSchedule && <Button variant="ghost" onClick={cancelScheduleEdit} disabled={scheduleBusy !== null}><X className="size-3.5" aria-hidden />Cancel edit</Button>}
             </div>
+            {scheduleReason && <p className="text-[12px] text-warning-ink">{scheduleReason}</p>}
             {editingSchedule && <p className="rounded-xl border border-warning/25 bg-warning-soft/40 px-3 py-2 text-[12px] leading-relaxed text-warning-ink">Saving this edit pauses the schedule. Re-enable it after reviewing the updated local time and recurrence.</p>}
             {scheduleCadence !== "hourly" && (
               <div className="flex flex-wrap items-center gap-3 rounded-xl border border-line bg-surface-2/30 p-3">
@@ -382,7 +412,6 @@ export function WorkBoard({
                 <p id="lead-research-assignment-hint" className="mt-1 text-[12px] leading-relaxed text-muted">
                   AI Growth Partner will run exactly this assignment on the cadence, using public sources and the existing research gate. It never contacts a prospect. The schedule is saved paused, and the operator switch and Growth Partner readiness are still required.
                 </p>
-                {!selectedScheduleAction?.available && <p className="mt-1 text-[12px] text-warning-ink">{selectedScheduleAction?.reason}</p>}
               </div>
             )}
             <div className="rounded-xl border border-line bg-surface-2/30 p-3">
@@ -434,7 +463,7 @@ export function WorkBoard({
                   <li key={schedule.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
                     <Switch
                       checked={schedule.enabled}
-                      disabled={scheduleBusy !== null}
+                      disabled={scheduleBusy !== null || (!schedule.enabled && Boolean(schedule.unavailableReason))}
                       onCheckedChange={(next) => toggleSchedule(schedule.id, next)}
                       aria-label={`${schedule.enabled ? "Pause" : "Enable"} ${schedule.capabilityLabel} schedule`}
                     />
@@ -453,8 +482,9 @@ export function WorkBoard({
                         {schedule.lastSkippedReason ? ` · Last schedule check: ${workforceScheduleSkipReasonLabel(schedule.lastSkippedReason)}` : ""}
                         {schedule.enabled && !scheduleOperatorEnabled ? " · paused by operator" : ""}
                       </p>
+                      {schedule.unavailableReason && <p className="text-[12px] text-warning-ink">{schedule.unavailableReason}</p>}
                     </div>
-                    <Button type="button" variant="ghost" size="sm" onClick={() => beginScheduleEdit(schedule)} disabled={scheduleBusy !== null} aria-label={`Edit ${schedule.capabilityLabel} schedule`}>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => beginScheduleEdit(schedule)} disabled={scheduleBusy !== null || Boolean(schedule.unavailableReason)} aria-label={`Edit ${schedule.capabilityLabel} schedule`}>
                       <Pencil className="size-3.5" aria-hidden />Edit
                     </Button>
                     <button
@@ -475,7 +505,7 @@ export function WorkBoard({
         </div>
       )}
 
-      {canManageTriggers && (
+      {canManageTriggers && triggers && (
         <Panel
           icon={<Zap />}
           tone="neutral"
@@ -497,10 +527,11 @@ export function WorkBoard({
                   ))}
                 </Select>
               </label>
-              <Button variant="secondary" onClick={saveTrigger} loading={triggerBusy === "save"} disabled={!triggerEvent || triggerBusy !== null}>
+              <Button variant="secondary" onClick={saveTrigger} loading={triggerBusy === "save"} disabled={!selectedTriggerAction?.available || triggerBusy !== null}>
                 Save paused trigger
               </Button>
             </div>
+            {selectedTriggerAction?.reason && <p className="text-[12px] text-warning-ink">{selectedTriggerAction.reason}</p>}
             {!triggerOperatorEnabled && (
               <p role="status" className="rounded-xl border border-warning/25 bg-warning-soft/40 px-3 py-2 text-[12px] leading-relaxed text-warning-ink">
                 Event-triggered work is paused for this workspace, so enabled triggers will not create jobs yet.
@@ -514,7 +545,7 @@ export function WorkBoard({
                   <li key={trigger.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
                     <Switch
                       checked={trigger.enabled}
-                      disabled={triggerBusy !== null}
+                      disabled={triggerBusy !== null || (!trigger.enabled && Boolean(trigger.unavailableReason))}
                       onCheckedChange={(next) => toggleTrigger(trigger.id, next)}
                       aria-label={`${trigger.enabled ? "Pause" : "Enable"} ${TRIGGER_EVENT_LABELS[trigger.eventType] ?? trigger.eventType} trigger`}
                     />
@@ -524,6 +555,7 @@ export function WorkBoard({
                         {trigger.capabilityLabel} · {workforceIdentityLabel(trigger.employeeRole, trigger.employeeName)} · last event #{trigger.lastEventId}
                         {trigger.enabled && !triggerOperatorEnabled ? " · paused by operator" : ""}
                       </p>
+                      {trigger.unavailableReason && <p className="text-[12px] text-warning-ink">{trigger.unavailableReason}</p>}
                     </div>
                     <button
                       type="button"

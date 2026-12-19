@@ -16,8 +16,7 @@ import { relativeTime, sentenceCase } from "@/lib/utils";
 import { MetricCard, SectionLabel } from "@/components/ui/workspace";
 import { buildClientCrmCards, buildOAuthCalendarCard, buildSlackWebhookCard, type ClientCardStatus } from "@/lib/integrations/client-tools";
 import type { CapabilityProvider, CrmMode } from "@/lib/crm/types";
-import { runtimeReadySql } from "@/lib/employee-runtime";
-import { growthPartnerRuntimeSummary } from "@/lib/integrations/growth-partner-runtime-summary";
+import { integrationRuntimeSummary } from "@/server/workforce/service";
 import { WorkspaceOAuthControls } from "@/components/settings/workspace-oauth-controls";
 import { WorkspaceKnowledgeControls } from "@/components/settings/workspace-knowledge-controls";
 import { listWorkspaceKnowledge } from "@/server/integrations/workspace-knowledge";
@@ -49,16 +48,12 @@ interface Row {
 export default async function IntegrationsPage() {
   const ctx = await requireOrgContext("integrations.view");
   const canSeeCrm = ctx.can("crm.view");
-  const { statuses, growthPartnerRuntime, mapping, workspace, capabilities, counts } = await withUser(ctx.user.id, async (db) => {
+  const growthPartnerRuntime = await integrationRuntimeSummary(ctx);
+  const { statuses, mapping, workspace, capabilities, counts } = await withUser(ctx.user.id, async (db) => {
     const statuses = (await db.query<{ provider: string; status: string; detail: string | null; last_checked_at: Date | null }>(
       "select provider, status, detail, last_checked_at from integration_status where org_id = $1",
       [ctx.org.orgId],
     )).rows;
-    const growthPartnerRuntime = (await db.query<{ online: number; total: number }>(
-      `select count(*) filter (where ${runtimeReadySql("agent_instances")})::int as online, count(*) filter (where enabled)::int as total
-       from agent_instances where org_id = $1 and role_key = 'growth_partner'`,
-      [ctx.org.orgId],
-    )).rows[0];
     const mapping = (await db.query<{ location_name: string | null; status: string; verified_at: Date | null }>(
       "select location_name, status, verified_at from ghl_location_mappings where org_id = $1",
       [ctx.org.orgId],
@@ -86,7 +81,7 @@ export default async function IntegrationsPage() {
           [ctx.org.orgId],
         )).rows[0]
       : null;
-    return { statuses, growthPartnerRuntime, mapping, workspace, capabilities, counts };
+    return { statuses, mapping, workspace, capabilities, counts };
   });
   const st = (p: string) => statuses.find((s) => s.provider === p);
   const cardStatus = (provider: string): ClientCardStatus | null => {
@@ -190,7 +185,12 @@ export default async function IntegrationsPage() {
   const testedChannels = counts?.tested_channels ?? 0;
   const outboundPaused = Boolean(outboundMessagingDisabled());
   const activeWorkflows = counts?.active_workflows ?? 0;
-  const runtimeSummary = growthPartnerRuntimeSummary(growthPartnerRuntime?.online ?? 0, growthPartnerRuntime?.total ?? 0);
+  const runtimeSummary = growthPartnerRuntime ?? {
+    value: "Restricted",
+    status: "restricted",
+    detail: "Your role cannot view Growth Partner status.",
+    body: "Ask a workspace owner or manager to check the Growth Partner connection.",
+  };
   const rows: Row[] = [
     ...crmCards.map((card) => ({ ...card, icon: crmIcons[card.key] ?? Database })),
     ...calendarRows,
@@ -199,6 +199,7 @@ export default async function IntegrationsPage() {
       icon: Bot,
       name: "AI Growth Partner runtime",
       body: runtimeSummary.body,
+      hideConnectionRequest: runtimeSummary.status === "paused" || runtimeSummary.status === "restricted",
       status: { provider: "hermes", status: runtimeSummary.status, detail: runtimeSummary.detail, last_checked_at: null },
     },
     {
