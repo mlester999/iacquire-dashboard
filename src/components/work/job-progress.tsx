@@ -171,7 +171,13 @@ const PROGRESS_ITEMS: Array<[string, string]> = [
  * polls while the job is genuinely active. It never shows a synthetic percentage, ETA or activity
  * that the worker did not record.
  */
-export function WorkJobPanel({ jobId, className, compact = false, onDone }: { jobId: string; className?: string; compact?: boolean; onDone?: () => void }) {
+export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZone }: {
+  jobId: string;
+  className?: string;
+  compact?: boolean;
+  onDone?: () => void;
+  timeZone?: string;
+}) {
   const reduced = useReducedMotion();
   const [job, setJob] = React.useState<WorkJob | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -179,7 +185,7 @@ export function WorkJobPanel({ jobId, className, compact = false, onDone }: { jo
   const [showAllEvents, setShowAllEvents] = React.useState(false);
   const [taskBusy, setTaskBusy] = React.useState<string | null>(null);
   const [taskIds, setTaskIds] = React.useState<Record<string, string>>({});
-  const zone = React.useMemo(() => browserZone(), []);
+  const zone = React.useMemo(() => timeZone ?? browserZone(), [timeZone]);
   const onDoneRef = React.useRef(onDone);
   React.useEffect(() => {
     onDoneRef.current = onDone;

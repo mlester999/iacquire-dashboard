@@ -13,7 +13,7 @@ export function EvidenceChip({ evidence, timeZone, className }: { evidence: unkn
   if (!marker) return null;
   const chip = evidenceChip(marker, { formatTime: (iso) => formatChatTime(iso, timeZone) });
   return (
-    <span className={cn("inline-flex max-w-full", className)} data-evidence-class={marker.class} title={chip.hint}>
+    <span className={cn("relative inline-flex max-w-full", className)} data-evidence-class={marker.class} title={chip.hint}>
       <StatusPill tone={chip.tone} size="sm" className="h-auto min-h-5 max-w-full whitespace-normal py-0.5 leading-snug">
         {chip.label}
       </StatusPill>

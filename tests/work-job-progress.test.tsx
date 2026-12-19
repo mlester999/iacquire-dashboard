@@ -66,6 +66,19 @@ function stubJob(value: WorkJob) {
 }
 
 describe("WorkJobPanel", () => {
+  it("shows recorded activity and its tooltip in the workspace time zone even when the browser differs", async () => {
+    const recorded = job();
+    stubJob({ ...recorded, events: recorded.events.slice(0, 1) });
+    // The same browser cannot match both clocks. This stays deterministic on any test host.
+    const { rerender } = render(<WorkJobPanel jobId="job-1" timeZone="UTC" />);
+    const activity = await screen.findByText("Searching approved business sources…");
+    expect(activity.querySelector("[title]")?.textContent).toMatch(/^10:00\s*AM$/);
+    expect(activity.querySelector("[title]")?.getAttribute("title")).toMatch(/10:00\s*AM$/);
+    rerender(<WorkJobPanel jobId="job-1" timeZone="Asia/Manila" />);
+    expect(activity.querySelector("[title]")?.textContent).toMatch(/^6:00\s*PM$/);
+    expect(activity.querySelector("[title]")?.getAttribute("title")).toMatch(/6:00\s*PM$/);
+  });
+
   it("renders only recorded stages, counts and elapsed time", async () => {
     stubJob(job());
     render(<WorkJobPanel jobId="job-1" />);

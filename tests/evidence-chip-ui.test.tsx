@@ -47,6 +47,8 @@ describe("the evidence chip", () => {
     expect(chip.getAttribute("data-evidence-class")).toBe(cls);
     expect(chip.textContent).toContain(label);
     expect(chip.getAttribute("title")?.length).toBeGreaterThan(20);
+    // Keep the absolutely positioned description inside its chip when a Kanban lane scrolls.
+    expect(chip.classList.contains("relative")).toBe(true);
     expect(chip.querySelector(".sr-only")?.textContent).toContain(chip.getAttribute("title") as string);
   });
 

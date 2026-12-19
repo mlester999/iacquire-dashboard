@@ -16,7 +16,7 @@ vi.mock("next/link", async () => {
   return { default: Link };
 });
 vi.mock("@/components/work/job-progress", () => ({
-  WorkJobPanel: ({ jobId }: { jobId: string }) => <div data-testid="job-panel">{jobId}</div>,
+  WorkJobPanel: ({ jobId, timeZone }: { jobId: string; timeZone?: string }) => <div data-testid="job-panel" data-zone={timeZone}>{jobId}</div>,
 }));
 
 afterEach(cleanup);
@@ -137,6 +137,7 @@ describe("Work Board Kanban", () => {
     expect(operationsCard).not.toBeNull();
     fireEvent.click(within(operationsCard as HTMLElement).getByRole("button", { name: "Activity" }));
     expect(screen.getByTestId("job-panel").textContent).toBe("job-1");
+    expect(screen.getByTestId("job-panel").getAttribute("data-zone")).toBe("UTC");
   });
 
   it("keeps finished work that only prepared something out of the Completed lane and the success tone, and shows what kind of work it is", () => {

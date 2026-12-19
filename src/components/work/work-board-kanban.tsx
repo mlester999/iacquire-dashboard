@@ -162,7 +162,7 @@ function JobCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <StatusPill tone={tone} size="sm" dot={job.status === "running" && !job.recoveryPending}>{job.statusLabel}</StatusPill>
-            <EvidenceChip evidence={job.evidence} />
+            <EvidenceChip evidence={job.evidence} timeZone={timeZone} />
             <span className="truncate text-[12px] text-muted">{identityLabel(job.employeeRole, job.employeeName)}</span>
           </div>
           <button type="button" onClick={onToggle} aria-expanded={expanded} className="mt-2 block w-full text-left">
@@ -185,7 +185,7 @@ function JobCard({
           {href && <Link href={href} className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary hover:bg-primary-soft/60">{href === "/leads?tab=review" ? "Review" : job.employeeRole === AI_GROWTH_PARTNER_ROLE_KEY ? job.conversationId ? "Open Partner conversation" : "Partner Control Center" : retainedProfileEnabled ? "Open previous role profile" : "Open AI Growth Partner"}<ArrowRight className="size-3.5" aria-hidden /></Link>}
         </span>
       </div>
-      {expanded && <WorkJobPanel jobId={job.id} className="mt-3" />}
+      {expanded && <WorkJobPanel jobId={job.id} timeZone={timeZone} className="mt-3" />}
     </article>
   );
 }
