@@ -129,7 +129,9 @@ function SectionEditor({ section, canEdit, timeZone, defaultOpen, loadHistory, r
         </span>
         <span className="min-w-0 flex-1">
           <span className="block text-[14.5px] font-semibold">{section.label}</span>
-          <span className="block truncate text-[13px] text-muted">{section.content ? section.content.slice(0, 90) : section.hint}</span>
+          {(!open || section.content) && (
+            <span className="block truncate text-[13px] text-muted">{section.content ? section.content.slice(0, 90) : section.hint}</span>
+          )}
         </span>
         {section.held ? (
           <Badge tone="warning">

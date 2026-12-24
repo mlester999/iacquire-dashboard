@@ -86,7 +86,7 @@ export default async function OverviewPage() {
   return (
     <div className="space-y-6">
       <PageHero target="overview.hero" tone="dark" eyebrow={`${ctx.org.name} · ${formatDate(new Date(),ctx.org.timezone)}`} title={`${greeting(ctx.org.timezone)}, ${first}.`} description="Your AI Growth Partner, pipeline and the decisions that move your business forward — in one workspace." action={<>
-          {ctx.can("approvals.view") && <ButtonLink href="/approvals" variant="secondary" size="md">
+          {ctx.can("approvals.view") && <ButtonLink href="/approvals" variant="outline" size="md" className="!border-white/20 !bg-white/[0.08] !text-white hover:!bg-white/[0.15]">
             <ShieldCheck className="size-4" /> Approvals
           </ButtonLink>}
           {canUseGrowthPartner && <ButtonLink href={growthPartnerAction.href} variant="brand" size="md">
@@ -115,7 +115,7 @@ export default async function OverviewPage() {
             {workSignals.length > 0 && <ul className="grid gap-2 min-[375px]:grid-cols-2">
               {workSignals.map(({ label, value, href, icon: Icon, alert }) => (
                 <li key={label} className="min-w-0">
-                  <Link href={href} className="group flex min-h-16 items-center gap-2.5 rounded-xl border border-line bg-surface-2/55 px-3 py-2.5 transition-colors hover:border-primary/35 hover:bg-surface-2">
+                  <Link href={href} prefetch={false} className="group flex min-h-16 items-center gap-2.5 rounded-xl border border-line bg-surface-2/55 px-3 py-2.5 transition-colors hover:border-primary/35 hover:bg-surface-2">
                     <Icon className={cn("size-4 shrink-0", alert && value ? "text-warning-ink" : "text-primary")} aria-hidden />
                     <span className="min-w-0 flex-1 text-[12px] font-medium leading-snug text-ink-2">{label}</span>
                     <strong className="text-[17px] font-semibold tabular-nums text-ink">{value}</strong>
@@ -128,7 +128,7 @@ export default async function OverviewPage() {
               <ul className="divide-y divide-line">
                 {data.nextActions.map((action) => (
                   <li key={action.title}>
-                    <Link href={action.href} className="group flex min-h-11 items-center justify-between gap-3 rounded-lg px-1 py-2.5 hover:text-primary">
+                    <Link href={action.href} prefetch={false} className="group flex min-h-11 items-center justify-between gap-3 rounded-lg px-1 py-2.5 hover:text-primary">
                       <span className="min-w-0">
                         <strong className="block text-[13px] font-semibold">{action.title}</strong>
                         <span className="mt-0.5 block text-[12px] leading-relaxed text-muted">{action.body}</span>
@@ -175,6 +175,7 @@ export default async function OverviewPage() {
                 <li key={s.key}>
                   <Link
                     href={s.href}
+                    prefetch={false}
                     className={cn(
                       "flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-[14px] transition",
                       s.done ? "border-transparent bg-success-soft/60 text-success-ink" : "border-line bg-surface hover:border-primary/30 hover:text-ink",
@@ -216,7 +217,7 @@ export default async function OverviewPage() {
             <OverviewFunnel stages={data.funnel} />
             {!data.sources.crm && (
               <p className="mt-4 rounded-xl bg-surface-2 px-3 py-2 text-[13px] text-muted">
-                Opportunity stages appear once iAcquire connects your CRM. <Link href="/settings/integrations" className="font-medium text-primary underline underline-offset-2">Integration status</Link>
+                Opportunity stages appear once iAcquire connects your CRM. <Link href="/settings/integrations" prefetch={false} className="font-medium text-primary underline underline-offset-2">Integration status</Link>
               </p>
             )}
           </CardContent>
@@ -237,7 +238,7 @@ export default async function OverviewPage() {
               </div>
             ) : (
               data.alerts.map((a, i) => (
-                <Link key={i} href={a.href} className="flex items-start gap-3 rounded-xl border border-line px-3.5 py-3 transition hover:bg-surface-2">
+                <Link key={i} href={a.href} prefetch={false} className="flex items-start gap-3 rounded-xl border border-line px-3.5 py-3 transition hover:bg-surface-2">
                   {a.tone === "critical" ? (
                     <XCircle className="mt-0.5 size-4 shrink-0 text-danger" />
                   ) : a.tone === "warning" ? (

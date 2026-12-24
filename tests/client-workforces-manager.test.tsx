@@ -12,7 +12,8 @@ import type { ClientSetupRow } from "@/server/setup/snapshots";
 
 vi.mock("next/link", async () => {
   const React = await import("react");
-  const Link = React.forwardRef<HTMLAnchorElement, React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }>(function Link({ href, ...props }, ref) {
+  const Link = React.forwardRef<HTMLAnchorElement, React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; prefetch?: boolean | null }>(function Link({ href, prefetch: _prefetch, ...props }, ref) {
+    void _prefetch;
     return <a {...props} href={href} ref={ref} />;
   });
   return { default: Link };
@@ -48,7 +49,7 @@ describe("Super Admin Growth Partner readiness", () => {
 
     render(<GrowthPartnerManager partners={[partner]} />);
 
-    expect(screen.getByText("needs attention")).toBeTruthy();
+    expect(screen.getByText("Needs attention")).toBeTruthy();
     expect(screen.getByText("Work job failures · 30 days")).toBeTruthy();
     expect(screen.getByText("Approval execution failures · 30 days")).toBeTruthy();
     expect(screen.getByText("2", { selector: "dd" })).toBeTruthy();

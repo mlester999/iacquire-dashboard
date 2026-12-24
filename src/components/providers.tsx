@@ -56,18 +56,29 @@ export function Providers({ children, aqiAllowed, aqiMode = "assistant" }: { chi
   const [resolved, setResolved] = React.useState<"light" | "dark">("light");
 
   React.useEffect(() => {
-    let saved: ThemePreference = "light";
+    let saved: ThemePreference | null = null;
     try {
       const v = localStorage.getItem("iaq-theme");
       if (v === "dark" || v === "system" || v === "light") saved = v;
     } catch {
       /* storage unavailable */
     }
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync from storage after hydration
-    setThemeState(saved);
-    const current = resolve(saved);
+    const domTheme = document.documentElement.dataset.theme;
+    const effectivePref: ThemePreference = saved ?? (domTheme === "dark" ? "dark" : "light");
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync from storage and initial DOM theme after hydration
+    setThemeState(effectivePref);
+    const current = resolve(effectivePref);
     setResolved(current);
     document.documentElement.dataset.theme = current;
+
+    const observer = new MutationObserver(() => {
+      const attr = document.documentElement.dataset.theme;
+      if (attr === "dark" || attr === "light") {
+        setResolved((prev) => (prev === attr ? prev : attr));
+      }
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => observer.disconnect();
   }, []);
 
   React.useEffect(() => {

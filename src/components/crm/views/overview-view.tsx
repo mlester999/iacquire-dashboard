@@ -25,7 +25,7 @@ function Stat({ label, value, sub, href, icon: Icon }: { label: string; value: s
       {sub && <p className="mt-0.5 truncate text-[12px] text-muted">{sub}</p>}
     </Card>
   );
-  return href ? <Link href={href} className="block rounded-2xl focus-visible:outline-2 focus-visible:outline-primary">{body}</Link> : body;
+  return href ? <Link href={href} prefetch={false} className="block rounded-2xl focus-visible:outline-2 focus-visible:outline-primary">{body}</Link> : body;
 }
 
 export async function OverviewView({ actor, scope }: { actor: CrmActor; scope: CrmScope }) {
@@ -42,11 +42,11 @@ export async function OverviewView({ actor, scope }: { actor: CrmActor; scope: C
       <h2 className="text-[20px] font-semibold tracking-[-0.03em] text-ink">Overview</h2>
       {ghlCaps.length > 0 && (
         <p className="rounded-2xl border border-warning/30 bg-warning-soft px-4 py-3 text-[14px] text-warning-ink">
-          GoHighLevel still owns {ghlCaps.map((c) => CAPABILITY_LABELS[c].toLowerCase()).join(", ")} for this workspace, so those stay read-only here. <Link href={`${b}/settings/provider`} className="font-medium underline">CRM provider settings</Link>
+          GoHighLevel still owns {ghlCaps.map((c) => CAPABILITY_LABELS[c].toLowerCase()).join(", ")} for this workspace, so those stay read-only here. <Link href={`${b}/settings/provider`} prefetch={false} className="font-medium underline">CRM provider settings</Link>
         </p>
       )}
 
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-3">
         {o.counts.contacts !== null && <Stat icon={Users} label="Contacts" value={n(o.counts.contacts)} sub={o.counts.newThisWeek ? `${o.counts.newThisWeek} new in the last 7 days` : "None new this week"} href={`${b}/contacts`} />}
         {o.counts.unassigned !== null && <Stat icon={UserPlus} label="Unassigned contacts" value={n(o.counts.unassigned)} sub={o.counts.unassigned ? "Waiting for an owner" : "Everyone has an owner"} href={`${b}/contacts`} />}
         {o.deals && <Stat icon={Handshake} label="Open deals" value={n(o.deals.open)} sub={totals(o.deals.openValue) ?? "No values recorded"} href={`${b}/pipelines`} />}
@@ -67,7 +67,7 @@ export async function OverviewView({ actor, scope }: { actor: CrmActor; scope: C
               { href: `${b}/pipelines`, icon: KanbanSquare, title: "Review your pipeline", body: "Rename stages to match how you sell", show: !!scope.can["pipelines.manage"] },
             ].filter((s) => s.show).map((s) => (
               <li key={s.href}>
-                <Link href={s.href} className="flex h-full items-start gap-3 rounded-xl border border-line p-3 hover:bg-surface-2">
+                <Link href={s.href} prefetch={false} className="flex h-full items-start gap-3 rounded-xl border border-line p-3 hover:bg-surface-2">
                   <s.icon className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
                   <span><span className="block text-[14px] font-medium text-ink">{s.title}</span><span className="block text-[12px] text-muted">{s.body}</span></span>
                 </Link>
@@ -83,7 +83,7 @@ export async function OverviewView({ actor, scope }: { actor: CrmActor; scope: C
             <Card className="p-5">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[15px] font-semibold text-ink">{o.pipeline.name}</h3>
-                <Link href={`${b}/pipelines?p=${o.pipeline.id}`} className="inline-flex items-center gap-1 text-[14px] font-medium text-primary hover:underline">Open board<ArrowRight className="size-3.5" /></Link>
+                <Link href={`${b}/pipelines?p=${o.pipeline.id}`} prefetch={false} className="inline-flex items-center gap-1 text-[14px] font-medium text-primary hover:underline">Open board<ArrowRight className="size-3.5" /></Link>
               </div>
               <ul className="mt-4 space-y-2">
                 {o.pipeline.stages.map((s) => (
@@ -105,7 +105,7 @@ export async function OverviewView({ actor, scope }: { actor: CrmActor; scope: C
                   <li key={a.id} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 py-2.5 text-[14px]">
                     <span className="min-w-0">
                       <span className="text-ink">{a.summary}</span>
-                      {a.contact && <> · <Link href={`${b}/contacts/${a.contact.id}`} className="font-medium text-primary hover:underline">{a.contact.name}</Link></>}
+                      {a.contact && <> · <Link href={`${b}/contacts/${a.contact.id}`} prefetch={false} className="font-medium text-primary hover:underline">{a.contact.name}</Link></>}
                     </span>
                     <span className="shrink-0 text-[12px] text-muted">{a.actor ? `${a.actor} · ` : ""}<RelativeTime iso={a.at} timezone={scope.timezone} /></span>
                   </li>

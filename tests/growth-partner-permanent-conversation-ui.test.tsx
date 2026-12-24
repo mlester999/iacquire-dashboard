@@ -343,4 +343,18 @@ describe("permanent Growth Partner conversation UI", () => {
     expect(fetchMock.mock.calls[1][1]?.body).toContain('"regenerateMessageId":"30000000-0000-4000-8000-000000000003"');
     expect(String(fetchMock.mock.calls[2][0])).toBe(`/api/chat/runs/${retryAssistant.runId}/stop`);
   });
+
+  it("populates the composer when clicking a starter prompt on an empty thread without auto-sending", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<PermanentGrowthPartnerConversation initial={{
+      conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-06-01T00:00:00.000Z" },
+      messages: [],
+      hasMore: false,
+    }} timeZone="UTC" nowIso="2026-06-02T11:00:00.000Z" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Review my active Business Brain and goals" }));
+    expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("value", "Review my active Business Brain and goals");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

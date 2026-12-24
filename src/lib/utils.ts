@@ -16,9 +16,16 @@ export function currentTime() {
 }
 
 export function initials(name: string | null | undefined, fallback = "?") {
-  const parts = (name ?? "").trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return fallback;
-  return (parts[0][0] + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase();
+  const raw = (name ?? "").trim();
+  if (!raw) return fallback;
+  const withoutParens = raw.replace(/\s*\([^)]*\)/g, " ").trim() || raw;
+  const words = withoutParens
+    .split(/\s+/)
+    .map((word) => word.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ""))
+    .filter((word) => /[A-Za-z0-9]/.test(word));
+  if (!words.length) return raw[0].toUpperCase();
+  if (words.length === 1) return words[0][0].toUpperCase();
+  return (words[0][0] + words[words.length - 1][0]).toUpperCase();
 }
 
 export function firstName(name: string | null | undefined) {

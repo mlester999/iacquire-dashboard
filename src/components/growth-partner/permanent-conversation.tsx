@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { ArrowLeft, ArrowUpRight, Clock3, MessageSquareText, RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Clock3, MessageSquareText, RefreshCw, RotateCcw, Search, Send, ShieldCheck, Sparkles, Square } from "lucide-react";
 import { toast } from "sonner";
 import { loadOlderGrowthPartnerMessagesAction, refreshGrowthPartnerConversationAction, searchGrowthPartnerConversationAction } from "@/app/actions/ai-growth-partner-conversation";
 import { EvidenceChip } from "@/components/chat/evidence-chip";
@@ -121,8 +121,8 @@ function ConversationTimeline({
               <div className={isNotice ? "rounded-xl border border-line bg-surface-2 px-4 py-3 text-[13px] text-muted" : isUser ? "rounded-2xl rounded-tr-md border border-primary/15 bg-primary-soft/60 px-4 py-3 text-[14px] text-ink" : "rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] text-ink shadow-soft"}>
                 <Markdown>{message.content || (message.status === "streaming" ? "Working on a response…" : "No message text was saved.")}</Markdown>
                 {message.evidence && <EvidenceChip evidence={message.evidence} timeZone={timeZone} className="mt-3" />}
-                {message.workJobId && <div className="mt-3 text-[13px]"><Link href={`/work?job=${encodeURIComponent(message.workJobId)}`} className="font-medium text-primary-ink underline underline-offset-2">{message.workJobRunning ? "View work in progress" : "View work"}</Link></div>}
-                {message.evidence?.ledger && <div className="mt-2 text-[13px]"><Link href="/approvals" className="font-medium text-primary-ink underline underline-offset-2">Open ledger evidence</Link></div>}
+                {message.workJobId && <div className="mt-3 text-[13px]"><Link href={`/work?job=${encodeURIComponent(message.workJobId)}`} prefetch={false} className="font-medium text-primary-ink underline underline-offset-2">{message.workJobRunning ? "View work in progress" : "View work"}</Link></div>}
+                {message.evidence?.ledger && <div className="mt-2 text-[13px]"><Link href="/approvals" prefetch={false} className="font-medium text-primary-ink underline underline-offset-2">Open ledger evidence</Link></div>}
                 {message.status === "failed" && friendlyError(message.errorCode) && <p className="mt-2 text-[13px] text-danger-ink">{friendlyError(message.errorCode)}</p>}
                 {message.status === "streaming" && message.runId && <Button type="button" variant="secondary" size="sm" className="mt-3" onClick={() => onStop(message)}><Square className="size-3.5" aria-hidden /> Stop response</Button>}
                 {message.role === "assistant" && (message.status === "failed" || message.status === "cancelled") && <Button type="button" variant="secondary" size="sm" className="mt-3" onClick={() => onRetry(message)}><RotateCcw className="size-3.5" aria-hidden /> Try again</Button>}
@@ -522,7 +522,31 @@ export function PermanentGrowthPartnerConversation({
             ) : (
               <>
                 {hasMore && <div className="text-center"><Button type="button" variant="secondary" size="sm" loading={loadingOlder} onClick={loadOlder}>Load older messages</Button></div>}
-                {messages.length > 0 ? <><ConversationTimeline messages={messages} now={now} timeZone={timeZone} onStop={stopMessage} onRetry={retryAssistant} /><div ref={messageEndRef} /></> : <p className="rounded-xl border border-line bg-surface-2/50 px-4 py-8 text-center text-[13px] text-muted">No messages have been saved in this thread yet.</p>}
+                {messages.length > 0 ? <><ConversationTimeline messages={messages} now={now} timeZone={timeZone} onStop={stopMessage} onRetry={retryAssistant} /><div ref={messageEndRef} /></> : (
+                  <div className="flex flex-col items-center rounded-2xl border border-line bg-surface-2/40 px-5 py-9 text-center">
+                    <span className="flex size-11 items-center justify-center rounded-2xl bg-primary-soft text-primary-ink ring-1 ring-inset ring-primary/15">
+                      <Sparkles className="size-5" aria-hidden />
+                    </span>
+                    <p className="mt-3 text-[15px] font-semibold text-ink">Start your workspace conversation</p>
+                    <p className="mt-1 max-w-md text-[13px] leading-relaxed text-muted">No messages have been saved in this thread yet. Pick a prompt below or type your own request.</p>
+                    <div className="mt-4 flex flex-wrap justify-center gap-2">
+                      {[
+                        "Summarize my open leads and priority follow-ups",
+                        "Review my active Business Brain and goals",
+                        "Check upcoming appointments and open tasks",
+                      ].map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          onClick={() => setInput(prompt)}
+                          className="rounded-full border border-line bg-surface px-3.5 py-1.5 text-[12px] font-medium text-ink-2 shadow-soft transition hover:border-primary/35 hover:bg-primary-soft/40 hover:text-primary-ink focus-visible:outline-2 focus-visible:outline-primary"
+                        >
+                          {prompt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </>
             )}
             <form onSubmit={sendMessage} className="rounded-xl border border-line bg-surface-2/45 p-3">

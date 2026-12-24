@@ -433,7 +433,7 @@ export function GrowthPartnerControlCenter({
           ) : canOpenSetup ? (
             <ButtonLink href="/setup" variant="brand" size="md">Open Setup Center <ArrowUpRight className="size-4" aria-hidden /></ButtonLink>
           ) : null}
-          <ButtonLink href="#business-brain" variant="secondary" size="md">Review Business Brain</ButtonLink>
+          <ButtonLink href="#business-brain" variant="outline" size="md" className="!border-white/20 !bg-white/[0.08] !text-white hover:!bg-white/[0.15]">Review Business Brain</ButtonLink>
         </>}
         aside={<div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-white/5 px-4 py-3">
           <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-white/15 text-white">
