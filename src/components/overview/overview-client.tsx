@@ -37,6 +37,7 @@ export function KpiGrid({
           <li key={tile.key} className="min-w-0">
             <Link
               href={tile.href}
+              prefetch={false}
               title={tile.unavailableReason ?? tile.definition}
               className={cn("card-surface group flex h-full min-w-0 items-center gap-3 rounded-2xl p-3.5 transition duration-200 hover:-translate-y-0.5 hover:shadow-float sm:p-4")}
             >

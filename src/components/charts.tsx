@@ -87,7 +87,7 @@ export function StatTile({
           </button>
         </Tooltip>
       </div>
-      {href ? <Link href={href} className="relative mt-3 block rounded-lg outline-offset-4 after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-2 focus-visible:outline-primary">{metric}</Link> : <div className="relative mt-3">{metric}</div>}
+      {href ? <Link href={href} prefetch={false} className="relative mt-3 block rounded-lg outline-offset-4 after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-2 focus-visible:outline-primary">{metric}</Link> : <div className="relative mt-3">{metric}</div>}
     </motion.div>
   );
   return content;

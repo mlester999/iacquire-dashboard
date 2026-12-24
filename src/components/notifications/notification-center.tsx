@@ -321,6 +321,7 @@ export function NotificationCenter({
           <footer className="flex items-center justify-between gap-2 border-t border-line bg-surface-2/40 px-3 py-2">
             <Link
               href={viewAllHref}
+              prefetch={false}
               onClick={() => setOpen(false)}
               className="inline-flex min-h-8 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-primary hover:underline"
             >

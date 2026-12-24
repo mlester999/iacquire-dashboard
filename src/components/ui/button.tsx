@@ -57,6 +57,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function 
 
 export function ButtonLink({
   href,
+  prefetch = false,
   variant = "primary",
   size = "md",
   className,
@@ -64,7 +65,7 @@ export function ButtonLink({
   ...props
 }: React.ComponentProps<typeof Link> & { variant?: Variant; size?: Size }) {
   return (
-    <Link href={href} className={cn(base, variants[variant], sizes[size], className)} {...props}>
+    <Link href={href} prefetch={prefetch} className={cn(base, variants[variant], sizes[size], className)} {...props}>
       {children}
     </Link>
   );

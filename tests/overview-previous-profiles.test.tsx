@@ -16,7 +16,8 @@ vi.mock("@/server/workforce/service", () => ({ listAgents: vi.fn() }));
 vi.mock("next/link", async () => {
   const React = await import("react");
   return {
-    default: React.forwardRef<HTMLAnchorElement, React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }>(function Link({ href, ...props }, ref) {
+    default: React.forwardRef<HTMLAnchorElement, React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; prefetch?: boolean | null }>(function Link({ href, prefetch: _prefetch, ...props }, ref) {
+      void _prefetch;
       return <a {...props} href={href} ref={ref} />;
     }),
   };

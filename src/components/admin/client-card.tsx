@@ -180,6 +180,7 @@ export function ClientCard({ r, timeZone, index }: { r: ClientSetupRow; timeZone
     <li className="page-in min-w-0" style={{ animationDelay: `${Math.min(index, 9) * 45}ms` }}>
       <Link
         href={`/admin/clients/${r.id}`}
+        prefetch={false}
         className="group relative flex h-full flex-col overflow-hidden rounded-[22px] border border-line bg-surface shadow-card transition duration-300 ease-out hover:-translate-y-1 hover:border-line-strong hover:shadow-float focus-visible:-translate-y-1 active:scale-[0.995] motion-reduce:transition-none motion-reduce:hover:translate-y-0"
       >
         <span aria-hidden className={cn("pointer-events-none absolute inset-x-0 top-0 z-10 h-[3px] bg-gradient-to-r", ACCENT[state.tone])} />

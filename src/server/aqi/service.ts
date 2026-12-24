@@ -1,12 +1,11 @@
 import "server-only";
-import { z } from "zod";
 import { withSystem, withUser } from "@/server/db";
 import { AppError } from "@/server/errors";
 import { recordAudit } from "@/server/audit";
 import { consumeRateLimit, RATE_LIMITS } from "@/server/security/rate-limit";
 import { assertWithinLimits } from "@/server/usage";
 import { llmComplete, llmStream, resolveLlmConfigDetailed, type LlmResolution } from "@/server/llm/client";
-import { aqiConfigSchema, DEFAULT_AQI_CONFIG, effectiveAqiModel, getPublishedAqiConfig, type AqiConfig, type AqiConfigView } from "@/server/aqi/config";
+import { aqiConfigSchema, effectiveAqiModel, getPublishedAqiConfig, type AqiConfig, type AqiConfigView } from "@/server/aqi/config";
 import { AQI_CONVERSATION_RULES, AQI_IDENTITY_RULE, aqiGreetingStyleRule, aqiResponseLengthRule } from "@/lib/aqi/prompt-style";
 import { classifyAqiError, logAqiError, providerAqiError, type AqiDiagnostic } from "@/server/aqi/errors";
 import { attachmentPromptContext, claimAqiAttachments, cleanupConversationAttachments, listAqiAttachments, type AqiAttachmentView } from "@/server/aqi/attachments";

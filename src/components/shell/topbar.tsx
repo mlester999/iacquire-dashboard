@@ -92,7 +92,7 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
         >
           <MenuIcon className="size-5" />
         </button>
-        <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-2 text-[12px]"><Link href="/overview" className="hidden max-w-36 truncate text-muted hover:text-ink md:block">{shell.org.name}</Link><ChevronRight className="hidden size-3 text-faint md:block" /><span className="line-clamp-2 min-w-0 font-medium leading-tight text-ink [overflow-wrap:anywhere] md:block md:truncate">{title}</span></nav>
+        <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-2 text-[12px]"><Link href="/overview" prefetch={false} className="hidden max-w-36 truncate text-muted hover:text-ink md:block">{shell.org.name}</Link><ChevronRight className="hidden size-3 text-faint md:block" /><span className="line-clamp-2 min-w-0 font-medium leading-tight text-ink [overflow-wrap:anywhere] md:block md:truncate">{title}</span></nav>
 
         <button type="button" onClick={() => { setSearch(""); setNavigationOpen(true); }} aria-label="Search workspace navigation" className="flex size-9 items-center justify-center rounded-xl border border-line bg-surface text-muted hover:text-ink"><Search className="size-4" /></button>
         <button type="button" onClick={() => setTheme(resolved === "light" ? "dark" : "light")} aria-label={`Switch to ${resolved === "light" ? "dark" : "light"} theme`} className="hidden size-9 items-center justify-center rounded-xl text-muted hover:bg-surface-2 sm:flex">{resolved === "light" ? <Moon className="size-4" /> : <Sun className="size-4" />}</button>
@@ -101,7 +101,7 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
           <Sparkles className="size-3.5 text-primary" /> {partnerChatLabel}
         </ButtonLink>
         <Tooltip content={partnerChatLabel}>
-          <Link href={partnerChatHref} className="flex size-10 items-center justify-center rounded-xl text-ink-2 hover:bg-surface-2 sm:hidden" aria-label={partnerChatLabel}>
+          <Link href={partnerChatHref} prefetch={false} className="flex size-10 items-center justify-center rounded-xl text-ink-2 hover:bg-surface-2 sm:hidden" aria-label={partnerChatLabel}>
             <Sparkles className="size-[18px] text-primary" />
           </Link>
         </Tooltip>
@@ -158,7 +158,7 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
           </MenuContent>
         </Menu>
       </div>
-      <Dialog open={navigationOpen} onOpenChange={setNavigationOpen} title="Jump to your workspace" description="Search the modules available to your account."><Input autoFocus aria-label="Search workspace modules" placeholder="Growth Partner, leads, support…" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && destinations[0]) { router.push(destinations[0].href); setNavigationOpen(false); } }} /><ul className="mt-3 space-y-1">{destinations.map((n) => <li key={n.href}><Link href={n.href} onClick={() => setNavigationOpen(false)} className="flex min-h-11 items-center gap-3 rounded-xl px-3 text-sm text-ink hover:bg-primary-soft"><n.icon className="size-4 text-primary" />{n.label}</Link></li>)}</ul>{!destinations.length && <p className="py-8 text-center text-sm text-muted">No modules match your search.</p>}</Dialog>
+      <Dialog open={navigationOpen} onOpenChange={setNavigationOpen} title="Jump to your workspace" description="Search the modules available to your account."><Input autoFocus aria-label="Search workspace modules" placeholder="Growth Partner, leads, support…" value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && destinations[0]) { router.push(destinations[0].href); setNavigationOpen(false); } }} /><ul className="mt-3 space-y-1">{destinations.map((n) => <li key={n.href}><Link href={n.href} prefetch={false} onClick={() => setNavigationOpen(false)} className="flex min-h-11 items-center gap-3 rounded-xl px-3 text-sm text-ink hover:bg-primary-soft"><n.icon className="size-4 text-primary" />{n.label}</Link></li>)}</ul>{!destinations.length && <p className="py-8 text-center text-sm text-muted">No modules match your search.</p>}</Dialog>
     </header>
   );
 }

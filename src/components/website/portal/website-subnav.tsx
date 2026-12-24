@@ -24,7 +24,7 @@ export function WebsiteSubnav({ hasSite, canEdit }: { hasSite: boolean; canEdit:
         const active = "exact" in i && i.exact ? pathname === i.href : pathname === i.href || pathname.startsWith(`${i.href}/`);
         return (
           <Link
-            key={i.href} href={i.href} aria-current={active ? "page" : undefined}
+            key={i.href} href={i.href} prefetch={false} aria-current={active ? "page" : undefined}
             className={cn("inline-flex h-9 shrink-0 items-center rounded-xl px-3.5 text-[14px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-primary", active ? "border border-line bg-surface text-ink shadow-soft" : "text-muted hover:text-ink")}
           >
             {i.label}

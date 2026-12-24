@@ -7,6 +7,7 @@ import { SupabaseConfigError, supabaseConfigStatus } from "@/server/supabase/con
 import { loadDatabaseCa, planPostgresTls } from "@/server/db/tls";
 import { OperationFailure } from "@/server/diagnostics";
 import { attachPoolErrorHandlers } from "@/server/db/pool-errors";
+import { planPostgresPoolOptions, withPoolConnectRetry } from "@/server/db/pool-config";
 
 export interface QueryResult<T> {
   rows: T[];
@@ -83,7 +84,16 @@ async function createPostgresDriver(connectionString: string): Promise<Driver> {
     throw new OperationFailure("database.configure_tls", cause);
   }
   if (tls.warning) console.warn(`[iacquire] ${tls.warning}`);
-  const pool = new Pool({ connectionString: tls.connectionString, ssl: tls.ssl, max: Math.max(1, Number(process.env.DATABASE_POOL_MAX) || 4), idleTimeoutMillis: 10000 });
+  const poolOptions = planPostgresPoolOptions({
+    connectionString: tls.connectionString,
+    isServerless: process.env.VERCEL === "1",
+    envPoolMax: process.env.DATABASE_POOL_MAX,
+  });
+  const pool = new Pool({
+    connectionString: tls.connectionString,
+    ssl: tls.ssl,
+    ...poolOptions,
+  });
   // A dropped connection must be an error for the query that was using it, never an uncaught exception that ends the process.
   attachPoolErrorHandlers(pool);
   const query = async <T>(operation: string, run: () => Promise<T>): Promise<T> => {
@@ -94,17 +104,18 @@ async function createPostgresDriver(connectionString: string): Promise<Driver> {
       throw new OperationFailure(operation, cause);
     }
   };
+  const connectWithRetry = () => query("database.postgres_pool_connect", () => withPoolConnectRetry(() => pool.connect()));
   return {
     kind: "postgres",
     async query<T>(sql: string, params?: unknown[]) {
-      const res = await query("database.postgres_query", () => pool.query(sql, params));
+      const res = await query("database.postgres_query", () => withPoolConnectRetry(() => pool.query(sql, params)));
       return { rows: res.rows as T[], rowCount: res.rowCount ?? 0 };
     },
     async exec(sql) {
-      await query("database.postgres_query", () => pool.query(sql));
+      await query("database.postgres_query", () => withPoolConnectRetry(() => pool.query(sql)));
     },
     async execScript(sql) {
-      const client = await query("database.postgres_pool_connect", () => pool.connect());
+      const client = await connectWithRetry();
       try {
         await query("database.transaction_begin", () => client.query("begin"));
         await query("database.postgres_query", () => client.query(sql));
@@ -117,7 +128,7 @@ async function createPostgresDriver(connectionString: string): Promise<Driver> {
       }
     },
     async transaction(fn) {
-      const client = await query("database.postgres_pool_connect", () => pool.connect());
+      const client = await connectWithRetry();
       try {
         await query("database.transaction_begin", () => client.query("begin"));
         const result = await fn({

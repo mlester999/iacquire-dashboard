@@ -235,7 +235,7 @@ export function ClientsTable({ rows, timeZone }: { rows: ClientSetupRow[]; timeZ
                           <div className="flex items-center gap-3">
                             <AvatarTile name={r.name} size="md" />
                             <div className="min-w-0">
-                              <Link href={`/admin/clients/${r.id}`} title={r.name} className="line-clamp-2 break-words font-semibold leading-snug text-ink hover:text-primary">
+                              <Link href={`/admin/clients/${r.id}`} prefetch={false} title={r.name} className="line-clamp-2 break-words font-semibold leading-snug text-ink hover:text-primary">
                                 {r.name}
                               </Link>
                               {r.contact ? <p className="mt-0.5 truncate text-[12px] text-muted" title={`${r.contact.name} · ${r.contact.email}`}>{r.contact.name} · {r.contact.email}</p> : <div className="mt-1.5"><PendingOwner /></div>}
@@ -269,7 +269,7 @@ export function ClientsTable({ rows, timeZone }: { rows: ClientSetupRow[]; timeZ
                               </Tooltip>
                             )}
                             {r.openTickets > 0 && (
-                              <Link href="/admin/support">
+                              <Link href="/admin/support" prefetch={false}>
                                 <StatusPill tone="primary" icon={<LifeBuoy className="size-3" aria-hidden />}>{plural(r.openTickets, "support issue")}</StatusPill>
                               </Link>
                             )}
@@ -294,7 +294,7 @@ export function ClientsTable({ rows, timeZone }: { rows: ClientSetupRow[]; timeZ
                         <td className="whitespace-nowrap py-4 pl-2.5 pr-3 text-ink-2">
                           <span className="flex items-center justify-between gap-1.5">
                             {r.lastActivityAt ? <RelativeTime value={r.lastActivityAt} /> : <span className="text-faint">None yet</span>}
-                            <Link href={`/admin/clients/${r.id}`} aria-label={`Open ${r.name}`} className="flex size-6 shrink-0 items-center justify-center rounded-full text-faint ring-1 ring-inset ring-transparent transition hover:bg-primary hover:text-white">
+                            <Link href={`/admin/clients/${r.id}`} prefetch={false} aria-label={`Open ${r.name}`} className="flex size-6 shrink-0 items-center justify-center rounded-full text-faint ring-1 ring-inset ring-transparent transition hover:bg-primary hover:text-white">
                               <ArrowRight className="size-4" />
                             </Link>
                           </span>

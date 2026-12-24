@@ -36,7 +36,7 @@ export function MetricCard({ label, value, detail, icon, tone = "blue", href, cl
     {detail && <div className="mt-2 text-[12px] leading-relaxed text-muted">{detail}</div>}
   </>;
   const style = cn("metric-card group min-w-0", className);
-  return href ? <Link href={href} className={style}>{content}</Link> : <div className={style}>{content}</div>;
+  return href ? <Link href={href} prefetch={false} className={style}>{content}</Link> : <div className={style}>{content}</div>;
 }
 
 export function SectionLabel({ title, description, action, count }: { title: string; description?: React.ReactNode; action?: React.ReactNode; count?: number }) {
