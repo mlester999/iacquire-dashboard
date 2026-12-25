@@ -24,10 +24,9 @@
 //      guard must refuse and change nothing); then, newest first, the data a rollback guards is removed (what an operator exports first), the rollback runs, and
 //      the schema must equal the fingerprint recorded before that migration was applied and every earlier row must be unchanged; then everything is applied forward
 //      again and compared with C.
-//   E. The reserved 0084 (restricted Hermes provisioner, from codex/client-ai-onboarding) before, between and after: the final schema is identical, and 0084 also
-//      applies cleanly on top of the populated head.
+//   E. Exercise 0084 in five positions and check refusal, rollback and replay on a populated fixture.
 //   G. The same hosted procedure from the production ledger as it stood before the client onboarding milestone (108 rows; 0115 to 0119 pending).
-//   H. The same hosted procedure from the production ledger as it is now (112 rows, 0115 to 0118 applied on 2026-11-02; 0119, the purchase invitation delivery records, pending).
+//   H. The same procedure from the historical 2026-11-02 ledger (112 rows, 0119 still pending at that point).
 //   F. The hosted procedure of the release docs, as far as embedded Postgres can: a database whose ledger ends at 0086 (80 rows), a backup that is restored and
 //      checked, a dry run that lists the pending versions, then each pending migration applied alone (the runner's prerequisite and ledger rules mirrored) with a
 //      full check after each.
@@ -62,8 +61,8 @@ const wants = (...keys) => !wanted || keys.some((k) => wanted.has(k));
 const EXT = { citext, pg_trgm, btree_gist };
 
 const allFiles = fs.readdirSync(MIGRATIONS).filter((f) => FILE.test(f)).sort();
-// 0084 (restricted Hermes provisioner) is unapplied in production although 0085 and 0086 are. Sections A to E rehearse the chain WITHOUT it and put it in at five different
-// places (E); section F uses the whole tree, because the hosted procedure has to apply it out of order. (Until this tree carried it, E read it from the other branches.)
+// A historical ledger lacked 0084 despite including 0085 and 0086. Keep 0084 separate in A–D
+// so E can exercise different orderings. F–H use the complete migration set.
 const RESERVED_0084 = allFiles.filter((f) => f.startsWith("0084_"));
 let files = allFiles.filter((f) => !f.startsWith("0084_"));
 const name = (f) => f.replace(/\.sql$/, "");
@@ -1807,14 +1806,15 @@ async function runA() {
   // Rollbacks: one for every migration from 0077, none orphaned, none numbered twice.
   const rollbacks = fs.readdirSync(ROLLBACKS).filter((f) => ROLLBACK_FILE.test(f));
   const rbStem = new Set(rollbacks.map((f) => f.replace(/\.down\.sql$/, "")));
-  const missing = HISTORY.filter((f) => !rbStem.has(name(f)));
+  const rollbackRequired = allFiles.filter((f) => numOf(f) >= 77);
+  const missing = rollbackRequired.filter((f) => !rbStem.has(name(f)));
   for (const f of missing) fail("A", `${name(f)} has no rollback in supabase/rollbacks`);
   const orphan = rollbacks.filter((f) => numOf(f) >= 77 && !allFiles.includes(f.replace(/\.down\.sql$/, ".sql")));
   for (const f of orphan) fail("A", `rollback ${f} has no migration of that name`);
   const rbDupes = [...new Set(rollbacks.map(numOf))].filter((n) => rollbacks.filter((f) => numOf(f) === n).length > 1);
   for (const n of rbDupes) fail("A", `rollback number ${pad(n)} is used twice`);
   const olderMissing = files.filter((f) => numOf(f) < 77 && !rbStem.has(name(f))).map((f) => prefix(f));
-  finding("A", `rollbacks: ${HISTORY.length - missing.length} of ${HISTORY.length} migrations from 0077 have one${missing.length ? ` (missing: ${missing.map(name).join(", ")})` : " (none missing)"}; ${orphan.length} orphans; ${olderMissing.length} older migrations below 0077 have none (${olderMissing.join(", ")}) and are outside this rehearsal`);
+  finding("A", `rollbacks: ${rollbackRequired.length - missing.length} of ${rollbackRequired.length} migrations from 0077 have one${missing.length ? ` (missing: ${missing.map(name).join(", ")})` : " (none missing)"}; ${orphan.length} orphans; ${olderMissing.length} older migrations below 0077 have none (${olderMissing.join(", ")}) and are outside this rehearsal`);
 
   // The order, on an empty database.
   const fresh = await freshChain();
@@ -2240,11 +2240,10 @@ async function runBCD() {
 async function runE() {
   section("E", "The reserved 0084 before, between and after: the same final schema");
   const t0 = Date.now();
-  const fresh = await freshChain();
   const candidates = [];
   for (const f of RESERVED_0084) {
     const full = path.join(MIGRATIONS, f);
-    candidates.push({ ref: "this checkout", file: f, sql: fs.readFileSync(full, "utf8"), blob: (git(["hash-object", full]) ?? "").trim() });
+    candidates.push({ local: true, ref: "this checkout", file: f, sql: fs.readFileSync(full, "utf8"), blob: (git(["hash-object", full]) ?? "").trim() });
   }
   for (const ref of ["codex/client-ai-onboarding", "codex/hermes-gha-acceptance"]) {
     const listing = git(["ls-tree", "--name-only", ref, "supabase/migrations/"]);
@@ -2258,7 +2257,15 @@ async function runE() {
     return;
   }
   const s84 = candidates[0];
-  finding("E", `0084 = ${s84.file} (blob ${s84.blob.slice(0, 10)}) read with git show from ${candidates.map((c) => c.ref).join(" and ")}${new Set(candidates.map((c) => c.blob)).size === 1 ? " (the same blob on both)" : ""}`);
+  const rbSql = s84.local
+    ? (fs.existsSync(rollbackPath(s84.file)) ? rollbackSql(s84.file) : null)
+    : git(["show", `${s84.ref}:supabase/rollbacks/${name(s84.file)}.down.sql`]);
+  if (!rbSql?.trim()) {
+    fail("E", `Missing or empty rollback for ${name(s84.file)} in ${s84.local ? ROLLBACKS : s84.ref}`);
+    return;
+  }
+  const fresh = await freshChain();
+  finding("E", `0084 = ${s84.file} (blob ${s84.blob.slice(0, 10)}) from ${candidates.map((c) => c.ref).join(" and ")}`);
   if (new Set(candidates.map((c) => c.blob)).size > 1) fail("E", "0084 differs between codex/client-ai-onboarding and codex/hermes-gha-acceptance");
   const afterVersions = HISTORY.map(name);
   const positions = [
@@ -2306,45 +2313,64 @@ async function runE() {
     const short = (x) => clip(x.slice(x.indexOf("|") + 1), 110);
     finding("E", `0084 is not a no-op: it adds ${d.onlyAfter.length} schema facts and removes ${d.onlyBefore.length}; for example: ${[...d.onlyAfter.slice(0, 4).map((x) => `+ ${short(x)}`), ...d.onlyBefore.slice(0, 1).map((x) => `- ${short(x)}`)].join(" | ")}`);
     if (!d.onlyAfter.length) fail("E", "applying 0084 changed nothing, so the order test proves nothing");
-    // And on the populated head of path D: 0084 applied last to the real, populated database.
-    if (state.popDb) {
-      const db = state.popDb;
-      const before = await snapshot(db);
-      try {
-        await upSql(db, s84.sql, name(s84.file));
-        const dd = diff(reference, await fingerprint(db));
-        if (!same(dd)) fail("E", `0084 applied to the populated database gives a different schema from the reference: ${showDiff(dd)}`);
-        const moved = await verifyWhole(db, before);
-        for (const m of moved) fail("E", `0084 changed existing data: ${m}`);
-        if (same(dd) && !moved.length) finding("E", `0084 applied on top of the populated head (${rowsIn(before)} rows): the schema equals the reference and no row changed`);
-        // Its rollback lives on the same branch as the migration (not in this checkout): read it with git show and exercise it on the populated head.
-        const rbSql = git(["show", `${s84.ref}:supabase/rollbacks/${name(s84.file)}.down.sql`]);
-        if (!rbSql) {
-          note("E", "0084 has no rollback script on codex/client-ai-onboarding or in this checkout: if it is merged, a rollback must be added with it");
-        } else if (state.ctx) {
-          const ctx = state.ctx;
-          const agent = (await one(db, "select id, org_id from agent_instances where org_id = $1 limit 1", [ctx.orgs.a.id]));
-          await db.query("insert into agent_provisioning_jobs (org_id, agent_instance_id, kind, status, detail) values ($1, $2, 'sync', 'succeeded', 'sync probe')", [agent.org_id, agent.id]);
-          const refused = await throwaway(db, (tx) => attempt(tx, rbSql));
-          if (refused.ok || !/rolling back 0084/.test(refused.message)) fail("E", `the 0084 rollback did not refuse while a sync job existed (${refused.ok ? "it ran" : clip(refused.message, 160)})`);
-          await db.query("delete from agent_provisioning_jobs where detail = 'sync probe'");
-          await db.transaction((tx) => tx.exec(rbSql));
-          await db.query("delete from schema_migrations where version = $1", [name(s84.file)]);
-          const back = diff(fresh.final, await fingerprint(db));
-          const moved = await verifyWhole(db, before);
-          if (!same(back)) fail("E", `the 0084 rollback did not return the populated head to the schema without 0084: ${showDiff(back)}`);
-          for (const m of moved) fail("E", `the 0084 rollback changed data: ${m}`);
-          await upSql(db, s84.sql, name(s84.file));
-          const again = diff(reference, await fingerprint(db));
-          if (!same(again)) fail("E", `applying 0084 again after its rollback gives a different schema: ${showDiff(again)}`);
-          if (!refused.ok && same(back) && !moved.length && same(again)) finding("E", `0084's own rollback (read from ${s84.ref}) refuses while a Hermes sync job exists ("${clip(refused.message, 80)}"), then returns the populated head to exactly the schema without 0084 (${fresh.final.size} facts) with every row unchanged, and 0084 applies again to the same schema`);
-        }
-      } catch (e) {
-        fail("E", `0084 could not be applied on top of the populated head: ${clip(e.message, 300)}`);
-      }
+    try {
+      await verifyPopulated0084(s84, rbSql, fresh.final, reference);
+    } catch (e) {
+      fail("E", `0084 populated rollback rehearsal failed: ${clip(e.message, 300)}`);
     }
   }
   result.sections.E.ms = Date.now() - t0;
+}
+
+async function verifyPopulated0084(migration, rbSql, without0084, with0084) {
+  // Reuse D's populated fixture, or build one when E runs on its own.
+  if (!state.popDb) {
+    state.popDb = await newDb();
+    for (const file of BASELINE) await up(state.popDb, file);
+    state.ctx = await seedBaseline(state.popDb, scale);
+    for (const file of HISTORY) await up(state.popDb, file);
+  }
+  const db = state.popDb;
+  const version = name(migration.file);
+  const agent = await one(db, "select id, org_id from agent_instances where org_id = $1 limit 1", [state.ctx.orgs.a.id]);
+  // Each probe rolls back its own DDL. A different refusal must not satisfy either guard.
+  for (const sync of [true, false]) {
+    const refused = await throwaway(db, async (tx) => {
+      await tx.exec(migration.sql);
+      if (sync) await tx.query("insert into agent_provisioning_jobs (org_id, agent_instance_id, kind, status, detail) values ($1, $2, 'sync', 'succeeded', 'sync probe')", [agent.org_id, agent.id]);
+      return attempt(tx, rbSql);
+    });
+    const reason = sync ? "archive or resolve Hermes sync jobs" : "finish or cancel active Hermes provisioning jobs";
+    if (refused.ok || !refused.message.includes(reason)) throw new Error(`Expected refusal for ${reason}, got ${refused.ok ? "success" : clip(refused.message)}`);
+    finding("E", `0084 rollback refused as expected: ${clip(refused.message)}`);
+  }
+
+  // Simulate completion of the fixture's pending reconnects before the comparison snapshot.
+  await db.query("update agent_provisioning_jobs set status = 'succeeded' where kind = 'reconnect' and status = 'requested' and detail = 'Reconnect requested'");
+  const before = await snapshot(db);
+  const ledger = async () => new Set((await q(db, "select version from schema_migrations")).map((r) => r.version));
+  const original = await ledger();
+  if (original.has(version)) throw new Error("0084 already exists on the populated baseline");
+  const applied = new Set([...original, version]);
+  const check = async (step, expectedSchema, expectedLedger) => {
+    const difference = diff(expectedSchema, await fingerprint(db));
+    if (!same(difference)) throw new Error(`${step} schema mismatch: ${showDiff(difference)}`);
+    const ledgerDiff = diff(expectedLedger, await ledger());
+    if (!same(ledgerDiff)) throw new Error(`${step} ledger mismatch: ${showDiff(ledgerDiff)}`);
+    const changed = await verifyWhole(db, before);
+    if (changed.length) throw new Error(`${step} changed data: ${clip(changed.join(", "))}`);
+    finding("E", `0084 ${step} from ${migration.ref} matched ${expectedSchema.size} schema facts and ${expectedLedger.size} ledger entries. All ${rowsIn(before)} fixture rows unchanged.`);
+  };
+
+  await upSql(db, migration.sql, version);
+  await check("apply", with0084, applied);
+  await db.transaction(async (tx) => {
+    await tx.exec(rbSql);
+    await forget(tx, migration.file);
+  });
+  await check("rollback", without0084, original);
+  await upSql(db, migration.sql, version);
+  await check("replay", with0084, applied);
 }
 
 // ============================================================================================================================================
@@ -2578,7 +2604,7 @@ async function runF() {
   });
 }
 
-// G: production as it is now. The hosted ledger read on 2026-10-26 had 105 rows with 0110 to 0112 pending; once those were applied it had 108 (0084, 0087 to 0113 are in; docs/roadmap/phases-3-to-7/
+// G: The hosted ledger read on 2026-10-26 had 105 rows with 0110 to 0112 pending; once those were applied it had 108 (0084, 0087 to 0113 are in; docs/roadmap/phases-3-to-7/
 // release-record-2026-10-26.md). What is pending now is the client onboarding and provisioning milestone's four migrations, 0115 to 0118 (0114 is reserved for an unmerged branch), applied one at a time
 // after a backup exactly as the runner will do it, with the same dry run and per-step checks as F.
 async function runG() {
@@ -2593,11 +2619,11 @@ async function runG() {
   });
 }
 
-// H: production as it is now. 0115 to 0118 were applied on 2026-11-02 (ledger 112 rows, docs/client-production-release-runbook-2026-11-03.md); what is pending is 0119, the purchase invitation delivery
+// H: 0115 to 0118 were applied on 2026-11-02 (ledger 112 rows, docs/client-production-release-runbook-2026-11-03.md). At that point 0119, the purchase invitation delivery
 // records and the payment provider checks, applied after a backup exactly as the runner will do it, with the same dry run and per-step checks as F and G.
 async function runH() {
   return runHosted("H", {
-    title: "The hosted procedure from the production ledger as it is now (112 rows, 0119 pending): backup, dry run, one at a time, verify",
+    title: "The hosted procedure from the 2026-11-02 ledger (112 rows, 0119 pending then): backup, dry run, one at a time, verify",
     prodHead: "0118_audit_logs_purge_detach",
     lacks: () => false,
     rows: () => 112,
@@ -2610,7 +2636,7 @@ async function runH() {
 // ============================================================================================================================================
 // Run
 // ============================================================================================================================================
-console.log(`Combined migration rehearsal on embedded Postgres (${files.length} migrations 0001..${prefix(HEAD)}, ${HISTORY.length} from 0077; PGlite in memory, no environment file read, no network)`);
+console.log(`Combined migration rehearsal on embedded Postgres (${allFiles.length} migration files through ${prefix(HEAD)}, ${files.length} in A–D with 0084 tested separately in E. In-memory PGlite, no environment file read, no network.)`);
 if (process.env.DATABASE_URL || process.env.DATABASE_DRIVER) console.log("note: DATABASE_URL / DATABASE_DRIVER are set in this shell and are not used by this script");
 if (wants("A")) await runA();
 if (wants("B", "C", "D")) await runBCD();
