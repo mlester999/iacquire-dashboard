@@ -15,6 +15,7 @@ describe("Next.js 16 error boundaries", () => {
 
     expect(screen.getByRole("heading", { name: "We couldn't load this page" })).toBeTruthy();
     expect(screen.queryByText(/secret postgres/)).toBeNull();
+    expect(screen.getByText(/check its status before submitting again/i)).toBeTruthy();
     expect(screen.getByText(/Reference: 4130285340/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(retry).toHaveBeenCalledTimes(1);
@@ -27,6 +28,7 @@ describe("Next.js 16 error boundaries", () => {
 
     expect(screen.getByRole("heading", { name: "This agency view couldn't load" })).toBeTruthy();
     expect(screen.queryByText(/EMAXCONNSESSION/)).toBeNull();
+    expect(screen.getByText(/check recent changes before repeating an action/i)).toBeTruthy();
     expect(screen.getByText(/Reference: 996487422/)).toBeTruthy();
     const dashboardLink = screen.getByRole("link", { name: "Agency dashboard" });
     expect(dashboardLink.getAttribute("href")).toBe("/admin");

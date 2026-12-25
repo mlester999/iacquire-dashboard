@@ -14,7 +14,7 @@ export default function AdminError({ error, retry }: { error: unknown; retry: ()
         </div>
         <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.03em] text-ink">This agency view couldn&apos;t load</h1>
         <p className="mt-2 text-[14px] leading-relaxed text-muted">
-          The page hit a temporary issue and no changes were saved. Retry this view or head back to the agency dashboard.
+          Try loading this view again or return to the agency dashboard. Check recent changes before repeating an action.
         </p>
         {digest && <p className="mt-3 font-mono text-[12px] text-faint">Reference: {digest}</p>}
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">

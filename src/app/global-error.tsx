@@ -37,7 +37,7 @@ export default function GlobalError({ error, retry }: { error: unknown; retry: (
             iAcquireOS couldn&apos;t load right now
           </h1>
           <p style={{ margin: "10px 0 0", fontSize: "14px", lineHeight: 1.6, color: "#646d80" }}>
-            Something interrupted this page. Nothing was changed. Try loading it again.
+            Try loading the page again. If you just submitted something, check its status before submitting again.
           </p>
           {digest && (
             <p style={{ margin: "12px 0 0", fontFamily: "ui-monospace, monospace", fontSize: "12px", color: "#667085" }}>

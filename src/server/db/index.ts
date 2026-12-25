@@ -105,14 +105,27 @@ async function createPostgresDriver(connectionString: string): Promise<Driver> {
     }
   };
   const connectWithRetry = () => query("database.postgres_pool_connect", () => withPoolConnectRetry(() => pool.connect()));
+  // pool.query() includes both checkout and execution. Only retry checkout, since an
+  // error after dispatch cannot tell us whether the server applied the statement.
+  const executeOnce = async (sql: string, params?: unknown[]) => {
+    const client = await connectWithRetry();
+    let discard = true;
+    try {
+      const result = await query("database.postgres_query", () => client.query(sql, params));
+      discard = false;
+      return result;
+    } finally {
+      client.release(discard);
+    }
+  };
   return {
     kind: "postgres",
     async query<T>(sql: string, params?: unknown[]) {
-      const res = await query("database.postgres_query", () => withPoolConnectRetry(() => pool.query(sql, params)));
+      const res = await executeOnce(sql, params);
       return { rows: res.rows as T[], rowCount: res.rowCount ?? 0 };
     },
     async exec(sql) {
-      await query("database.postgres_query", () => withPoolConnectRetry(() => pool.query(sql)));
+      await executeOnce(sql);
     },
     async execScript(sql) {
       const client = await connectWithRetry();

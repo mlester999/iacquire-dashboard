@@ -14,7 +14,7 @@ export default function ErrorPage({ error, retry }: { error: unknown; retry: () 
         </div>
         <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.03em] text-ink">We couldn&apos;t load this page</h1>
         <p className="mt-2 text-[14px] leading-relaxed text-muted">
-          Something interrupted the request, and nothing was changed. Try again in a moment, or return to your workspace.
+          Try loading the page again. If you just submitted something, check its status before submitting again.
         </p>
         {digest && <p className="mt-3 font-mono text-[12px] text-faint">Reference: {digest}</p>}
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
