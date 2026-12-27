@@ -26,8 +26,21 @@ export async function verifySyntheticPortalReply(ctx: OrgContext, business: keyo
   if (!turn.runId || !turn.userMessageId || turn.jobId || turn.conversationId !== conversationId) return "no_chat_run";
   const stream = sseStream(turn.runId, ctx);
   if (!stream) return "no_stream";
+  let acknowledged = false;
+  let provisional = "";
   let complete = false;
   for await (const event of readGrowthPartnerEvents(new Response(stream), AbortSignal.timeout(90_000))) {
+    if (complete) return "incomplete";
+    if (event.type === "ready") {
+      if (acknowledged || event.conversationId !== conversationId || event.runId !== turn.runId ||
+          event.assistantMessageId !== turn.assistantMessageId || event.userMessageId !== turn.userMessageId) return "history_mismatch";
+      acknowledged = true;
+      continue;
+    }
+    if (!acknowledged) return "incomplete";
+    if (event.type === "snapshot") provisional = event.content;
+    if (event.type === "delta") provisional += event.text;
+    if (!examples[business].startsWith(provisional.trim())) return "unexpected_reply";
     if (event.type === "error" || event.type === "cancelled" || event.type === "approval") return "incomplete";
     if (event.type === "done") {
       if (event.content.trim() !== examples[business]) return "unexpected_reply";

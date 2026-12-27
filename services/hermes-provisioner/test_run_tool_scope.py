@@ -92,6 +92,57 @@ class RunToolScopeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     scope.guard_tool_free_agent(SimpleNamespace(tools=tools, valid_tool_names=names))
 
+    def test_scoped_agent_retires_with_its_own_turn_and_leaves_the_cache_alone(self):
+        # Exercise the installer hook against a minimal resolver with the pinned cache anchor.
+        source = """class Resolver:
+    def resolve(self, runner, ctx):
+        turn_route = platform_key = combined_ephemeral = max_iterations = reasoning_config = pr = skip_context_files = None
+        sig = runner._agent_config_signature()
+        return runner.cache[sig], True
+"""
+        modules = {"gateway.platforms.api_server_run_tool_scope": scope}
+        with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(OVERLAY), *sys.path]):
+            from install_queue_scope import adapt
+            namespace = {}
+            exec(adapt("gateway/session_execution.py", source), namespace)
+            resolver = namespace["Resolver"]()
+            turn = SimpleNamespace(agent=object(), retired_agents=[])
+            ctx = SimpleNamespace(session_key="api", run_generation=1, enabled_toolsets=["memory"])
+            cached = object()
+            runner = SimpleNamespace(
+                cache={"api": cached}, _agent_config_signature=lambda: "api",
+                _peek_session_state=lambda key: SimpleNamespace(turn=turn) if key == "api" else None,
+                _is_session_run_current=lambda key, generation: key == "api" and generation == 1,
+            )
+            released = []
+            resolver._release_evicted_agent = released.append
+            self.assertEqual(resolver.resolve(runner, ctx), (cached, True))
+            self.assertEqual(ctx.enabled_toolsets, ["memory"])
+            with scope.scoped_run_tool_scope("no_tools"):
+                clean = SimpleNamespace(tools=[], valid_tool_names=set())
+                resolver._build_fresh_agent = lambda *args: clean
+                self.assertEqual(resolver.resolve(runner, ctx), (clean, False))
+                self.assertEqual(ctx.enabled_toolsets, [])
+                self.assertEqual(turn.retired_agents, [clean])
+                self.assertEqual(released, [])
+                turn.retired_agents.clear()
+
+                invalid = SimpleNamespace(tools=["memory"], valid_tool_names={"memory"})
+                resolver._build_fresh_agent = lambda *args: invalid
+                with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
+                    resolver.resolve(runner, ctx)
+                self.assertEqual(turn.retired_agents, [invalid])
+                turn.retired_agents.clear()
+
+                ctx.run_generation = 2
+                stale = SimpleNamespace(tools=[], valid_tool_names=set())
+                resolver._build_fresh_agent = lambda *args: stale
+                with self.assertRaisesRegex(RuntimeError, "lost its execution slot"):
+                    resolver.resolve(runner, ctx)
+                self.assertEqual(released, [stale])
+                self.assertEqual(turn.retired_agents, [])
+            self.assertEqual(resolver.resolve(runner, ctx), (cached, True))
+
     def test_scope_flows_into_the_long_lived_run_task_and_resets_afterward(self):
         async def read_scope():
             return scope.current_run_tool_scope()

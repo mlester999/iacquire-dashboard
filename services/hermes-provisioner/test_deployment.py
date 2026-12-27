@@ -24,7 +24,7 @@ CATALOG_OVERLAY_V0225_SHA256 = {
     "model_tools.py": "5aff58b62c5e3bb321a1dda64dc3581b89cb8366e4668bced6a34f6d7c9984a2",
     "gateway/platforms/api_server_tool_catalog.py": "53682d305a91b802055bf00dfeee615045f3668a17a57b2c6e5cffdc13798327",
     "gateway/platforms/api_server_run_tool_scope.py": "70f1aec63392f5b222314556e4c3452763669e9c0ed9072367b941d34db0af69",
-    "install_queue_scope.py": "edbfb5a2e0cc11bce1cf5d9b601cdf5cad28484ed7fe86e4b29db0b138c1d637",
+    "install_queue_scope.py": "b7afc49f9b4a5ad3f1e800918abb99eb2374271a26314e2599b4101c91b252d8",
 }
 CATALOG_OVERLAY_V0225_UPSTREAM_SHA256 = {
     "gateway/platforms/api_server.py": "71ac56c28683aa6b935a432b58e5bfe3753492363ef2cf9f8853b121d0e8214f",

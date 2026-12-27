@@ -1,7 +1,8 @@
 /**
- * Read-only Hermes live audit for controlled acceptance.
+ * Hermes gateway GET audit for controlled acceptance. Resolving credentials records audit entries.
  *
  *   node --env-file=.env --conditions=react-server --import tsx scripts/hermes-live-audit.ts --live
+ *   Append --client-partner-workspace=<approved-workspace-UUID> to select just one linked client Partner.
  *
  * It reads the gateway/profile mapping from the configured database, resolves each mapped profile's stored
  * credential, and issues only GET requests: /v1/capabilities, /v1/models, /v1/toolsets and /v1/tools (twice, through
@@ -26,12 +27,14 @@
  * not combine those values with runtime verification into a single readiness badge.
  */
 import { pathToFileURL } from "node:url";
+import { z } from "zod";
 import { AGENT_ROLE_KEYS, AI_GROWTH_PARTNER_ROLE_KEY } from "../src/lib/agents";
 import { withSystem } from "../src/server/db/index";
 import { loadConnection } from "../src/server/workforce/service";
 import { PORTAL_SAFE_TOOLSETS, unauthorizedToolsets } from "../src/server/workforce/tool-policies";
 import {
   getCapabilities,
+  HermesError,
   getProfileModels,
   getToolsets,
   restrictedToolsIn,
@@ -41,8 +44,10 @@ import {
 import { ToolInventoryError, verifyToolInventory } from "../src/server/integrations/hermes/inventory";
 
 export function safeError(err: unknown) {
-  if (err instanceof Error) return `${err.name}: ${err.message.slice(0, 180)}`;
-  return "Unknown error";
+  // Connection and driver exceptions can include credentials, raw SQL or full URLs.
+  if (err instanceof ToolInventoryError) return `Inventory verification failed (${err.detail.code}).`;
+  if (err instanceof HermesError) return `Gateway check failed (${err.kind}).`;
+  return "The audit check failed.";
 }
 
 export interface InventoryAudit {
@@ -183,13 +188,76 @@ async function auditProfile(conn: HermesConnection, label: Record<string, unknow
   return result;
 }
 
+export function auditScope(args: string[]) {
+  if (!args.includes("--live")) return { scope: "offline" as const };
+  const options = args.filter((arg) => arg !== "--live");
+  if (options.length === 0 && args.length === 1) return { scope: "all-mapped-profiles" as const };
+  if (options.length === 1 && args.length === 2) {
+    if (options[0] === "--internal-agency-only") return { scope: "internal-agency" as const };
+    const workspace = /^--client-partner-workspace=(.+)$/.exec(options[0]);
+    if (workspace && z.string().uuid().safeParse(workspace[1]).success) {
+      return { scope: "client-partner" as const, workspaceId: workspace[1] };
+    }
+  }
+  throw new Error("Invalid or ambiguous audit scope. No profiles checked.");
+}
+
+export function auditPassed(mappedCount: number, results: readonly unknown[]) {
+  return mappedCount > 0 && mappedCount === results.length &&
+    results.every((profile) => (profile as { runtimeProfileVerified?: boolean } | null)?.runtimeProfileVerified === true);
+}
+
+/** Reject incomplete, unbound or shared agency mappings before resolving any credential. */
+export async function auditClientPartner(workspaceId: string) {
+  const id = z.string().uuid().parse(workspaceId);
+  const conn = await withSystem(async (db) => {
+    const { rows } = await db.query<{ id: string }>(
+      `select a.id from agent_instances a
+       join ai_growth_partners p on p.org_id = a.org_id and p.runtime_agent_instance_id = a.id
+       join organizations o on o.id = p.org_id
+       join hermes_gateways g on g.id = a.hermes_gateway_id
+       where a.org_id = $1 and o.kind = 'client' and a.role_key = $2
+         and nullif(trim(a.hermes_profile), '') is not null and a.credential_id is not null
+         and g.status = 'connected' and g.provisioner_isolation_verified_at is not null
+         and rtrim(g.base_url,'/') = rtrim(a.hermes_base_url,'/')
+         and not exists (
+           select 1 from agent_instances other join organizations org on org.id = other.org_id
+           where org.kind = 'agency' and (other.hermes_gateway_id = g.id
+             or rtrim(other.hermes_base_url,'/') = rtrim(g.base_url,'/'))
+         ) for share of a, p, g`,
+      [id, AI_GROWTH_PARTNER_ROLE_KEY],
+    );
+    if (rows.length !== 1) return null;
+    return loadConnection(db, rows[0].id);
+  });
+  if (!conn || conn.orgKind !== "client" || conn.roleKey !== AI_GROWTH_PARTNER_ROLE_KEY) {
+    return { runtimeProfileVerified: false, blocker: "No single linked Partner with a verified client gateway and usable credential was available." };
+  }
+  const result = await auditProfile(conn, {});
+  const capabilities = result.capabilities as Record<string, unknown> | undefined;
+  return {
+    runtimeProfileVerified: result.runtimeProfileVerified === true,
+    ...(result.capabilitiesError ? { blocker: result.capabilitiesError } : {}),
+    toolFreeReplies: capabilities?.supportsNoToolRuns === true,
+    identityVerified: result.identityVerified === true,
+    inventoryVerified: result.completeInventoryVerified === true,
+  };
+}
+
 async function main() {
-  if (!process.argv.includes("--live")) {
-    console.log("Read-only Hermes audit. Re-run with --live to contact the configured gateway.");
-    console.log("Command: node --env-file=.env --conditions=react-server --import tsx scripts/hermes-live-audit.ts --live --internal-agency-only");
+  const target = auditScope(process.argv.slice(2));
+  if (target.scope === "offline") {
+    console.log("No live checks requested. Gateway checks use GET only. Credential resolution writes audit entries.");
+    console.log("To limit an approved audit to one client Partner, use --live --client-partner-workspace=<workspace-UUID>.");
     return;
   }
-  const internalAgencyOnly = process.argv.includes("--internal-agency-only");
+  if (target.scope === "client-partner") {
+    const result = await auditClientPartner(target.workspaceId);
+    console.log(JSON.stringify({ checkedAt: new Date().toISOString(), scope: target.scope, ...result, runStarted: false }, null, 2));
+    if (!result.runtimeProfileVerified) process.exitCode = 1;
+    return;
+  }
+  const internalAgencyOnly = target.scope === "internal-agency";
   const rows = await withSystem(async (db) => {
     const gateways = await db.query<{ id: string; base_url: string; gateway_type: string; status: string; profile_creation_status: string }>(
       "select id, base_url, gateway_type, status, profile_creation_status from hermes_gateways order by created_at",
@@ -225,7 +293,11 @@ async function main() {
     profiles: [] as unknown[],
   };
   const profiles: unknown[] = [];
-  for (const agent of rows.agents.filter((a) => a.has_profile && a.has_credential)) {
+  for (const agent of rows.agents) {
+    if (!agent.has_profile || !agent.has_credential) {
+      profiles.push({ kind: agent.kind, role: agent.role_key, blocker: "Incomplete profile or credential mapping." });
+      continue;
+    }
     let conn: HermesConnection | null = null;
     try {
       conn = await withSystem((db) => loadConnection(db, agent.id));
@@ -250,8 +322,10 @@ async function main() {
   report.liveRunGate = "This audit never starts a run and does not claim application readiness. It verifies Hermes authentication, identity, tool policy and the live catalog only. The portal separately requires an applied configuration, current health/inventory, current internal identity and Super Admin acknowledgement before a run.";
   console.log(JSON.stringify(report, null, 2));
   const blocked = profiles.filter((p) => (p as Record<string, unknown>).runtimeProfileVerified !== true);
-  if (blocked.length) {
-    console.log(`\n${blocked.length} mapped profile(s) did not pass Hermes runtime verification. No run was started.`);
+  if (!auditPassed(rows.agents.length, profiles)) {
+    process.exitCode = 1;
+    console.log(blocked.length ? `\n${blocked.length} mapped profile(s) did not pass Hermes runtime verification. No run was started.`
+      : "\nNo complete set of mapped profiles was verified. No run was started.");
   } else {
     console.log("\nAll mapped profiles passed Hermes runtime verification. Portal readiness and controlled-run approval are separate; no run was started.");
   }

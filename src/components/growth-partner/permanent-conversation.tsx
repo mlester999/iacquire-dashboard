@@ -106,6 +106,9 @@ function friendlyError(errorCode: string | null) {
     partner_paused: "The Partner was paused before it could start this reply.",
     partner_migration: "The Partner needs a profile review before it can answer this question.",
     partner_changed: "Your Partner connection changed. Review setup before trying again.",
+    partner_connection_required: "Your question is saved. Ask your workspace admin to check the Partner connection before retrying.",
+    partner_connection_unverified: "We couldn't verify your Partner connection. Your question is saved. Try again in a moment.",
+    usage_limit: "Your workspace has reached its AI usage limit. Ask your workspace admin about capacity.",
     interrupted: "The response stopped before it finished. You can try again.",
     connection_lost: "The connection dropped before the answer finished. You can try again.",
     timeout: "The response took too long and was stopped. You can try again.",
@@ -539,7 +542,12 @@ export function PermanentGrowthPartnerConversation({
               }];
             });
           } else {
-            if (frame.type === "error") setIssue(frame.message);
+            if (frame.type === "error") {
+              // A declined connection already has an inline explanation and a draft banner.
+              // Stay in draft mode even when the history refresh is temporarily unavailable.
+              if (frame.code === "partner_connection_required" && assistantId) setSendBlocker("connection");
+              else setIssue(frame.message);
+            }
             if (!assistantId) continue;
             const id = assistantId;
             setMessages((current) => current.map((message) => message.id === id ? applyResponseFrame(message, frame) : message));
@@ -727,7 +735,7 @@ export function PermanentGrowthPartnerConversation({
                 rows={2}
                 placeholder={isEmpty ? "Ask about leads, goals or your day…" : "Ask a follow-up question…"}
                 disabled={sending}
-                className="block min-h-[60px] w-full resize-y bg-transparent text-[16px] leading-relaxed text-ink outline-none placeholder:text-muted disabled:opacity-60"
+                className="block min-h-[60px] max-h-[clamp(108px,25dvh,208px)] w-full resize-y bg-transparent text-[16px] leading-relaxed text-ink outline-none placeholder:text-muted disabled:opacity-60 [field-sizing:content]"
               />
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2 text-[12px] text-muted">

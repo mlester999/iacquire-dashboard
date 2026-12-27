@@ -94,16 +94,25 @@ export async function assertWithinLimits(orgId: string, kind: "agent_message" | 
   }
 }
 
-export async function recordUsage(
-  db: Queryable,
-  e: { orgId: string; userId?: string | null; agentId?: string | null; kind: UsageKind; quantity?: number; inputTokens?: number | null; outputTokens?: number | null },
-) {
+type UsageEvent = { orgId: string; userId?: string | null; agentId?: string | null; kind: UsageKind; quantity?: number; inputTokens?: number | null; outputTokens?: number | null };
+
+export async function recordUsage(db: Queryable, e: UsageEvent) {
+  const event = await reserveUsage(db, e);
+  await event.warn?.(db);
+  return event.id;
+}
+
+/** The Partner can reserve quota at dispatch and delay any warning until the gateway accepts the turn. */
+export async function reserveUsage(db: Queryable, e: UsageEvent): Promise<{
+  id: string;
+  warn?: (transaction: Queryable) => Promise<void>;
+}> {
   const { rows } = await db.query<{ id: string }>(
     `insert into usage_events (org_id, user_id, agent_instance_id, kind, quantity, input_tokens, output_tokens)
      values ($1, $2, $3, $4, $5, $6, $7) returning id`,
     [e.orgId, e.userId ?? null, e.agentId ?? null, e.kind, e.quantity ?? 1, e.inputTokens ?? null, e.outputTokens ?? null],
   );
-  if (e.kind !== "agent_message") return rows[0].id;
+  if (e.kind !== "agent_message") return { id: rows[0].id };
   // Warn once per month when crossing the configured threshold.
   const s = await usageSummary(db, e.orgId);
   const pct = s.limits.monthly_agent_messages > 0 ? (s.agentMessages / s.limits.monthly_agent_messages) * 100 : 0;
@@ -116,8 +125,13 @@ export async function recordUsage(
       body: `${s.agentMessages} of ${s.limits.monthly_agent_messages} AI messages used.`,
       link: "/settings/usage",
     };
-    await notifyOrgRoles(db, e.orgId, ["owner", "admin"], n);
-    await notifyAgency(db, e.orgId, { ...n, link: `/admin/clients/${e.orgId}` });
+    return {
+      id: rows[0].id,
+      warn: async (transaction) => {
+        await notifyOrgRoles(transaction, e.orgId, ["owner", "admin"], n);
+        await notifyAgency(transaction, e.orgId, { ...n, link: `/admin/clients/${e.orgId}` });
+      },
+    };
   }
-  return rows[0].id;
+  return { id: rows[0].id };
 }

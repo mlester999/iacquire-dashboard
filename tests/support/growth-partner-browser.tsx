@@ -17,6 +17,7 @@ const requests: string[] = [];
 let active: ReadableStreamDefaultController<Uint8Array> | undefined;
 let current: Message | undefined;
 let changed = false;
+let connectionBlocked = false;
 let stops = 0;
 let reads = 0;
 const bytes = new TextEncoder();
@@ -37,7 +38,7 @@ const simulator = {
   refresh: () => {
     reads++;
     if (changed) return { ok: false, code: "conflict" };
-    data.conversation.sendBlocker = null;
+    data.conversation.sendBlocker = connectionBlocked ? "connection" : null;
     return { ok: true, data: structuredClone(data) };
   },
   approvePrompt: () => emit({ type: "approval", approvalId: "local-approval", title: "Review follow-up plan" }),
@@ -54,6 +55,7 @@ const simulator = {
     }
     active = undefined;
   },
+  setConnectionBlocked: (value: boolean) => { connectionBlocked = value; },
   changeWorkspace: () => { changed = true; },
 };
 Object.assign(window, { partnerSimulation: simulator });
@@ -91,6 +93,14 @@ window.fetch = async (input, init) => {
     start(controller) {
       active = controller;
       emit({ type: "ready", userMessageId: user.id, assistantMessageId: answer.id, runId: answer.runId, conversationId });
+      if (connectionBlocked) {
+        Object.assign(answer, { status: "failed", errorCode: "partner_connection_required", retryable: true });
+        emit({ type: "error", code: "partner_connection_required", retryable: true,
+          message: "Your question is saved. Ask your workspace admin to check the Partner connection before retrying." });
+        controller.close();
+        active = undefined;
+        return;
+      }
       emit({ type: "delta", text: "Reviewing Riverstone Café…" });
       emit({ type: "activity", label: "Checking your open follow-ups" });
     },

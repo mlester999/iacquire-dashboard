@@ -28,6 +28,8 @@ export interface HermesConnection {
   baseUrl: string;
   profile: string | null;
   apiKey: string;
+  /** Local row identity used to reject stale Partner runs. Never transmitted to Hermes. */
+  credentialId?: string;
   /** Optional Cloudflare Access service token. Profile API keys remain separate. */
   accessClientId?: string;
   accessClientSecret?: string;
@@ -425,7 +427,17 @@ export async function startRun(
   if (input.memoryScope) extra["X-Hermes-Session-Key"] = input.memoryScope.slice(0, 256);
   if (options.toolScope === "no_tools") extra["X-IAcquire-Tool-Scope"] = "no_tools";
   const res = await request(conn, "/v1/runs", { method: "POST", headers: headers(conn, extra), body: JSON.stringify(body), timeoutMs: 20000 });
-  if (res.status === 409) throw new HermesError("bad_response", "Hermes reported an idempotency conflict.", 409);
+  if (res.status === 409) {
+    if (options.toolScope === "no_tools") {
+      // A rolling upgrade may route this POST to a different executor than the capability probe.
+      const refusal = await res.json().catch(() => null) as { error?: { code?: unknown } } | null;
+      const code = refusal?.error?.code;
+      if (code === "run_tool_scope_unavailable" || code === "run_tool_scope_route_unsupported") {
+        throw new AgentRunNotReadyError("tool_scope_unavailable", "The gateway declined the isolated run.", "unsupported");
+      }
+    }
+    throw new HermesError("bad_response", "Hermes reported an idempotency conflict.", 409);
+  }
   if (!res.ok) throw new HermesError("bad_response", `Unexpected run status ${res.status}.`, res.status);
   const json = (await res.json().catch(() => null)) as { run_id?: unknown } | null;
   if (!json || typeof json.run_id !== "string" || !json.run_id) throw new HermesError("bad_response", "Hermes did not return a run id.");
@@ -559,7 +571,7 @@ export type AgentRunBlockReason =
 
 /** The employee has not passed the checks that unlock live runs. The message is safe to show to workspace users. */
 export class AgentRunNotReadyError extends HermesError {
-  constructor(readonly reason: AgentRunBlockReason, message: string) {
+  constructor(readonly reason: AgentRunBlockReason, message: string, readonly scopeCheck?: "unverified" | "unsupported") {
     super("bad_response", message);
     this.name = "AgentRunNotReadyError";
   }
@@ -579,12 +591,14 @@ export async function assertNoToolRunScopeAvailable(conn: HermesConnection): Pro
     throw new AgentRunNotReadyError(
       "tool_scope_unavailable",
       "Research is blocked because this Hermes gateway's no-tools capability could not be verified. No discovery request was started.",
+      "unverified",
     );
   }
   if (!supportsNoToolRuns(capabilities)) {
     throw new AgentRunNotReadyError(
       "tool_scope_unavailable",
       "Research is blocked because this Hermes gateway cannot guarantee a no-tools run. No discovery request was started.",
+      "unsupported",
     );
   }
 }

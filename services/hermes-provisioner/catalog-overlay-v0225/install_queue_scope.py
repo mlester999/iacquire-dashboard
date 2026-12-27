@@ -65,6 +65,13 @@ PATCHES = {
          "            agent = self._build_fresh_agent(\n"
          "                turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr, skip_context_files,\n"
          "            )\n"
+         "            # Reuse Hermes' one-turn soft release, including when the catalog guard fails.\n"
+         "            state = runner._peek_session_state(ctx.session_key)\n"
+         "            if (state is None or state.turn.agent is None or ctx.run_generation is None\n"
+         "                    or not runner._is_session_run_current(ctx.session_key, ctx.run_generation)):\n"
+         "                self._release_evicted_agent(agent)\n"
+         "                raise RuntimeError('Tool-free turn lost its execution slot')\n"
+         "            state.turn.retired_agents.append(agent)\n"
          "            guard_tool_free_agent(agent)\n"
          "            return agent, False\n"
          "        sig = runner._agent_config_signature("),

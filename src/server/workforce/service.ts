@@ -1210,7 +1210,11 @@ export async function loadConnection(db: Queryable, agentId: string): Promise<He
   const clientBusinessTools = r.org_kind === "client" && !r.is_demo && (await clientBusinessToolsOn(r.org_id, db))
     ? { proposals: await clientBusinessProposalsOn(r.org_id, db) }
     : null;
-  return { baseUrl: r.hermes_base_url, profile: r.hermes_profile, apiKey, expectedToolInventoryDigest, roleKey: r.role_key, orgKind: r.org_kind, ...(clientBusinessTools ? { clientBusinessTools } : {}), ...(access ?? {}) };
+  return {
+    baseUrl: r.hermes_base_url, profile: r.hermes_profile, apiKey, expectedToolInventoryDigest, roleKey: r.role_key, orgKind: r.org_kind,
+    ...(r.org_kind === "client" && r.role_key === "growth_partner" ? { credentialId: r.credential_id } : {}),
+    ...(clientBusinessTools ? { clientBusinessTools } : {}), ...(access ?? {}),
+  };
 }
 
 /** Server-only profile connection for a trusted service check. Credentials are never serialized to a client. */

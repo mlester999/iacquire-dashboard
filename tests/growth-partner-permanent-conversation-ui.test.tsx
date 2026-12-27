@@ -620,6 +620,24 @@ describe("Growth Partner live progress and recovery", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("keeps chat in draft mode if the gateway rejects a reply and saved history is unreachable", async () => {
+    const { fetchMock, sendFrame } = startStream();
+    vi.mocked(refreshGrowthPartnerConversationAction).mockRejectedValueOnce(new Error("history unavailable"));
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="Check" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sendFrame(ready);
+    sendFrame({ type: "error", code: "partner_connection_required", message: "Connection needs review.", retryable: true });
+    expect(await screen.findByText("Draft only.")).toBeTruthy();
+    expect(screen.getByText(/Your question is saved. Ask your workspace admin/)).toBeTruthy();
+    const input = screen.getByLabelText("Message the AI Growth Partner") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "A new draft" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(input.value).toBe("A new draft");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("never displays stream frames belonging to a replacement conversation", async () => {
     const { fetchMock, sendFrame } = startStream();
     render(<PermanentGrowthPartnerConversation {...props} initialInput="Check" />);

@@ -8,7 +8,7 @@ import { readGrowthPartnerEvents } from "@/components/growth-partner/conversatio
 import { sendChatMessage, stopChatRun } from "@/server/chat/service";
 import { getGrowthPartnerConversationPage, searchGrowthPartnerConversation } from "@/server/ai-growth-partner/service";
 import { connectHermesProfile, runHealthCheck } from "@/server/workforce/service";
-import { recordUsage } from "@/server/usage";
+import { recordUsage, usageSummary } from "@/server/usage";
 import { RATE_LIMITS } from "@/server/security/rate-limit";
 import { createUser } from "./support/fixtures";
 import { createGrowthPartnerOnlyTenant, type GrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
@@ -44,6 +44,7 @@ beforeAll(async () => {
 
 let submissionsBefore: number;
 const submissions = () => mock.requests.filter((r) => r.method === "POST" && r.path === "/v1/runs").length;
+const countsForPartner = () => database.readSystem((db) => usageSummary(db, tenant.org.id));
 
 beforeEach(async () => {
   // Each scenario represents a separate session. Keep the real limiter active
@@ -124,6 +125,93 @@ function setHold(status = "configured", mode = "approval_required") {
 }
 
 describe("First Partner connection", () => {
+  it.each(["feature_lost", "run_tool_scope_unavailable", "run_tool_scope_route_unsupported"])(
+    "pauses an incompatible Partner without charging a rejected question, then recovers (%s)", async (reason) => {
+      const admin = await createUser({ platformRole: "agency_super_admin" });
+      const health = () => runHealthCheck(tenant.runtimeAgentId, { userId: admin.id, kind: "agency" }, { skipSetupSync: true });
+      expect(await health()).toMatchObject({ ok: true });
+      const before = await countsForPartner();
+      const original = globalThis.fetch;
+      let refused = 0;
+      if (reason === "feature_lost") mock.setRunToolScopeNoTools(PROFILE, false);
+      else vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input) === `${mock.url}/p/${PROFILE}/v1/runs` && init?.method === "POST") {
+          refused++;
+          return Response.json({ error: { code: reason, message: "gateway internals" } }, { status: 409 });
+        }
+        return original(input, init);
+      });
+      try {
+        const runId = await ask();
+        const stream = await read(runId);
+        expect(stream).toContain("partner_connection_required");
+        expect(stream).not.toMatch(/gateway internals|Hermes|idempotency|no-tools/i);
+        expect(await stored(runId)).toMatchObject({ status: "failed", error_code: "partner_connection_required" });
+        expect((await getGrowthPartnerConversationPage(tenant.ownerCtx))?.conversation.sendBlocker).toBe("connection");
+        await expect(ask()).rejects.toMatchObject({ code: "agent_unavailable" });
+        expect(submissions()).toBe(submissionsBefore);
+        expect(refused).toBe(reason === "feature_lost" ? 0 : 1);
+        expect(await countsForPartner()).toMatchObject({ agentMessages: before.agentMessages, failedRuns: before.failedRuns + 1 });
+      } finally {
+        vi.restoreAllMocks();
+        mock.setRunToolScopeNoTools(PROFILE, true);
+        expect(await health()).toMatchObject({ ok: true });
+      }
+      expect((await getGrowthPartnerConversationPage(tenant.ownerCtx))?.conversation.sendBlocker).toBeNull();
+    },
+  );
+
+  it("leaves a healthy Partner available after a transient capability read and counts only the next successful reply", async () => {
+    const before = await countsForPartner();
+    const original = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === `${mock.url}/p/${PROFILE}/v1/capabilities`) return new Response("", { status: 503 });
+      return original(input, init);
+    });
+    const refused = await ask();
+    expect(await read(refused)).toContain("partner_connection_unverified");
+    expect(submissions()).toBe(submissionsBefore);
+    expect((await getGrowthPartnerConversationPage(tenant.ownerCtx))?.conversation.sendBlocker).toBeNull();
+    vi.restoreAllMocks();
+    expect(await read(await ask())).toContain("event: done");
+    expect(await countsForPartner()).toMatchObject({ agentMessages: before.agentMessages + 1, failedRuns: before.failedRuns + 1 });
+  });
+
+  it("does not override a newer healthy connection check with a stale replica refusal", async () => {
+    const admin = await createUser({ platformRole: "agency_super_admin" });
+    const original = globalThis.fetch;
+    let verified = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === `${mock.url}/p/${PROFILE}/v1/runs` && init?.method === "POST") {
+        verified = (await runHealthCheck(tenant.runtimeAgentId, { userId: admin.id, kind: "agency" }, { skipSetupSync: true })).ok;
+        return Response.json({ error: { code: "run_tool_scope_unavailable" } }, { status: 409 });
+      }
+      return original(input, init);
+    });
+    expect(await read(await ask())).toContain("partner_connection_required");
+    expect(verified).toBe(true);
+    expect((await getGrowthPartnerConversationPage(tenant.ownerCtx))?.conversation.sendBlocker).toBeNull();
+  });
+
+  it("enforces the last available message across two simultaneous turns", async () => {
+    const before = await countsForPartner();
+    const changeCap = (value: number) => database.withSystem((db) => db.query(
+      "update usage_limits set monthly_agent_messages = $2 where org_id = $1", [tenant.org.id, value],
+    ));
+    await changeCap(before.agentMessages + 1);
+    try {
+      mock.setInventory(PROFILE, { delayMs: 550 });
+      const ids = await Promise.all([ask(), ask()]);
+      const replies = await Promise.all(ids.map(read));
+      expect(replies.filter((s) => s.includes("event: done"))).toHaveLength(1);
+      expect(replies.filter((s) => s.includes("usage_limit"))).toHaveLength(1);
+      expect((await countsForPartner()).agentMessages).toBe(before.agentMessages + 1);
+      expect(submissions()).toBe(submissionsBefore + 1);
+    } finally {
+      await changeCap(before.limits.monthly_agent_messages);
+    }
+  });
+
   it("checks the first-reply acceptance path and rejects a reply for a different business", async () => {
     try {
       vi.stubEnv("DATABASE_URL", "disallowed");
@@ -204,6 +292,7 @@ describe("Partner holds and saved history", () => {
 
   it.each(holds)("rechecks $status / $mode after accepting a turn but before submitting to Hermes", async ({ status, mode, reason }) => {
     const start = mock.requests.length;
+    const before = await countsForPartner();
     mock.setInventory(PROFILE, { delayMs: 300 });
     const runId = await ask();
     await vi.waitFor(() => expect(mock.requests.slice(start).some((r) => r.path === "/v1/tools")).toBe(true));
@@ -212,6 +301,7 @@ describe("Partner holds and saved history", () => {
     expect(stream).toContain("event: error");
     expect(stream).toContain(reason);
     expect(await stored(runId)).toMatchObject({ status: "failed", run_status: "failed", error_code: reason, input_tokens: null });
+    expect((await countsForPartner()).agentMessages).toBe(before.agentMessages);
     expect(submissions()).toBe(submissionsBefore);
   });
 

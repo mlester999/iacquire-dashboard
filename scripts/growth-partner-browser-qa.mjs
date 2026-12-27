@@ -105,10 +105,30 @@ try {
       await editor.fill("This stays a draft");
       await page.waitForFunction(() => !document.querySelector("#growth-partner-message")?.form?.querySelector("button[type=submit]")?.disabled);
       check("Stop on a separate server frees the composer", (await counts()).stops === 1 && (await counts()).sends === 3);
+      await page.evaluate(() => window.partnerSimulation.setConnectionBlocked(true));
+      await editor.fill("Which appointment needs preparation?");
+      await send.click();
+      await page.getByText("Draft only.", { exact: true }).waitFor();
+      await page.getByText(/Your question is saved. Ask your workspace admin/).waitFor();
+      await editor.fill("Save this draft while the connection is checked.");
+      await editor.press("Enter");
+      check("Rejected connection pauses every send", await send.isDisabled() && (await counts()).sends === 4);
+      check("A short multiline draft stays readable", await editor.evaluate((field) => field.scrollHeight <= field.clientHeight + 1));
+      check("One inline explanation for the rejected turn", await page.getByText(/Your question is saved. Ask your workspace admin/).count() === 1);
+      await screenshot("connection");
+      const draft = await editor.inputValue();
+      await editor.fill("Review the saved draft.\n".repeat(32));
+      check("Long drafts scroll within a bounded composer", await editor.evaluate((field) =>
+        field.clientHeight <= 209 && field.scrollHeight > field.clientHeight && field.getBoundingClientRect().width <= innerWidth));
+      await editor.fill(draft);
+      await page.evaluate(() => window.partnerSimulation.setConnectionBlocked(false));
+      await button("Check again").click();
+      await page.getByText("Draft only.", { exact: true }).waitFor({ state: "hidden" });
+      check("Recovery keeps draft without retrying", await send.isEnabled() && (await editor.inputValue()).startsWith("Save this draft") && (await counts()).sends === 4);
       await page.evaluate(() => window.partnerSimulation.changeWorkspace());
       await button("Refresh conversation").click();
       await page.getByText("This conversation has changed").waitFor();
-      check("Workspace switch hides the previous conversation", await editor.count() === 0 && await page.getByText(/Riverstone/).count() === 0 && (await counts()).sends === 3);
+      check("Workspace switch hides the previous conversation", await editor.count() === 0 && await page.getByText(/Riverstone/).count() === 0 && (await counts()).sends === 4);
     } catch (error) {
       await context.pages()[0]?.screenshot({ path: path.join(out, "failure-" + key + ".png"), fullPage: true }).catch(() => {});
       throw error;

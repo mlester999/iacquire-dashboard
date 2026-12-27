@@ -9,7 +9,7 @@ import { env } from "@/server/env";
 import { redactSecrets } from "@/server/aqi/ops/redact";
 import { recordAudit } from "@/server/audit";
 import { consumeRateLimit, RATE_LIMITS } from "@/server/security/rate-limit";
-import { assertWithinLimits, recordUsage } from "@/server/usage";
+import { assertWithinLimits, recordUsage, reserveUsage } from "@/server/usage";
 import { notifyOrgRoles } from "@/server/notifications";
 import { canChat, AGENT_BY_KEY, isAgentRoleKey, isWorkforceRoleKey, type AgentStatus, type WorkforceRoleKey, workforceRoleShortName } from "@/lib/agents";
 import {
@@ -2874,7 +2874,9 @@ async function ensureAgentReady(ctx: OrgContext, role: WorkforceRoleKey) {
     // runHealthCheck compares against the saved digest and fails closed if runtime tools changed.
     const check = await runHealthCheck(agent.id, { userId: ctx.user.id, kind: "system" }, { skipSetupSync: true });
     status = check.status;
-    if (!check.ok) throw new AppError("agent_unavailable", check.detail);
+    if (!check.ok) throw new AppError("agent_unavailable", role === "growth_partner"
+      ? "Your Partner needs a connection check. Ask your workspace admin for help. Your draft is still here."
+      : check.detail);
   }
   if (!canChat(status)) {
     const msg = role === "growth_partner"
@@ -3759,7 +3761,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
         blockedReason: null;
         assistantMessageId: string;
         runId: string;
-        usageEventId: string;
+        usageEventId: string | null;
         instructions: string;
         conn: HermesConnection;
         idempotencyKey: string;
@@ -3834,7 +3836,9 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
     );
     if (linked.rowCount !== 2) throw new AppError("conflict", "The conversation changed. Refresh before sending again.");
     await db.query("update chat_conversations set last_message_at = now() where id = $1", [prepared.conversationId]);
-    const usageEventId = await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: agent.id, kind: "agent_message" });
+    // A client Partner checks per-reply tool isolation before reserving a message.
+    const usageEventId = input.agentRole === "growth_partner" && conn.orgKind === "client" ? null
+      : await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: agent.id, kind: "agent_message" });
     return {
       blockedReason: null,
       usageEventId,
@@ -3938,7 +3942,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
 
 interface ExecuteRunInput {
   runId: string;
-  usageEventId: string;
+  usageEventId: string | null;
   orgId: string;
   agentId: string;
   configVersionId: string | null;
@@ -3974,6 +3978,9 @@ export function friendlyChatFailure(errorCode: string, agentRole: WorkforceRoleK
       partner_paused: "Your AI Growth Partner is paused. You can still review saved messages.",
       partner_migration: "Review previous profiles in the Control Center before asking your Partner a new question.",
       partner_changed: "Your Partner connection changed. Review setup before trying again.",
+      partner_connection_required: "Your question is saved. Ask your workspace admin to check the Partner connection before retrying.",
+      partner_connection_unverified: "We couldn't verify your Partner connection. Your question is saved. Try again in a moment.",
+      usage_limit: "Your workspace has reached its AI usage limit. Ask your workspace admin about capacity.",
       start_failed: "Your AI Growth Partner couldn't start working on this. Please try again.",
       connection_lost: "The connection to your AI Growth Partner dropped before it finished.",
       run_failed: "Your AI Growth Partner couldn't finish this request.",
@@ -4025,6 +4032,9 @@ async function* chatEvents(r: ExecuteRunInput, runId: string, canPoll: boolean) 
 
 export async function executeRun(r: ExecuteRunInput): Promise<void> {
   const timeout = setTimeout(() => r.abort.abort(new Error("timeout")), env().HERMES_RUN_TIMEOUT_MS);
+  const growthPartnerRun = r.agentRole === "growth_partner" && r.conn.orgKind === "client";
+  let usageEventId = r.usageEventId;
+  let warnOnAcceptance: Awaited<ReturnType<typeof reserveUsage>>["warn"];
   let content = "";
   let lastPersist = Date.now();
   let hermesRunId: string | null = null;
@@ -4098,8 +4108,32 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
         await db.query(
           `update usage_events set input_tokens = $2, output_tokens = $3
            where id = $1 and org_id = $4 and agent_instance_id = $5 and user_id = $6 and kind = 'agent_message'`,
-          [r.usageEventId, opts.usage.inputTokens, opts.usage.outputTokens, r.orgId, r.agentId, r.userId],
+          [usageEventId, opts.usage.inputTokens, opts.usage.outputTokens, r.orgId, r.agentId, r.userId],
         );
+      }
+      if (growthPartnerRun && opts.errorCode === "partner_connection_required" && !hermesRunId) {
+        // An old turn must not take a freshly checked or reconnected profile offline.
+        await db.query(
+          `update agent_instances a set status = 'offline', last_health_ok = false, last_health_check_at = now(),
+             last_health_detail = 'The gateway did not allow a tool-free Partner reply. Verify no-tools support and check the connection again.'
+           from agent_runs r where r.id = $1 and r.org_id = $2 and a.id = $3 and a.org_id = r.org_id
+             and r.agent_instance_id = a.id and a.role_key = 'growth_partner' and a.enabled
+             and a.status in ('online', 'busy') and a.last_health_check_at <= r.started_at
+             and a.active_config_version_id = r.config_version_id and a.credential_id = $4
+             and a.hermes_base_url = $5 and a.hermes_profile is not distinct from $6
+             and a.tool_inventory_digest = $7`,
+          [r.runId, r.orgId, r.agentId, r.conn.credentialId, r.conn.baseUrl, r.conn.profile, r.conn.expectedToolInventoryDigest],
+        );
+        if (usageEventId) {
+          // A different gateway replica may decline an otherwise valid reservation at POST.
+          const converted = await db.query(
+            `update usage_events set kind = 'agent_run_failed'
+             where id = $1 and org_id = $2 and agent_instance_id = $3 and user_id = $4 and kind = 'agent_message'
+               and input_tokens is null and output_tokens is null`,
+            [usageEventId, r.orgId, r.agentId, r.userId],
+          );
+          if (converted.rowCount) return "saved";
+        }
       }
       if (status !== "completed" && status !== "cancelled") {
         await recordUsage(db, { orgId: r.orgId, userId: r.userId, agentId: r.agentId, kind: "agent_run_failed" });
@@ -4260,7 +4294,6 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
   };
 
   try {
-    const growthPartnerRun = r.agentRole === "growth_partner" && r.conn.orgKind === "client";
     let startedRunId = "";
     try {
       r.abort.signal.throwIfAborted();
@@ -4276,19 +4309,43 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
         assertStillQueued: async () => {
           r.abort.signal.throwIfAborted();
           // A different instance may have handled Stop while this instance was verifying the profile.
-          const queued = await readSystem((db) => db.query<{ linked: boolean; chat_hold: PartnerChatHold | null }>(
-            `select a.id is not null as linked, ${PARTNER_CHAT_HOLD_SQL} as chat_hold
-             from agent_runs r join chat_conversations c on c.id = r.conversation_id and c.org_id = r.org_id
-             left join ai_growth_partners p on p.id = c.growth_partner_id and p.org_id = r.org_id and p.runtime_agent_instance_id = r.agent_instance_id
-             left join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = r.org_id
-               and a.id = c.agent_instance_id and a.role_key = 'growth_partner'
-             where r.id = $1 and r.org_id = $2 and r.status = 'queued' and c.deleted_at is null`,
-            [r.runId, r.orgId],
-          ));
-          if (!queued.rows.length) r.abort.abort(new Error("stopped_by_user"));
-          r.abort.signal.throwIfAborted();
-          if (growthPartnerRun && !queued.rows[0].linked) throw new PartnerChatUnavailable("partner_changed");
-          if (growthPartnerRun && queued.rows[0].chat_hold) throw new PartnerChatUnavailable(queued.rows[0].chat_hold);
+          const checkQueue = async (db: Queryable) => {
+            if (growthPartnerRun) {
+              // Serialize final reservations for this Partner. No provider I/O while holding the lock.
+              const current = await db.query(
+                `select id from agent_instances where id = $1 and org_id = $2 and role_key = 'growth_partner'
+                   and credential_id = $3 and active_config_version_id = $4 and tool_inventory_digest = $5
+                   and hermes_base_url = $6 and hermes_profile is not distinct from $7
+                   and enabled and status in ('online', 'busy') and last_health_ok is true for no key update`,
+                [r.agentId, r.orgId, r.conn.credentialId, r.configVersionId, r.conn.expectedToolInventoryDigest, r.conn.baseUrl, r.conn.profile],
+              );
+              if (!current.rows.length) throw new PartnerChatUnavailable("partner_changed");
+            }
+            const queued = await db.query<{ linked: boolean; chat_hold: PartnerChatHold | null }>(
+              `select a.id is not null as linked, ${PARTNER_CHAT_HOLD_SQL} as chat_hold
+               from agent_runs r join chat_conversations c on c.id = r.conversation_id and c.org_id = r.org_id
+               left join ai_growth_partners p on p.id = c.growth_partner_id and p.org_id = r.org_id and p.runtime_agent_instance_id = r.agent_instance_id
+               left join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = r.org_id
+                 and a.id = c.agent_instance_id and a.role_key = 'growth_partner'
+               where r.id = $1 and r.org_id = $2 and r.status = 'queued' and c.deleted_at is null
+               ${growthPartnerRun ? "for update of r" : ""}`,
+              [r.runId, r.orgId],
+            );
+            if (!queued.rows.length) r.abort.abort(new Error("stopped_by_user"));
+            r.abort.signal.throwIfAborted();
+            if (!growthPartnerRun) return;
+            if (!queued.rows[0].linked) throw new PartnerChatUnavailable("partner_changed");
+            if (queued.rows[0].chat_hold) throw new PartnerChatUnavailable(queued.rows[0].chat_hold);
+            await assertWithinLimits(r.orgId, "agent_message", db);
+            const reserved = await reserveUsage(db, { orgId: r.orgId, userId: r.userId, agentId: r.agentId, kind: "agent_message" });
+            r.abort.signal.throwIfAborted();
+            return reserved;
+          };
+          const reserved = await (growthPartnerRun ? withSystem(checkQueue) : readSystem(checkQueue));
+          if (reserved) {
+            usageEventId = reserved.id;
+            warnOnAcceptance = reserved.warn;
+          }
         },
       });
       startedRunId = started.runId;
@@ -4297,6 +4354,14 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
       if (r.abort.signal.aborted) throw err;
       if (err instanceof PartnerChatUnavailable) {
         await finish("failed", { errorCode: err.reason });
+        return;
+      }
+      if (growthPartnerRun && err instanceof AgentRunNotReadyError && err.reason === "tool_scope_unavailable") {
+        await finish("failed", { errorCode: err.scopeCheck === "unsupported" ? "partner_connection_required" : "partner_connection_unverified" });
+        return;
+      }
+      if (growthPartnerRun && err instanceof AppError && err.code === "usage_limit") {
+        await finish("failed", { errorCode: "usage_limit" });
         return;
       }
       if (err instanceof HermesError && ["unreachable", "auth_failed", "not_found", "timeout"].includes(err.kind)) {
@@ -4325,6 +4390,7 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
       return;
     }
 
+    if (warnOnAcceptance) await safeDb(warnOnAcceptance);
     let supportsEvents = true;
     let supportsStatus = false;
     try {
