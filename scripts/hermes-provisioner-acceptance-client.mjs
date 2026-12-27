@@ -5,6 +5,7 @@ const commands = new Map([
   ["status", { method: "GET", path: "/__acceptance/status" }],
   ["health-check", { method: "POST", path: "/__acceptance/health-check", body: {} }],
   ["sync", { method: "POST", path: "/__acceptance/sync", body: {} }],
+  ["first-chat", { method: "POST", path: "/__acceptance/first-chat", body: {} }],
   ["evidence", { method: "GET", path: "/__acceptance/runtime-evidence" }],
 ]);
 

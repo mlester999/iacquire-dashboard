@@ -41,7 +41,7 @@ async function ask(ctx: Parameters<typeof sendChatMessage>[0], content: string) 
 beforeAll(async () => {
   tenant = await createGrowthPartnerOnlyTenant({ name: "Read Intent E2E", timezone: TIME_ZONE });
   agencyAdmin = await createUser({ platformRole: "agency_super_admin", name: "Read Intent Test Admin" });
-  mock = await startMockHermes({ [PROFILE]: { key: KEY } });
+  mock = await startMockHermes({ [PROFILE]: { key: KEY, runToolScopeNoTools: true } });
   await connectHermesProfile({ agentId: tenant.runtimeAgentId, baseUrl: mock.url, profile: PROFILE, apiKey: KEY, agencyUserId: agencyAdmin.id });
   const health = await runHealthCheck(tenant.runtimeAgentId, { userId: agencyAdmin.id, kind: "agency" });
   expect(health).toMatchObject({ ok: true, status: "online" });

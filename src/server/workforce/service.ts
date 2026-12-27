@@ -35,7 +35,7 @@ import {
   type ConfigOrgKind,
   type ConfigSource,
 } from "@/lib/config-review";
-import { getCapabilities, getToolsets, getProfileModels, HermesError, restrictedToolsIn, type HermesConnection } from "@/server/integrations/hermes/client";
+import { getCapabilities, getToolsets, getProfileModels, HermesError, restrictedToolsIn, supportsNoToolRuns, type HermesConnection } from "@/server/integrations/hermes/client";
 import {
   inventoryColumns,
   ToolInventoryError,
@@ -1468,17 +1468,27 @@ export async function runHealthCheck(
             snapshot,
             detail: `Complete runtime inventory verified: ${snapshot.toolCount} tool${snapshot.toolCount === 1 ? "" : "s"} across ${snapshot.enabledToolsets.length} reviewed toolsets (digest ${snapshot.digest.slice(0, 12)}…).`,
           };
+          const clientPartner = conn.orgKind === "client" && roleKey === AI_GROWTH_PARTNER_ROLE_KEY;
           if (!hasConfig) {
             result = {
               ok: false,
               status: "setup_required",
               detail: `${inventory.detail} The AI profile needs an applied configuration. A Super Admin can save an initial configuration in AI Growth Partner Operations and run the connection check again.`,
             };
+          } else if (clientPartner && !supportsNoToolRuns(caps)) {
+            // Keep the verified inventory for drift checks. Even a profile with
+            // reviewed business tools must support isolated Partner replies.
+            result = {
+              ok: false, status: "error",
+              detail: "AI Growth Partner chat requires a gateway that can disable all tools for each reply. Verify no-tools support on this gateway and run the connection check again.",
+            };
           } else {
             result = {
               ok: true,
               status: "online",
-              detail: `Profile identity, API capabilities and the complete runtime tool inventory verified (${snapshot.toolCount} reviewed tools; no plugin, MCP, connector or Tool Search bridge access)${
+              detail: `Profile identity, API capabilities and the complete runtime tool inventory verified (${snapshot.toolCount} reviewed tools)${
+                clientPartner ? " · tool-free Partner replies supported" : ""
+              }${
                 caps.supportsEvents ? "" : " · streaming not supported; the full response arrives when complete"
               }${caps.supportsStop ? "" : " · stop not supported"}`,
             };

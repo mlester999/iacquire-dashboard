@@ -353,6 +353,7 @@ export interface LaunchFacts {
     runtimeStatus: "setup_required" | "provisioning" | "online" | "busy" | "offline" | "error" | "disabled" | null;
     profileConnected: boolean;
     runtimeReady: boolean;
+    syncPending?: boolean;
     healthFailed: boolean;
     brainActive: boolean;
     latestBrainVersion: number | null;
@@ -1066,7 +1067,7 @@ function growthPartnerStep(partner: NonNullable<LaunchFacts["growthPartner"]>): 
     ? { key: "growth_partner.brain", label: "Business Brain", state: "done", required: true, owner: "system", detail: `Your onboarding answers are saved in active version ${partner.latestBrainVersion}. Unknown or unconfirmed facts stay out of the active knowledge.` }
     : { key: "growth_partner.brain", label: "Business Brain", state: "action_required", required: true, owner: "iacquire", detail: "The submitted business information has not been activated as a Business Brain yet. iAcquire needs to review setup." };
   const conversation: LaunchItem = partner.conversationReady
-    ? { key: "growth_partner.conversation", label: "Permanent conversation", state: "done", required: true, owner: "system", detail: "The partner's one shared conversation is ready for authorized workspace members." }
+    ? { key: "growth_partner.conversation", label: "Permanent conversation", state: "done", required: true, owner: "system", detail: "Members with AI access can review the shared conversation. Replies depend on the Partner verification below." }
     : partner.runtimeReady
       ? { key: "growth_partner.conversation", label: "Permanent conversation", state: "action_required", required: true, owner: "iacquire", detail: "The runtime passed its checks but the permanent conversation is not available yet. iAcquire needs to review setup." }
       : { key: "growth_partner.conversation", label: "Permanent conversation", state: "in_progress", required: true, owner: "system", detail: "The one permanent conversation opens after the dedicated runtime passes its checks." };
@@ -1091,6 +1092,8 @@ function verificationStep(f: LaunchFacts, clock: Clock): LaunchStep {
       ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "The AI Growth Partner is paused. iAcquire needs to review its runtime state before work resumes." }
       : partner.status === "migration_required"
       ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "The switch to one AI Growth Partner still needs review. Existing conversations and profiles are preserved." }
+      : partner.syncPending
+      ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: ["requested", "in_progress", "retrying", "awaiting_health_check"].includes(partner.provisioning ?? "") ? "in_progress" : "action_required", required: true, owner: "iacquire", detail: "The latest approved settings have not reached your Partner. iAcquire needs to verify the updated profile before your Partner can reply." }
       : partner.runtimeReady
       ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "done", required: true, owner: "system", detail: "The dedicated profile, identity, permitted tools and connection have passed their live checks." }
       : partner.healthFailed

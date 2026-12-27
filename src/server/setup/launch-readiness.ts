@@ -35,7 +35,7 @@ import { isSetupPaymentCleared } from "@/server/billing/clearance";
 import { activeHostsOfCalendar, hostConnectionStates, proposeCalendarHours, statedBusyAnswer, verifyCalendarInTx } from "@/server/calendars/activation";
 import { calendarConnectionSettings } from "@/server/calendars/connections";
 import { MAX_PROVISIONING_ATTEMPTS } from "@/lib/provisioning-failure";
-import { partnerRuntimeReadySql } from "@/lib/employee-runtime";
+import { partnerProfileSyncPendingSql, partnerRuntimeReadySql } from "@/lib/employee-runtime";
 import { checkCoversInputs, verificationInputs } from "@/lib/launch-verification";
 import { employeeSyncState } from "@/server/onboarding/employee-sync";
 import { actualDataModel, blueprintEvidence, loadBlueprintState, manifestEvidence } from "@/server/setup/native-evidence";
@@ -559,6 +559,7 @@ async function readLaunchFacts(orgId: string, agents: AgentInstanceRow[], canOpe
       runtime_status: NonNullable<LaunchFacts["growthPartner"]>["runtimeStatus"];
       profile_connected: boolean;
       runtime_ready: boolean;
+      sync_pending: boolean;
       health_failed: boolean;
       current_version: number | null;
       latest_brain_version: number | null;
@@ -569,6 +570,7 @@ async function readLaunchFacts(orgId: string, agents: AgentInstanceRow[], canOpe
               (p.runtime_agent_instance_id is not null) as runtime_bound,
               a.enabled, a.status as runtime_status, (a.hermes_profile is not null) as profile_connected,
               (p.status not in ('paused', 'migration_required') and ${partnerRuntimeReadySql("a", { credentialRevocation: true })}) as runtime_ready,
+              ${partnerProfileSyncPendingSql("a")} as sync_pending,
               coalesce(a.last_health_ok = false and a.last_health_check_at is not null, false) as health_failed,
               p.current_version,
               (select max(v.version)::int from ai_growth_partner_versions v where v.org_id = p.org_id and v.partner_id = p.id) as latest_brain_version,
@@ -587,6 +589,7 @@ async function readLaunchFacts(orgId: string, agents: AgentInstanceRow[], canOpe
       runtimeStatus: growthPartnerRow.runtime_status,
       profileConnected: growthPartnerRow.profile_connected,
       runtimeReady: growthPartnerRow.runtime_ready,
+      syncPending: growthPartnerRow.sync_pending,
       healthFailed: growthPartnerRow.health_failed,
       brainActive: growthPartnerRow.current_version !== null,
       latestBrainVersion: growthPartnerRow.current_version ?? growthPartnerRow.latest_brain_version,

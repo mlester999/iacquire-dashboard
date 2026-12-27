@@ -53,7 +53,7 @@ const draftReasons = {
   partner_migration: "Your workspace needs a profile review before the Partner can answer new questions.",
   setup: "Finish connecting your Partner before sending.",
   connection: "Your Partner’s connection needs attention.",
-  sync: "Your Partner’s approved settings are still syncing.",
+  sync: "Your Partner needs the latest approved settings before it can reply. If this persists, contact iAcquire support.",
 } satisfies Record<NonNullable<SendBlocker>, string>;
 
 interface ConversationSnapshot {

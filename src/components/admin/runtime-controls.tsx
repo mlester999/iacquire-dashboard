@@ -28,7 +28,6 @@ export interface RuntimeControlsData {
     deprovision: boolean;
     clientTools: boolean;
     clientProposals: boolean;
-    signingConfigured: boolean;
   };
   /** The workspace's own business-tool tiers. */
   tiers: { tools: boolean; proposals: boolean };
@@ -112,7 +111,6 @@ function buildControls(data: RuntimeControlsData): { setup: Control[]; contain: 
       return `Asked for ${plural(queued, "synchronization", "synchronizations")}; ${plural(count(r.alreadyOpen), "profile was", "profiles were")} already waiting and ${count(r.skipped)} had nothing to synchronize.${r.truncated === true ? " More profiles qualify than one request takes: press it again." : ""}`;
     },
   };
-  const toolsOff = flags.clientTools ? null : SWITCHED_OFF_REASON;
   const access: Control[] = [{
     key: "revoke-access",
     label: "All business-tool access",
@@ -125,18 +123,22 @@ function buildControls(data: RuntimeControlsData): { setup: Control[]; contain: 
     done: (d) => `Ended ${plural(count(asRecord(d).revoked), "credential", "credentials")}.`,
   }];
   const tierControls: Control[] = [
-    { name: "tools", label: "Business tools (reads)", on: tiers.tools, what: "read the client's own records" },
-    { name: "proposals", label: "Change proposals", on: tiers.proposals, what: "propose changes that wait for a person's approval" },
-  ].map(({ name, label, on, what }) => ({
+    { name: "tools", label: "Business tools (reads)", on: tiers.tools, available: flags.clientTools, what: "read the client's own records" },
+    { name: "proposals", label: "Change proposals", on: tiers.proposals, available: flags.clientTools && flags.clientProposals, what: "propose changes that wait for a person's approval" },
+  ].map(({ name, label, on, available, what }) => ({
     key: `tier-${name}`,
     label,
     buttonLabel: on ? "Turn off" : "Turn on",
     title: `Turn ${label.toLowerCase()} ${on ? "off" : "on"} for this workspace?`,
-    confirm: on
-      ? `The workspace's client runtime profiles stop being able to ${what}. Their configurations are synchronized to match, and each reports offline until that has been done and checked.${NO_RESTART_NOTE_OFF}`
-      : `Allows the workspace's client profiles to ${what} once the required deployment and workspace settings are enabled. Profiles report offline until synchronization is complete and checked.${RESTART_NOTE_ON}`,
+    confirm: name === "proposals" && (!tiers.tools || !available)
+      ? on
+        ? "Removes this workspace’s permission to propose changes. Proposals are already inactive, so no profile synchronization is needed."
+        : "Saves permission to propose changes for later. While business tools are off for this workspace, profiles stay unchanged. Turning on business tools later also enables proposals that require approval."
+      : on
+        ? `The workspace's client runtime profiles stop being able to ${what}. Their configurations are synchronized to match, and each reports offline until that has been done and checked.${NO_RESTART_NOTE_OFF}`
+        : `Allows the workspace's client profiles to ${what}.${name === "tools" && tiers.proposals && flags.clientProposals ? " This also activates the saved permission to propose changes. A person must approve each proposal." : ""} Profiles report offline until synchronization is complete and checked.${RESTART_NOTE_ON}`,
     tone: on ? "danger" : "brand",
-    disabled: toolsOff,
+    disabled: on || available ? null : SWITCHED_OFF_REASON,
     run: (reason) => setClientBusinessToolsAction({ orgId, [name]: !on, reason }),
     done: (d) => (asRecord(d).changed === true ? `Switched ${on ? "off" : "on"}; ${plural(count(asRecord(d).queued), "synchronization was", "synchronizations were")} requested.` : "It was already that way, so nothing changed."),
   }));
@@ -145,8 +147,9 @@ function buildControls(data: RuntimeControlsData): { setup: Control[]; contain: 
 
 function RuntimeAvailability({ flags, tiers }: Pick<RuntimeControlsData, "flags" | "tiers">) {
   const setup = !flags.provisioner ? "Deployment off" : flags.workerConfigured ? "Configured" : "Worker setup incomplete";
-  const reads = !flags.clientTools ? "Deployment off" : !flags.signingConfigured ? "Signing setup incomplete" : tiers.tools ? "Configured" : "Workspace off";
-  const proposals = !flags.clientProposals ? "Deployment off" : reads !== "Configured" ? "Requires business tools" : tiers.proposals ? "Configured" : "Workspace off";
+  // Client profiles authenticate with individual credentials, independently of the internal tier's signing key.
+  const reads = !flags.clientTools ? "Deployment off" : tiers.tools ? "Configured" : "Workspace off";
+  const proposals = !flags.clientTools || !flags.clientProposals ? "Deployment off" : !tiers.tools ? "Requires business tools" : tiers.proposals ? "Configured" : "Workspace off";
   return (
     <section aria-label="Runtime configuration" className="space-y-3">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3">

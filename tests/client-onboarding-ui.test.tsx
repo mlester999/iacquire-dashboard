@@ -355,6 +355,13 @@ describe("the existing AI profiles banner", () => {
     rerender(<OnboardedBanner nativeCrm crmGuide growthPartner={ready} readiness={readiness} paymentCleared={false} />);
     expect(screen.queryByText("Ready")).toBeNull();
     expect(screen.getByRole("link", { name: "Review Partner setup" }).getAttribute("href")).toBe("/growth-partner");
+    const stale = { conversationId: "conversation-1", currentVersion: 1, status: "provisioning", runtimeStatus: "provisioning",
+      runtimeAgentInstanceId: "runtime-1", runtimeEnabled: true, runtimeCheck: "sync_pending" } as never;
+    rerender(<OnboardedBanner nativeCrm crmGuide growthPartner={stale} readiness={readiness} />);
+    expect(screen.getByText("Sync pending")).toBeTruthy();
+    expect(screen.getByText("History available")).toBeTruthy();
+    expect(screen.queryByText("Checks passed")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Open AI Growth Partner" })).toBeNull();
     unmount();
 
     const settingUp = { conversationId: null, currentVersion: 1 } as never;

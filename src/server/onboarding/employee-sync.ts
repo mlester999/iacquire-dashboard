@@ -190,8 +190,8 @@ function growthPartnerSettingsFromOnboarding(data: OnboardingData): AgentSetting
   const settings = defaultSettings(AI_GROWTH_PARTNER_ROLE_KEY, data.communication);
   const targetCustomers = [...new Set(sanitizeClientText(data.business.idealCustomers, 1000).split(/\n+/).map((value) => value.trim()).filter(Boolean))].join("\n");
   const selectedGoals = [
-    ...data.goals.selected.map((goal) => sanitizeClientText(goal, 80)).filter(Boolean),
-    sanitizeClientText(data.goals.other, 200),
+    ...data.goals.selected.filter((goal) => goal !== "other").map((goal) => sanitizeClientText(goal, 80)),
+    sanitizeClientText(data.goals.other, 300),
   ].filter(Boolean);
   const requestedBehavior = data.communication.aiBehavior ?? "answer_handoff";
   const personalityApproach = requestedBehavior === "answer_book"

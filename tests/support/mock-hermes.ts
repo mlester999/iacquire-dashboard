@@ -46,7 +46,7 @@ export interface MockInventory {
 
 export interface MockProfile {
   key: string;
-  /** Advertise that POST /v1/runs enforces the iAcquire per-run no-tools scope. */
+  /** Omit for a gateway predating this feature. False advertises no support. */
   runToolScopeNoTools?: boolean;
   /** Tools to report from /v1/toolsets. */
   tools?: string[];
@@ -148,7 +148,10 @@ export async function startMockHermes(profiles: Record<string, MockProfile>): Pr
         platform: "hermes-agent",
         model: profile,
         auth: { type: "bearer", required: true },
-        features: { chat_completions: true, responses_api: true, run_submission: true, run_status: true, run_events_sse: !p.polling, run_stop: true, run_approval_response: true, approval_events: true, run_tool_scope_no_tools: p.runToolScopeNoTools === true },
+        features: {
+          chat_completions: true, responses_api: true, run_submission: true, run_status: true, run_events_sse: !p.polling,
+          run_stop: true, run_approval_response: true, approval_events: true, run_tool_scope_no_tools: p.runToolScopeNoTools,
+        },
         endpoints: {
           toolsets: ["GET", "/v1/toolsets"],
           ...(inventoryAdvertised ? { tools: ["GET", "/v1/tools"] } : {}),

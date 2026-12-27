@@ -583,6 +583,7 @@ export function validateForCompletion(data: OnboardingData): Record<string, stri
   if (data.business.description.trim().length < 10) errors.description = "Describe what your business does in a sentence or two.";
   if (!websiteLooksValid(data.business.website.trim())) errors.website = "That website address doesn't look right.";
   if (!data.goals.selected.length) errors.goals = "Choose at least one goal.";
+  if (data.goals.selected.includes("other") && !data.goals.other.trim()) errors.goals = "Describe your other goal or remove Other from your selection.";
   if (data.goals.selected.some((g) => !BUSINESS_GOALS.some((b) => b.id === g))) errors.goals = "Unknown goal selected.";
   return errors;
 }
@@ -618,7 +619,7 @@ async function applyOnboarding(ctx: OrgContext, data: OnboardingData, enabledRol
   const goalLabels = data.goals.selected
     .filter((g) => g !== "other")
     .map((g) => BUSINESS_GOALS.find((x) => x.id === g)?.label ?? g)
-    .concat(data.goals.other ? [sanitizeClientText(data.goals.other, 200)] : []);
+    .concat(data.goals.other ? [sanitizeClientText(data.goals.other, 300)] : []);
   const website = b.website.trim() ? (/^https?:\/\//i.test(b.website.trim()) ? b.website.trim() : `https://${b.website.trim()}`) : "";
   const derived = v2 ? deriveProfile(v2.answers) : null;
   // The business profile is compiled into every employee prompt as quoted context. Hard-block
@@ -743,8 +744,10 @@ async function applyOnboarding(ctx: OrgContext, data: OnboardingData, enabledRol
          current_step = 6, updated_by = excluded.updated_by, submitted_snapshot = coalesce(excluded.submitted_snapshot, onboarding_responses.submitted_snapshot)`,
       [ctx.org.orgId, ctx.user.id, derived ? JSON.stringify(buildSnapshot(derived, stamp, derivedMessaging && derivedPrefs ? { messaging: derivedMessaging, prefs: derivedPrefs } : {})) : null],
     );
+    // A later edit can hide an earlier answer, such as a custom goal the owner deselected.
+    // Keep it in the questionnaire, but never add it back to a new Business Brain draft.
     const businessBrain = v2 && hasGrowthPartner
-      ? await draftGrowthPartnerBusinessBrainFromOnboarding(db, ctx, v2.firstSubmission ? effectiveStored(v2.storedAnswers) : v2.storedAnswers, stamp, QUESTIONNAIRE_VERSION)
+      ? await draftGrowthPartnerBusinessBrainFromOnboarding(db, ctx, effectiveStored(v2.storedAnswers), stamp, QUESTIONNAIRE_VERSION)
       : null;
     // Booking rules become a draft calendar and appointment types, never a live one (src/server/onboarding/scheduling-drafts.ts).
     const scheduling = v2 ? await proposeSchedulingDrafts(db, { orgId: ctx.org.orgId, userId: ctx.user.id }, v2.answers) : NO_SCHEDULING;

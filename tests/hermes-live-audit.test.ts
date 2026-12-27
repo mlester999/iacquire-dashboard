@@ -62,6 +62,14 @@ describe("Hermes runtime audit gate", () => {
     inventoryVerified: true,
   };
 
+  it("requires explicit support for isolated replies only on client Growth Partner profiles", () => {
+    const partner = { ...compliant, requiresNoToolRuns: true };
+    expect(hermesRuntimeProfileVerified(partner)).toBe(false);
+    expect(hermesRuntimeProfileVerified({ ...partner, supportsNoToolRuns: false })).toBe(false);
+    expect(hermesRuntimeProfileVerified({ ...partner, supportsNoToolRuns: true })).toBe(true);
+    expect(hermesRuntimeProfileVerified({ ...compliant, supportsNoToolRuns: false })).toBe(true);
+  });
+
   it("reports runtime verification without claiming portal run readiness", () => {
     expect(hermesRuntimeProfileVerified(compliant)).toBe(true);
     expect(hermesRuntimeProfileVerified({ ...compliant, authenticated: false })).toBe(false);

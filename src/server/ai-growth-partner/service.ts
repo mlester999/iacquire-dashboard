@@ -18,7 +18,7 @@ import { AppError } from "@/server/errors";
 import type { OrgContext } from "@/server/tenancy/context";
 import type { StoredAnswers } from "@/lib/onboarding/types";
 import type { ProfileKey, ProfileValues } from "@/lib/onboarding/business-profile";
-import { isRuntimeOnline, partnerRuntimeReadySql } from "@/lib/employee-runtime";
+import { isRuntimeOnline, partnerProfileSyncPendingSql, partnerRuntimeReadySql } from "@/lib/employee-runtime";
 import { recordedCredentialReady } from "@/server/workforce/credential-readiness";
 import { AGENT_ROLE_KEYS, workforceIdentityLabel, type AgentRoleKey, type AgentStatus } from "@/lib/agents";
 import { scanInstructionText } from "@/lib/instruction-risk";
@@ -491,6 +491,7 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       runtime_status: AgentStatus | null;
       runtime_health_ok: boolean | null;
       runtime_ready: boolean;
+      sync_pending: boolean;
       runtime_profile: string | null;
       runtime_active_config_version_id: string | null;
       runtime_profile_config_version_id: string | null;
@@ -510,6 +511,7 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
               p.runtime_agent_instance_id, p.current_version,
               runtime.enabled as runtime_enabled, runtime.status as runtime_status, runtime.last_health_ok as runtime_health_ok,
               ${partnerRuntimeReadySql("runtime")} as runtime_ready,
+              ${partnerProfileSyncPendingSql("runtime")} as sync_pending,
               runtime.hermes_profile as runtime_profile, runtime.active_config_version_id as runtime_active_config_version_id,
               runtime.hermes_profile_config_version_id as runtime_profile_config_version_id,
               runtime_config.version as runtime_config_version, runtime_config.settings as runtime_config_settings,
@@ -585,9 +587,7 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       runtimeEnabled: row.runtime_enabled,
       runtimeStatus: row.runtime_status,
       runtimeHealthOk: row.runtime_health_ok,
-      runtimeCheck: row.runtime_ready ? "verified"
-        : row.runtime_profile_config_version_id && row.runtime_active_config_version_id && row.runtime_profile_config_version_id !== row.runtime_active_config_version_id
-          ? "sync_pending" : "unverified",
+      runtimeCheck: row.runtime_ready ? "verified" : row.sync_pending ? "sync_pending" : "unverified",
       behaviorProfile,
       conversationId: row.conversation_id,
       conversationLastMessageAt: row.conversation_last_message_at,
@@ -1347,7 +1347,7 @@ export async function getGrowthPartnerConversationPage(
       `select c.id, c.title, c.last_message_at, c.created_at, a.id as runtime_id, a.enabled, a.status as runtime_status,
               (a.active_config_version_id is not null and a.credential_id is not null and a.hermes_profile is not null) as connected,
               a.last_health_ok is false as health_failed, ${PARTNER_CHAT_HOLD_SQL} as chat_hold,
-              (a.hermes_profile_config_version_id is not null and a.hermes_profile_config_version_id <> a.active_config_version_id) as sync_pending
+              ${partnerProfileSyncPendingSql("a")} as sync_pending
        from ai_growth_partners p
        join chat_conversations c on c.growth_partner_id = p.id and c.org_id = p.org_id
        join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id
@@ -1439,12 +1439,13 @@ export async function getGrowthPartnerConversationPage(
   // A thread can outlive its connection. Only expose a presentation hint, with no
   // connection details. Inventory freshness is refreshable on send, and the run
   // gate still rechecks the actual credentials, configuration and permissions.
-  const sendBlocker = conversation.chat_hold ?? (!conversation.enabled || !conversation.connected
-    ? "setup"
-    : conversation.health_failed || !isRuntimeOnline(conversation.runtime_status)
-      ? "connection"
+  const sendBlocker = conversation.chat_hold ?? (
+    !conversation.enabled || conversation.runtime_status === "disabled" || !conversation.connected ? "setup"
       : conversation.sync_pending ? "sync"
-        : await recordedCredentialReady(conversation.runtime_id) ? null : "connection");
+      : conversation.runtime_status === "provisioning" && !conversation.health_failed ? "setup"
+      : conversation.health_failed || !isRuntimeOnline(conversation.runtime_status) ? "connection"
+      : await recordedCredentialReady(conversation.runtime_id) ? null : "connection"
+  );
   return {
     conversation: {
       id: conversation.id,

@@ -118,6 +118,36 @@ def _model_request_challenge(request: Any) -> str | None:
     return None
 
 
+PORTAL_CHAT_QUESTION = "Can you explain how the AI Growth Partner helps a small service team? Give one practical example."
+
+
+def _portal_chat_example(request: dict[str, Any]) -> str | None:
+    """Select a synthetic answer from the initialized system profile, never the user's wording."""
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return None
+    latest = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), None)
+    if not latest or PORTAL_CHAT_QUESTION not in " ".join(_collect_text(latest.get("content"))):
+        return None
+    if request.get("tools") or request.get("functions"):
+        raise ValueError("tool_free_reply_required")
+    system = _collect_text(request.get("system"))
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "system":
+            system.extend(_collect_text(message.get("content")))
+    profiles = [text for text in system if PORTAL_SOUL_MARKER_RE.search(text)]
+    candidates = [
+        answer for label, answer in (
+            ("Stonepath Roofing ", "I can help your team prepare questions for a roof inspection."),
+            ("Lakeview Plumbing ", "I can help your team prepare questions for a drain inspection."),
+        )
+        if any(label in text for text in profiles)
+    ]
+    if len(candidates) != 1:
+        raise ValueError("single_profile_required")
+    return candidates[0]
+
+
 def _memory_probe_intent(request: Any) -> tuple[str, str] | None:
     """Recognize only the bounded synthetic memory protocol used by this acceptance harness."""
     if not isinstance(request, dict) or not isinstance(request.get("messages"), list):
@@ -912,6 +942,7 @@ class AcceptanceState:
             "configurationSyncChecks": 1,
             "effectiveSoulsVerified": len(expected),
             "isolatedProfileKeys": len(self.profile_keys),
+            "noToolsScopeAdvertisedProfiles": self.profile_checks,
             "crossTenantDenials": self.cross_tenant_denials,
             "profileKeyDenials": self.profile_key_denials,
             "auditEvents": len(audit_records),
@@ -1042,6 +1073,9 @@ class AcceptanceState:
                 raise ValueError("profile_authentication_failed") from None
             if payload.get("auth", {}).get("required") is not True:
                 raise ValueError("profile_authentication_contract_failed")
+            features = payload.get("features")
+            if not isinstance(features, dict) or features.get("run_tool_scope_no_tools") is not True:
+                raise ValueError("profile_no_tools_scope_unavailable")
 
             models_request = urllib.request.Request(
                 f"{base}/p/{profile}/v1/models",
@@ -1282,6 +1316,14 @@ def _model_handler(state: AcceptanceState, model_key: str):
             challenge = _model_request_challenge(request)
             if challenge is None:
                 self._send_json(400, {"error": {"message": "synthetic_prompt_marker_missing", "type": "invalid_request_error"}}, category="missing_challenge_marker")
+                return
+            try:
+                example = _portal_chat_example(request)
+            except ValueError:
+                self._send_json(400, {"error": {"message": "invalid_portal_chat_fixture", "type": "invalid_request_error"}}, category="invalid_request")
+                return
+            if example is not None:
+                self._send_completion(request, {"role": "assistant", "content": example}, "stop")
                 return
             memory_response = _memory_probe_model_response(request, challenge, state)
             if memory_response is not None:

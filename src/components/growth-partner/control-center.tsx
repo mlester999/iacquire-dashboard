@@ -366,7 +366,8 @@ export function GrowthPartnerControlCenter({
     controls?: boolean;
   };
 }) {
-  const stateInfo = growthPartnerStateInfo(state, legacyProfilesPresent);
+  const runtimeConnection = runtimeConnectionInfo(state);
+  const stateInfo = runtimeConnection.syncPending ? runtimeConnection : growthPartnerStateInfo(state, legacyProfilesPresent);
   const activeBrain = state?.currentBusinessBrain ?? null;
   const draftBrain = state?.draftBusinessBrain ?? null;
   const hasAnyBrain = Boolean(activeBrain || draftBrain);
@@ -374,7 +375,6 @@ export function GrowthPartnerControlCenter({
   const canPrepareBrain = canConfigure && hasSubmittedOnboarding && !hasAnyBrain;
   const latestVersion = state?.draftVersion ?? state?.currentVersion ?? null;
   const capabilityAccessByKey = new Map(capabilityAccess.map((item) => [item.key, item]));
-  const runtimeConnection = runtimeConnectionInfo(state);
   const needsConnection = runtimeConnection.tone !== "success" && state?.status !== "paused" && state?.status !== "migration_required";
   const canReviewConnection = canOpenSetup && state?.conversationId && needsConnection && !draftBrain && !canPrepareBrain;
   const visibleWorkspaceControlItems = workspaceControlItems.filter((item) => controlPermissions[item.permission]);
@@ -403,6 +403,9 @@ export function GrowthPartnerControlCenter({
     if (!activeBrain && canOpenSetup && !hasSubmittedOnboarding && !unavailable.submittedOnboarding) {
       return "Finish company setup so your partner can use your offers, audience and goals.";
     }
+    if (runtimeConnection.syncPending) return state?.conversationId
+      ? "Your latest settings are saved. You can read past messages and draft questions until the updated profile passes its checks."
+      : "Your latest settings are saved. Your Partner needs the updated profile before it can start work.";
     if (runtimeConnection.tone !== "success") return state?.conversationId
       ? canReviewConnection
         ? "You can review saved messages. Open the Setup Center to see what’s needed before your Partner can reply."

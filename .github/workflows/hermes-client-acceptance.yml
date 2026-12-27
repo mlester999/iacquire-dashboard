@@ -545,6 +545,7 @@ jobs:
               "configurationSyncChecks": 1,
               "effectiveSoulsVerified": 2,
               "isolatedProfileKeys": 2,
+              "noToolsScopeAdvertisedProfiles": 2,
               "crossTenantDenials": 2,
               "profileKeyDenials": 2,
               "auditEvents": 5,
@@ -852,6 +853,19 @@ jobs:
           assert status.get("failedJobs") == 0
           assert status.get("duplicateCallbackReplays") == 1
           print("PORTAL_JOB_STATE_PASS: one Growth Partner profile per tenant is online; two provisions and one approved configuration sync succeeded")
+          PY
+
+          portal_failure_phase=portal_first_chat
+          first_chat="$(compose exec -T portal-acceptance node scripts/hermes-provisioner-acceptance-client.mjs first-chat)"
+          FIRST_CHAT="$first_chat" python3 - <<'PY'
+          import json, os
+          result = json.loads(os.environ["FIRST_CHAT"])
+          if result != {"checked": 2, "verified": 2, "phase": "verified"}:
+              phases = {"not_ready", "unavailable", "no_chat_run", "no_stream", "incomplete", "unexpected_reply", "history_mismatch", "request_failed"}
+              phase = result.get("phase")
+              print("PORTAL_FIRST_CHAT_FAIL", phase if phase in phases else "unknown")
+              raise SystemExit(1)
+          print("PORTAL_FIRST_CHAT_PASS: same question, two business-specific tool-free replies, both streamed and saved")
           PY
 
           portal_failure_phase=portal_runtime_evidence

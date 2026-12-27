@@ -29,11 +29,11 @@ export function runtimeControlsPreview(view: RuntimeControlsPreviewView): Runtim
     case "none":
       return null;
     case "no_profiles":
-      return { orgId: SAMPLE_ORG, flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true, signingConfigured: true }, tiers: { tools: false, proposals: false }, profiles: profiles(false) };
+      return { orgId: SAMPLE_ORG, flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true }, tiers: { tools: false, proposals: false }, profiles: profiles(false) };
     case "switched_on":
-      return { orgId: SAMPLE_ORG, flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true, signingConfigured: true }, tiers: { tools: true, proposals: false }, profiles: profiles(true) };
+      return { orgId: SAMPLE_ORG, flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true }, tiers: { tools: true, proposals: false }, profiles: profiles(true) };
     case "defaults":
     default:
-      return { orgId: SAMPLE_ORG, flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false, signingConfigured: false }, tiers: { tools: false, proposals: false }, profiles: profiles(true) };
+      return { orgId: SAMPLE_ORG, flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false }, tiers: { tools: false, proposals: false }, profiles: profiles(true) };
   }
 }

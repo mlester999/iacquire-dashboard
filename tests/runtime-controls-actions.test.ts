@@ -49,6 +49,7 @@ const flags = (on: { deprovision?: boolean; provisioner?: boolean; tools?: boole
   vi.stubEnv("HERMES_PROVISIONER_DEPROVISION_ENABLED", on.deprovision ? "true" : "false");
   vi.stubEnv("HERMES_PROVISIONER_ENABLED", on.provisioner ? "true" : "false");
   vi.stubEnv("HERMES_CLIENT_BUSINESS_MCP_ENABLED", on.tools ? "true" : "false");
+  vi.stubEnv("HERMES_CLIENT_BUSINESS_MCP_PROPOSALS_ENABLED", "false");
   resetEnvCache();
 };
 async function tenant(): Promise<ClientTenant> {
@@ -165,6 +166,20 @@ describe("switching a workspace's business tools", () => {
   // The fixture's workspace is already in the tier (its tools switch is on), so the changes below are real ones.
   const tierOn = async (orgId: string) => (await rows<{ enabled: boolean }>("select enabled from org_features where org_id = $1 and feature = 'client_business_tools'", [orgId]))[0]?.enabled === true;
   const switchRows = (orgId: string) => rows<{ action: string; metadata: Record<string, unknown> }>("select action, metadata from audit_logs where org_id = $1 and action in ('feature.enabled', 'feature.disabled')", [orgId]);
+
+  it("refuses unavailable activations on direct submission but still lets an admin turn off access", async () => {
+    const t = await tenant();
+    const change = { orgId: t.org.id, reason: "Reviewing the available deployment." };
+    const refused = { ok: false, code: "conflict", error: expect.stringMatching(/turned off in this deployment/i) };
+    expect(await setClientBusinessToolsAction({ ...change, proposals: true })).toMatchObject(refused);
+    expect(await switchRows(t.org.id)).toHaveLength(0);
+    expect(await jobs(t.org.id)).toHaveLength(0);
+    flags({ provisioner: true, tools: false });
+    expect(await setClientBusinessToolsAction({ ...change, tools: false })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(await setClientBusinessToolsAction({ ...change, tools: true })).toMatchObject(refused);
+    expect(await tierOn(t.org.id)).toBe(false);
+    expect(await switchRows(t.org.id)).toHaveLength(1);
+  });
 
   it("records the reason in the one audit row the switch writes", async () => {
     const t = await tenant();

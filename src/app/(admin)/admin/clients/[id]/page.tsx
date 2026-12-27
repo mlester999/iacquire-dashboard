@@ -45,7 +45,6 @@ export default async function ClientDetailPage({ params, searchParams }: { param
         deprovision: config.HERMES_PROVISIONER_DEPROVISION_ENABLED,
         clientTools: config.HERMES_CLIENT_BUSINESS_MCP_ENABLED,
         clientProposals: config.HERMES_CLIENT_BUSINESS_MCP_PROPOSALS_ENABLED,
-        signingConfigured: Boolean(config.HERMES_BUSINESS_MCP_SECRET),
       },
       tiers: { tools: on("client_business_tools"), proposals: on("client_business_proposals") },
       profiles: [

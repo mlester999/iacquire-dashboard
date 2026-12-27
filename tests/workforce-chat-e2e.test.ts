@@ -69,7 +69,7 @@ async function resetAgentMessageRateLimit(userId: string) {
 beforeAll(async () => {
   mock = await startMockHermes({
     ...Object.fromEntries(ROLES.map((role) => [PROFILE[role], { key: KEY }])),
-    [GROWTH_PARTNER_PROFILE]: { key: KEY },
+    [GROWTH_PARTNER_PROFILE]: { key: KEY, runToolScopeNoTools: true },
   });
   org = await createOrg({ name: "Six Employee Chat E2E" });
   owner = await createUser({ name: "Workflow Owner" });

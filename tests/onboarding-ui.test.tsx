@@ -79,6 +79,24 @@ describe("premium onboarding interaction", () => {
     expect(screen.getByText(`Question 1 of ${computeProgress({}).total}`)).toBeTruthy();
   });
 
+  it("collects a custom goal before Essentials moves on when Other is selected", async () => {
+    const { api } = setup(undefined, {}, [], { session: { ...newSession(), currentQuestionId: "b.goals" } });
+    const next = () => fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Other" }));
+    next();
+    await screen.findByRole("heading", { name: QUESTION_BY_ID["b.goal_other"].title });
+    expect(screen.getByText("Question 8 of 10")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Skip for now" })).toBeNull();
+    next();
+    expect(screen.getByRole("alert").textContent).toContain("required");
+    const goal = "Turn more consultations into repeat business.";
+    fireEvent.change(input(), { target: { value: goal } });
+    next();
+    await screen.findByRole("heading", { name: QUESTION_BY_ID["b.appointments"].title });
+    expect(api.save.mock.calls.some(([payload]) => payload.answers["b.goal_other"]?.value === goal)).toBe(true);
+    expect(api.submit).not.toHaveBeenCalled();
+  });
+
   it("takes a new Growth Partner workspace from a prefilled company name to an explicitly approved Business Brain", async () => {
     const saved: StoredAnswers = { "a.business_name": { ...row("Example Roofing"), source: "prefill" } };
     const { api, done } = setup(undefined, {}, [], { session: newSession({ ...saved }) });

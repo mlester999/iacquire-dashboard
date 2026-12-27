@@ -5,13 +5,18 @@ type PartnerConnection = Pick<GrowthPartnerControlState,
   "status" | "runtimeEnabled" | "runtimeStatus" | "runtimeAgentInstanceId" | "runtimeHealthOk" | "runtimeCheck"
 >;
 
-export function runtimeConnectionInfo(state: PartnerConnection | null): { label: string; detail: string; tone: "neutral" | "success" | "warning" } {
+export function runtimeConnectionInfo(state: PartnerConnection | null): { label: string; detail: string; tone: "neutral" | "success" | "warning"; syncPending?: true } {
   if (!state) return { label: "Not set up", detail: "Your AI Growth Partner has not been connected yet.", tone: "neutral" };
   if (state.status === "migration_required") {
     return { label: "Review migration", detail: "Previous profiles are preserved while the unified Partner migration is reviewed.", tone: "warning" };
   }
   if (state.status === "paused" || state.runtimeEnabled === false || state.runtimeStatus === "disabled") {
     return { label: "Paused", detail: "The AI Growth Partner is paused and cannot start new work.", tone: "warning" };
+  }
+  // A new approval puts an existing profile back into provisioning. A check can
+  // then report setup_required until the new version is applied, even manually.
+  if (state.runtimeAgentInstanceId && state.runtimeEnabled && state.runtimeCheck === "sync_pending") {
+    return { label: "Sync pending", detail: "Your Partner still has the previous settings. If this persists, ask iAcquire support to check the profile.", tone: "warning", syncPending: true };
   }
   if (state.runtimeAgentInstanceId && (state.runtimeStatus === "error" || state.runtimeStatus === "offline" || state.runtimeHealthOk === false)) {
     return { label: "Needs attention", detail: "Your Partner could not connect. Check setup before starting new work.", tone: "warning" };
@@ -23,9 +28,6 @@ export function runtimeConnectionInfo(state: PartnerConnection | null): { label:
     return { label: "Not connected", detail: "Finish connecting your AI Growth Partner before starting new work.", tone: "neutral" };
   }
   if (isRuntimeOnline(state.runtimeStatus)) {
-    if (state.runtimeCheck === "sync_pending") {
-      return { label: "Sync pending", detail: "The latest settings are saved. Wait for the Partner to receive them before starting work.", tone: "warning" };
-    }
     if (state.runtimeCheck === "unverified" && state.runtimeHealthOk === true) {
       return { label: "Setup check needed", detail: "The last connection check passed, but the current setup could not be verified. Review it before starting work.", tone: "warning" };
     }

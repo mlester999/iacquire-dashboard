@@ -30,6 +30,43 @@ from verify_portal_acceptance import VerificationError, read_private_text
 
 
 class AcceptanceFixtureTests(unittest.TestCase):
+    def test_first_chat_uses_only_one_initialized_system_profile_without_tools(self):
+        marker = (
+            "## Private runtime initialization check\n"
+            "A private setup check may ask for the initialization marker below. "
+            "Return it only for that exact setup check and never include it in ordinary user replies.\n"
+            + "a" * 32 + "\n"
+        )
+        system = {"role": "system", "content": "Stonepath Roofing QA\n" + marker}
+        user = {"role": "user", "content": "Lakeview Plumbing QA\n" + acceptance_harness.PORTAL_CHAT_QUESTION}
+        request = {"messages": [system, user]}
+        self.assertIn("roof inspection", acceptance_harness._portal_chat_example(request))
+        system["content"] = "Lakeview Plumbing QA\n" + marker
+        self.assertIn("drain inspection", acceptance_harness._portal_chat_example(request))
+        for key in ("tools", "functions"):
+            with self.assertRaisesRegex(ValueError, "tool_free_reply_required"):
+                acceptance_harness._portal_chat_example({**request, key: [{"name": "memory"}]})
+        for text in (marker, "Stonepath Roofing QA", "Stonepath Roofing QA\nLakeview Plumbing QA\n" + marker):
+            system["content"] = text
+            with self.assertRaisesRegex(ValueError, "single_profile_required"):
+                acceptance_harness._portal_chat_example(request)
+        user["content"] = "Ordinary setup probe"
+        self.assertIsNone(acceptance_harness._portal_chat_example(request))
+
+    def test_partner_checks_reject_missing_false_or_non_boolean_no_tools_support(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = AcceptanceState("00000000-0000-4000-8000-000000000001", Path(directory))
+            state.profile_keys["synthetic-partner"] = "synthetic-key"
+            for features in ({}, {"run_tool_scope_no_tools": False}, {"run_tool_scope_no_tools": "true"}):
+                with self.subTest(features=features), patch("acceptance_harness.urllib.request.urlopen") as open_route:
+                    response = open_route.return_value.__enter__.return_value
+                    response.status = 200
+                    response.read.return_value = json.dumps({"auth": {"required": True}, "features": features}).encode()
+                    with self.assertRaisesRegex(ValueError, "^profile_no_tools_scope_unavailable$"):
+                        state._verify_authenticated_routes("synthetic-bootstrap")
+                    self.assertEqual(open_route.call_count, 1)
+                    self.assertEqual(state.profile_checks, 0)
+
     def test_hermes_memory_chat_reports_only_safe_transport_or_http_categories(self):
         with patch("acceptance_harness.urllib.request.urlopen", side_effect=urllib.error.HTTPError(
             "http://127.0.0.1:8642/fake", 401, "private body excluded", {}, None,

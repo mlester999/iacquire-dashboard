@@ -153,6 +153,19 @@ describe("progress, resume and hidden answers", () => {
     expect(done.requiredOutstanding.filter((id) => id !== "f.review")).toEqual([]);
   });
 
+  it("requires the custom goal only when Other is selected, including with a preset goal", () => {
+    for (const selected of [["other"], ["more_leads", "other"]]) {
+      const answers = { ...baseAnswers(), "b.goals": selected };
+      expect(submitCheck(stored(answers)).blockers).toContain("Answer: Other goal");
+      expect(submitCheck(stored({ ...answers, "b.goal_other": "  " })).canSubmit).toBe(false);
+      const complete = stored({ ...answers, "b.goal_other": "Cut the time to prepare each proposal." });
+      expect(submitCheck(complete).canSubmit).toBe(true);
+      complete["b.goal_other"].skipped = true;
+      expect(submitCheck(complete).canSubmit).toBe(false);
+    }
+    expect(submitCheck(stored(baseAnswers())).canSubmit).toBe(true);
+  });
+
   it("ignores answers whose question is hidden by a later answer", () => {
     const withTypes = stored({ ...baseAnswers(), "d.appt_types": [{ name: "Inspection", minutes: "30", mode: "in_person" }] });
     expect(toRoleAnswers(effectiveAnswers(withTypes)).appointment_setter.meeting_types).toContain("Inspection");
@@ -418,6 +431,42 @@ describe("submission", () => {
     expect(session.completedAt).toBeTruthy();
     expect(session.hasUnsubmittedChanges).toBe(false);
     expect((await q("select action from audit_logs where org_id = $1 and action = 'onboarding.completed'")).length).toBe(1);
+  });
+
+  it("keeps a custom goal in the profile and reviewed Brain, then drops it from the next draft if deselected", async () => {
+    const workspace = await createOrg({ name: "Custom Goal Co", status: "onboarding" });
+    const manager = await createUser();
+    await addMember(workspace.id, manager.id, "owner");
+    const ctx = ctxFor(manager, workspace, "owner");
+    await withSystem(async (db) => {
+      await db.query("update agent_instances set enabled = false, status = 'disabled' where org_id = $1 and role_key <> 'growth_partner'", [workspace.id]);
+      await ensureGrowthPartnerRuntime(workspace.id, db);
+    });
+    const goal = "Shorten the time between the first inspection and a completed proposal for local homeowners. Track how long each stage takes, identify the most common delays and suggest a small improvement to our team every Friday.";
+    const answers = { ...baseAnswers(), "b.goals": ["other"], "b.goal_other": goal };
+    await saveOnboardingStep(ctx, { answers: Object.fromEntries(Object.entries(answers).map(([key, value]) => [key, { value }])) });
+    const review = await getOnboardingReview(ctx);
+    expect(review.businessBrain?.groups.flatMap((group) => group.facts)).toContainEqual(expect.objectContaining({ questionId: "b.goal_other", value: goal }));
+    await submitOnboarding(ctx, { confirmation: review.businessBrain?.confirmation });
+    const latest = () => withSystem(async (db) => (await db.query(
+      `select c.goals, c.goals_other, v.version, v.business_brain #>> '{sections,acquisitionStrategy,otherPriorities,value}' as brain_goal
+       from company_profiles c join ai_growth_partner_versions v on v.org_id = c.org_id
+       where c.org_id = $1 and v.source = 'onboarding' order by v.version desc limit 1`,
+      [workspace.id],
+    )).rows[0]);
+    expect(await latest()).toMatchObject({ goals: [goal], goals_other: goal, version: 1, brain_goal: goal });
+    const settings = await withSystem((db) => db.query<{ goals: string }>(
+      `select v.settings->>'goals' as goals from agent_config_versions v
+       join agent_instances a on a.id = v.agent_instance_id and a.org_id = v.org_id
+       where v.org_id = $1 and a.role_key = 'growth_partner' and v.source = 'onboarding' order by v.version desc limit 1`,
+      [workspace.id],
+    ));
+    expect(settings.rows[0].goals).toContain(goal);
+    expect(settings.rows[0].goals).not.toContain("other;");
+    await saveOnboardingStep(ctx, { answers: { "b.goals": { value: ["more_leads"] }, "f.review": { value: true } } });
+    await submitOnboarding(ctx);
+    expect(await latest()).toMatchObject({ goals: ["Find more leads"], goals_other: "", version: 2, brain_goal: null });
+    expect((await getOnboardingSession(ctx)).answers["b.goal_other"].value).toBe(goal);
   });
 
   it("submits a new Growth Partner tenant without creating six specialist configurations", async () => {

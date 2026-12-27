@@ -12,6 +12,7 @@ import { recordUsage } from "@/server/usage";
 import { RATE_LIMITS } from "@/server/security/rate-limit";
 import { createUser } from "./support/fixtures";
 import { createGrowthPartnerOnlyTenant, type GrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
+import { verifySyntheticPortalReply } from "../scripts/hermes-portal-chat-acceptance";
 import { startMockHermes, type MockHermes, type MockScript } from "./support/mock-hermes";
 
 // Exercise the real message, run, identity, profile and usage tables in memory. The only network
@@ -121,6 +122,48 @@ function setHold(status = "configured", mode = "approval_required") {
     await db.query("update agent_instances set mode = $1 where id = $2 and org_id = $3", [mode, tenant.runtimeAgentId, tenant.org.id]);
   });
 }
+
+describe("First Partner connection", () => {
+  it("checks the first-reply acceptance path and rejects a reply for a different business", async () => {
+    try {
+      vi.stubEnv("DATABASE_URL", "disallowed");
+      await expect(verifySyntheticPortalReply(tenant.ownerCtx, "roofing")).rejects.toThrow("isolated_chat_fixture_required");
+      expect(submissions()).toBe(submissionsBefore);
+      vi.stubEnv("DATABASE_URL", "");
+      script = { steps: [{ delta: "I can help your team prepare questions for a roof inspection." }] };
+      await expect(verifySyntheticPortalReply(tenant.ownerCtx, "roofing")).resolves.toBe("verified");
+      await expect(verifySyntheticPortalReply(tenant.ownerCtx, "plumbing")).resolves.toBe("unexpected_reply");
+      expect(submissions() - submissionsBefore).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["missing", "false"] as const)("keeps chat unavailable when per-reply tool isolation is %s, then recovers without sending a test prompt", async (feature) => {
+    const fresh = await createGrowthPartnerOnlyTenant({ conversation: "none" });
+    const admin = await createUser({ platformRole: "agency_super_admin" });
+    const profile = `c-scope-${feature}-growth-partner`;
+    const gateway = await startMockHermes({ [profile]: { key: KEY, ...(feature === "false" ? { runToolScopeNoTools: false } : {}) } });
+    try {
+      await connectHermesProfile({ agentId: fresh.runtimeAgentId, baseUrl: gateway.url, profile, apiKey: KEY, agencyUserId: admin.id });
+      const check = () => runHealthCheck(fresh.runtimeAgentId, { userId: admin.id, kind: "agency" }, { skipSetupSync: true });
+      const rejected = await check();
+      expect(rejected).toMatchObject({ ok: false, status: "error", detail: expect.stringMatching(/Growth Partner chat requires.*disable all tools/i) });
+      expect(await getGrowthPartnerConversationPage(fresh.ownerCtx)).toBeNull();
+      const recorded = await database.withSystem((db) => db.query(
+        "select last_health_ok, last_health_detail, tool_inventory_digest from agent_instances where id = $1 and org_id = $2", [fresh.runtimeAgentId, fresh.org.id],
+      ));
+      expect(recorded.rows[0]).toMatchObject({ last_health_ok: false, last_health_detail: rejected.detail, tool_inventory_digest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      gateway.setRunToolScopeNoTools(profile, true);
+      expect(await check()).toMatchObject({ ok: true, status: "online", detail: expect.stringContaining("tool-free Partner replies supported") });
+      expect((await getGrowthPartnerConversationPage(fresh.ownerCtx))?.conversation.sendBlocker).toBeNull();
+      expect(gateway.requests.every((request) => request.method === "GET")).toBe(true);
+      expect(gateway.runs.size).toBe(0);
+    } finally {
+      await gateway.close();
+    }
+  });
+});
 
 describe("Partner holds and saved history", () => {
   afterEach(async () => { await setHold(); });

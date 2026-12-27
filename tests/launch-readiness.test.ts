@@ -76,6 +76,22 @@ describe("the overall state", () => {
     expect(result.blocking.map((item) => item.key)).toContain("growth_partner.runtime");
   });
 
+  it.each([[null, "action_required"], ["failed", "action_required"], ["requested", "in_progress"]] as const)(
+    "explains the approved version mismatch with a %s setup job", (provisioning, state) => {
+      const result = deriveLaunchReadiness(ready({
+        employees: [], verification: [],
+        growthPartner: {
+          status: "provisioning", runtimeBound: true, enabled: true, runtimeStatus: "provisioning",
+          profileConnected: true, runtimeReady: false, syncPending: true, healthFailed: false,
+          brainActive: true, latestBrainVersion: 1, conversationReady: true, provisioning,
+        },
+      }));
+      expect(itemOf(result, "growth_partner.runtime")).toMatchObject({ state, owner: "iacquire", detail: expect.stringMatching(/latest approved settings/) });
+      expect(itemOf(result, "growth_partner.conversation").detail).toContain("review the shared conversation");
+      expect(result.percent).toBeLessThan(100);
+    },
+  );
+
   it("judges the unified partner instead of inventing six missing employee profiles", () => {
     const r = deriveLaunchReadiness(ready({
       employees: [],

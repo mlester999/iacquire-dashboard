@@ -17,6 +17,7 @@
  *
  * A Hermes runtime profile passes this audit only when:
  *   - the gateway authenticates and returns the Hermes capabilities contract;
+ *   - a client Growth Partner can run with all tools disabled per reply;
  *   - the intended profile identity is present in GET /v1/models;
  *   - no restricted or unreviewed tool is enabled;
  *   - verifyToolInventory accepts the live catalog: challenge echoed, explicit allowlist, exactly the five reviewed
@@ -25,7 +26,7 @@
  * not combine those values with runtime verification into a single readiness badge.
  */
 import { pathToFileURL } from "node:url";
-import { AGENT_ROLE_KEYS } from "../src/lib/agents";
+import { AGENT_ROLE_KEYS, AI_GROWTH_PARTNER_ROLE_KEY } from "../src/lib/agents";
 import { withSystem } from "../src/server/db/index";
 import { loadConnection } from "../src/server/workforce/service";
 import { PORTAL_SAFE_TOOLSETS, unauthorizedToolsets } from "../src/server/workforce/tool-policies";
@@ -34,6 +35,7 @@ import {
   getProfileModels,
   getToolsets,
   restrictedToolsIn,
+  supportsNoToolRuns,
   type HermesConnection,
 } from "../src/server/integrations/hermes/client";
 import { ToolInventoryError, verifyToolInventory } from "../src/server/integrations/hermes/inventory";
@@ -57,6 +59,8 @@ export interface HermesRuntimeAuditChecks {
   authenticated: boolean;
   capabilitiesContractVerified: boolean;
   supportsRuns: boolean;
+  requiresNoToolRuns?: boolean;
+  supportsNoToolRuns?: boolean;
   identityVerified: boolean;
   restrictedCount: number | null;
   unauthorizedToolsets: string[] | null;
@@ -68,6 +72,7 @@ export function hermesRuntimeProfileVerified(checks: HermesRuntimeAuditChecks): 
   return checks.authenticated
     && checks.capabilitiesContractVerified
     && checks.supportsRuns
+    && (!checks.requiresNoToolRuns || checks.supportsNoToolRuns === true)
     && checks.identityVerified
     && checks.restrictedCount === 0
     && checks.unauthorizedToolsets !== null
@@ -94,6 +99,7 @@ export async function auditInventory(conn: HermesConnection): Promise<InventoryA
 }
 
 async function auditProfile(conn: HermesConnection, label: Record<string, unknown>) {
+  const requiresNoToolRuns = conn.orgKind === "client" && conn.roleKey === AI_GROWTH_PARTNER_ROLE_KEY;
   const result: Record<string, unknown> = {
     ...label,
     hasCloudflareAccess: Boolean(conn.accessClientId && conn.accessClientSecret),
@@ -105,6 +111,7 @@ async function auditProfile(conn: HermesConnection, label: Record<string, unknow
       contract: caps.contract,
       authenticated: caps.authenticated,
       supportsRuns: caps.supportsRuns,
+      supportsNoToolRuns: supportsNoToolRuns(caps),
       supportsEvents: caps.supportsEvents,
       supportsStatus: caps.supportsStatus,
       supportsStop: caps.supportsStop,
@@ -154,6 +161,8 @@ async function auditProfile(conn: HermesConnection, label: Record<string, unknow
     authenticated: caps.authenticated === true,
     capabilitiesContractVerified: caps.contract === "hermes.api_server.capabilities",
     supportsRuns: caps.supportsRuns === true,
+    requiresNoToolRuns,
+    supportsNoToolRuns: caps.supportsNoToolRuns === true,
     identityVerified: result.identityVerified === true,
     restrictedCount,
     unauthorizedToolsets: unauthorized,
@@ -163,6 +172,7 @@ async function auditProfile(conn: HermesConnection, label: Record<string, unknow
     caps.contract !== "hermes.api_server.capabilities" ? "Gateway did not verify the Hermes API capabilities contract."
       : caps.authenticated !== true ? "Gateway did not authenticate."
       : caps.supportsRuns !== true ? "Gateway does not advertise run submission."
+      : requiresNoToolRuns && caps.supportsNoToolRuns !== true ? "Growth Partner chat requires run_tool_scope_no_tools to be true on the authenticated gateway."
       : result.identityVerified !== true ? "The intended profile identity was not verified."
         : restrictedCount === null ? "GET /v1/toolsets failed, so tool exposure is unknown."
           : unauthorized === null ? "GET /v1/toolsets failed, so tool exposure is unknown."

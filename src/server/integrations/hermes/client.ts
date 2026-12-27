@@ -565,10 +565,12 @@ export class AgentRunNotReadyError extends HermesError {
   }
 }
 
-/**
- * Verify the gateway can suppress every Hermes tool for one research run. Call before collecting
- * approved external sources, then startRun checks again immediately before submission.
- */
+/** Health checks and dispatch must require the same explicit guarantee. */
+export function supportsNoToolRuns(capabilities: HermesCapabilities): boolean {
+  return capabilities.authenticated && capabilities.supportsRuns && capabilities.features.run_tool_scope_no_tools === true;
+}
+
+/** Research checks before collecting sources. Every isolated run checks again at dispatch. */
 export async function assertNoToolRunScopeAvailable(conn: HermesConnection): Promise<void> {
   let capabilities: HermesCapabilities;
   try {
@@ -579,7 +581,7 @@ export async function assertNoToolRunScopeAvailable(conn: HermesConnection): Pro
       "Research is blocked because this Hermes gateway's no-tools capability could not be verified. No discovery request was started.",
     );
   }
-  if (!capabilities.authenticated || !capabilities.supportsRuns || capabilities.features.run_tool_scope_no_tools !== true) {
+  if (!supportsNoToolRuns(capabilities)) {
     throw new AgentRunNotReadyError(
       "tool_scope_unavailable",
       "Research is blocked because this Hermes gateway cannot guarantee a no-tools run. No discovery request was started.",

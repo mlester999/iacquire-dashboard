@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe("permanent Growth Partner conversation UI", () => {
-  it("permits a draft and rechecks the connection without submitting anything", async () => {
+  it.each(["setup", "sync"] as const)("permits a draft and rechecks the connection during %s without submitting anything", async (sendBlocker) => {
     const conversation = { id: scope.conversationId, title: "AI Growth Partner", createdAt: "2026-11-07T00:00:00.000Z", lastMessageAt: null };
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -38,13 +38,14 @@ describe("permanent Growth Partner conversation UI", () => {
       ok: true, data: { conversation: { ...conversation, sendBlocker: null }, messages: [], hasMore: false, nextCursor: null },
     });
     render(<PermanentGrowthPartnerConversation {...viewer} initial={{
-      conversation: { ...conversation, sendBlocker: "setup" }, messages: [], hasMore: false,
+      conversation: { ...conversation, sendBlocker }, messages: [], hasMore: false,
     }} timeZone="UTC" nowIso="2026-11-07T01:00:00.000Z" />);
     const input = screen.getByLabelText("Message the AI Growth Partner") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "Prepare a follow-up" } });
     fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.submit(input.form!);
     expect(screen.getByText("Draft only.")).toBeTruthy();
+    if (sendBlocker === "sync") expect(screen.getByText(/needs the latest approved settings/i)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(screen.queryByText("Draft only.")).toBeNull());

@@ -26,7 +26,7 @@ export function LogoMark({ className, title = "iAcquire", eager }: { className?:
 export function Logo({ className, compact, tone = "auto" }: { className?: string; compact?: boolean; tone?: "auto" | "inverse" }) {
   const wordmark = (
     <>
-      <LogoMark className="size-8" title="" />
+      <LogoMark className="size-8" title="" eager={tone === "inverse"} />
       <span className="logo-word text-[17px] font-semibold leading-none tracking-tight">
         i<span className="logo-accent">AcquireOS</span>
       </span>
@@ -36,7 +36,7 @@ export function Logo({ className, compact, tone = "auto" }: { className?: string
   return (
     <span data-tone={tone} className={cn("logo inline-flex items-center gap-2.5", className)}>
       {compact ? (
-        <LogoMark className="size-8" title="iAcquireOS" />
+        <LogoMark className="size-8" title="iAcquireOS" eager />
       ) : tone === "inverse" ? wordmark : (
         <>
           <span className="inline-flex h-11 w-[150px] shrink-0 items-center justify-center overflow-hidden dark:hidden">

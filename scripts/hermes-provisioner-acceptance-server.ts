@@ -63,6 +63,7 @@ type RouteHandler = (request: Request) => Promise<Response>;
 type Tenant = {
   orgId: string;
   name: string;
+  slug: string;
   ownerId: string;
   ownerEmail: string;
 };
@@ -302,8 +303,8 @@ async function seed(body: unknown) {
     return requestedJobs;
   });
   state.tenants = [
-    { orgId: tenantOne.org.id, name: tenantOne.org.name, ownerId: tenantOne.owner.id, ownerEmail: tenantOne.owner.email },
-    { orgId: tenantTwo.org.id, name: tenantTwo.org.name, ownerId: tenantTwo.owner.id, ownerEmail: tenantTwo.owner.email },
+    { orgId: tenantOne.org.id, name: tenantOne.org.name, slug: tenantOne.org.slug, ownerId: tenantOne.owner.id, ownerEmail: tenantOne.owner.email },
+    { orgId: tenantTwo.org.id, name: tenantTwo.org.name, slug: tenantTwo.org.slug, ownerId: tenantTwo.owner.id, ownerEmail: tenantTwo.owner.email },
   ];
   state.reviewerId = reviewer.id;
   return { createdTenants: 2, profilesPerTenant: 1, requestedProvisionJobs: requestedJobs.rows[0].count, heldReviewsApproved };
@@ -425,6 +426,27 @@ async function createSync() {
   state.syncVersionId = update.versionId;
   state.syncAgentId = agent.id;
   return { accepted: true, syncQueued: true, configVersion: update.version };
+}
+
+// A single check after the approved sync. The server seeds both owners and the
+// loopback gateway. Never accept prompts, identities or endpoints from a caller.
+let chatAttempted = false;
+async function checkFirstReplies() {
+  const ready = await readStatus();
+  if (chatAttempted || ready.onlineEmployees !== 2 || ready.syncSucceeded !== 1 || ready.profileVersionsMatch !== 2) {
+    return { checked: 0, verified: 0, phase: "not_ready" };
+  }
+  chatAttempted = true;
+  const { verifySyntheticPortalReply } = await import("./hermes-portal-chat-acceptance");
+  let verified = 0;
+  for (const [index, tenant] of state.tenants.entries()) {
+    const ctx = fixtureModule.ctxFor({ id: tenant.ownerId, email: tenant.ownerEmail },
+      { id: tenant.orgId, name: tenant.name, slug: tenant.slug }, "owner");
+    const phase = await verifySyntheticPortalReply(ctx, index === 0 ? "roofing" : "plumbing").catch(() => "request_failed");
+    if (phase !== "verified") return { checked: index + 1, verified, phase };
+    verified++;
+  }
+  return { checked: state.tenants.length, verified, phase: "verified" };
 }
 
 async function runtimeEvidence() {
@@ -557,6 +579,7 @@ const server = createServer({ cert, key }, async (req, res) => {
       }
       if (path === "/__acceptance/health-check") return json(res, 200, await runHealthChecks());
       if (path === "/__acceptance/sync") return json(res, 200, await createSync());
+      if (path === "/__acceptance/first-chat") return json(res, 200, await checkFirstReplies());
 
       if (path === "/api/internal/hermes-provisioner/claim") {
         // Freeze the diagnostic snapshot after the first failure. Let any already leased

@@ -10,7 +10,8 @@ import { createResearchRequest, listResearchRequests } from "@/server/leads/serv
 import { cancelWorkJob, getWorkJobView, retryWorkJobForUser } from "@/server/workforce/jobs";
 import { runWorkJob } from "@/server/workforce/work-runner";
 import { automationGate } from "@/server/automation/gate";
-import { ensureAgentInstances, getAgentByRole, getGrowthPartnerAvailability, integrationRuntimeSummary, listAgents } from "@/server/workforce/service";
+import { defaultSettings } from "@/server/workforce/compiler";
+import { createConfigVersion, ensureAgentInstances, getAgentByRole, getGrowthPartnerAvailability, integrationRuntimeSummary, listAgents } from "@/server/workforce/service";
 import { createGrowthPartnerOnlyTenant, createLegacySixRoleTenant, type GrowthPartnerOnlyTenant } from "./support/growth-partner-tenant";
 
 const { kick, requireContext } = vi.hoisted(() => ({ kick: vi.fn(), requireContext: vi.fn() }));
@@ -223,6 +224,47 @@ describe("Partner availability on Leads and Appointments", () => {
     expect(await integrationRuntimeSummary(tenant.ownerCtx)).toMatchObject({ value: "Needs attention" });
   });
 
+  it("distinguishes a first connection from an approved change awaiting profile sync", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    const ctx = tenant.ownerCtx;
+    const blocker = async () => (await getGrowthPartnerConversationPage(ctx))?.conversation.sendBlocker;
+    const setup = async () => (await loadLaunchFactsForOrg(tenant.org.id))?.growthPartner;
+    await recordHealthyRuntime(tenant);
+    const setRuntime = (status: string, health: boolean | null) => withSystem((db) => db.query(
+      "update agent_instances set status = $2, last_health_ok = $3 where id = $1", [tenant.runtimeAgentId, status, health],
+    ));
+    await setRuntime("provisioning", null);
+    expect(await blocker()).toBe("setup");
+    expect(await setup()).toMatchObject({ runtimeReady: false, syncPending: false });
+    expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "provisioning", runtimeCheck: "unverified" });
+
+    // A manual connection records its version. Approval moves it back to
+    // provisioning with no automatic worker to pick up the new configuration.
+    await setRuntime("online", true);
+    await withSystem(async (db) => {
+      await db.query("update agent_instances set hermes_profile_config_version_id = active_config_version_id where id = $1", [tenant.runtimeAgentId]);
+      const settings = defaultSettings("growth_partner");
+      const result = await createConfigVersion(db, {
+        orgId: tenant.org.id, agentId: tenant.runtimeAgentId, source: "client_edit", userId: tenant.owner.id, apply: true,
+        settings: { ...settings, tone: settings.tone === "professional" ? "friendly" : "professional" },
+      });
+      expect(result.status).toBe("applied");
+    });
+    expect(await getGrowthPartnerControlState(ctx)).toMatchObject({
+      runtimeStatus: "provisioning", runtimeHealthOk: null, runtimeCheck: "sync_pending", behaviorProfile: { runtimeSyncStatus: "pending" },
+    });
+    expect(await blocker()).toBe("sync");
+    expect(await setup()).toMatchObject({ runtimeReady: false, syncPending: true });
+    await setRuntime("setup_required", false);
+    expect(await blocker()).toBe("sync");
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [tenant.org.id]));
+    expect(await blocker()).toBe("partner_paused");
+    await withSystem((db) => db.query("update ai_growth_partners set status = 'configured' where org_id = $1", [tenant.org.id]));
+    await setRuntime("disabled", null);
+    expect(await blocker()).toBe("setup");
+    expect(await setup()).toMatchObject({ runtimeReady: false, syncPending: false });
+  });
+
   it("keeps Setup, Integrations and the Control Center aligned while a new profile is syncing", async () => {
     const tenant = await createGrowthPartnerOnlyTenant();
     await recordHealthyRuntime(tenant);
@@ -240,12 +282,14 @@ describe("Partner availability on Leads and Appointments", () => {
         [tenant.runtimeAgentId, next.rows[0].id]);
     });
     expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "setup_required", runtimeCheck: "sync_pending" });
+    expect((await getGrowthPartnerConversationPage(ctx))?.conversation.sendBlocker).toBe("sync");
     expect(await integrationRuntimeSummary(ctx)).toMatchObject({ value: "Needs attention" });
     expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(false);
     expect(await setup()).toBe(false);
     await withSystem((db) => db.query("update agent_instances set hermes_profile_config_version_id = active_config_version_id where id = $1", [tenant.runtimeAgentId]));
     expect(await setup()).toBe(true);
     expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "configured", runtimeCheck: "verified" });
+    expect((await getGrowthPartnerConversationPage(ctx))?.conversation.sendBlocker).toBeNull();
   });
 
   it("does not treat an absent conversation or a missing active Business Brain as ready", async () => {

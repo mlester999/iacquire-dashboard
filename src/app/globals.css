@@ -858,6 +858,15 @@ body[data-aqi-tutorial='on'] [data-aqi-target] {
   body[data-aqi-composer="true"] [data-aqi-launcher] {
     bottom: calc(max(14px, env(safe-area-inset-bottom)) + 150px) !important;
   }
+
+  /* Leave the whole field tappable above a phone keyboard. Tabbing to the
+     launcher or leaving the field restores it. A guided tour keeps its target. */
+  body:not([data-aqi-tutorial="on"]):has(
+    main :is(textarea, input:not([type="checkbox"], [type="radio"], [type="file"], [type="button"], [type="submit"]), [contenteditable="true"]):focus
+  ) [data-aqi-launcher] {
+    opacity: 0 !important;
+    pointer-events: none;
+  }
 }
 
 

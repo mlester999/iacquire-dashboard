@@ -26,6 +26,7 @@ const inIndustry =
   (a: Answers) =>
     keys.includes(industryOf(a));
 export const wantsAppointments = (a: Answers) => a["b.appointments"] === true;
+const wantsCustomGoal = (a: Answers) => Array.isArray(a["b.goals"]) && (a["b.goals"] as string[]).includes("other");
 export const channelsOf = (a: Answers): string[] => (Array.isArray(a["c.channels"]) ? (a["c.channels"] as string[]) : []);
 /** An appointment type listed as a video appointment: only then is the question about the video tool asked. */
 export const offersVideoAppointments = (a: Answers) => Array.isArray(a["d.appt_types"]) && (a["d.appt_types"] as Array<Record<string, string>>).some((r) => r?.mode === "video");
@@ -127,8 +128,8 @@ export const QUESTIONS: QuestionDef[] = [
     kind: { type: "multi", options: BUSINESS_GOALS.map((g) => ({ value: g.id, label: g.label })), max: 9 }, reviewLabel: "Main goals",
   },
   {
-    id: "b.goal_other", section: "B", title: "What other goal do you have in mind?",
-    help: "A short description is enough.", show: (a) => Array.isArray(a["b.goals"]) && (a["b.goals"] as string[]).includes("other"),
+    id: "b.goal_other", section: "B", show: wantsCustomGoal, requiredWhen: wantsCustomGoal, title: "What other goal do you have in mind?",
+    help: "Describe the outcome you want your AI Growth Partner to prioritize.",
     kind: { type: "text", max: 300 }, reviewLabel: "Other goal",
   },
   {

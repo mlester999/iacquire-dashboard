@@ -6,6 +6,7 @@ import { PAYMENT_REQUIRED_SENTENCE } from "@/lib/billing-clearance";
 import type { AgentInstanceRow } from "@/server/workforce/service";
 import type { GrowthPartnerControlState } from "@/server/ai-growth-partner/service";
 import { growthPartnerPrimaryAction } from "@/lib/ai-growth-partner-navigation";
+import { runtimeConnectionInfo } from "@/lib/growth-partner-connection";
 import { partnerLaunchStatus } from "./partner-launch";
 
 export interface EmployeeProvisioningState {
@@ -70,13 +71,15 @@ export function OnboardedBanner({ nativeCrm, crmGuide, agents = [], provisioning
   if (growthPartner) {
     const { ready, verified } = partnerLaunchStatus(growthPartner, readiness, paymentCleared);
     const paused = growthPartner.status === "paused";
+    const { syncPending } = runtimeConnectionInfo(growthPartner);
+    const connectionLabel = paused ? "Paused" : syncPending ? "Sync pending" : verified ? "Checks passed" : growthPartner.runtimeAgentInstanceId ? "Verification needed" : "Not linked yet";
     const primaryAction = growthPartnerPrimaryAction(ready ? growthPartner : { conversationId: null });
     return (
       <section role="status" aria-label="AI Growth Partner setup" className="mx-auto mb-6 max-w-6xl overflow-hidden rounded-[26px] border border-line bg-surface p-5 shadow-sm sm:p-7">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <p className="text-[12px] font-semibold uppercase tracking-[.16em] text-primary">Company information saved</p>
-            <h2 className="mt-1 text-[23px] font-semibold tracking-tight text-ink">{ready ? "Start a conversation with your AI Growth Partner" : paused ? "Your AI Growth Partner is paused" : "Your AI Growth Partner is being prepared"}</h2>
+            <h2 className="mt-1 text-[23px] font-semibold tracking-tight text-ink">{ready ? "Start a conversation with your AI Growth Partner" : paused ? "Your AI Growth Partner is paused" : syncPending ? "Your Partner needs the updated settings" : "Your AI Growth Partner is being prepared"}</h2>
             <p className="mt-1 max-w-2xl text-[14px] leading-relaxed text-muted">{ready
               ? "Try asking what your Partner knows about your business. Check the answer against the details you supplied."
               : "Your company answers are saved. Review the remaining checks before asking your Partner to start work."}</p>
@@ -85,7 +88,7 @@ export function OnboardedBanner({ nativeCrm, crmGuide, agents = [], provisioning
         </div>
         <div className="mt-5 grid gap-3 sm:grid-cols-3">
           <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Business Brain</p><p className="mt-1 text-[14px] font-semibold text-ink">{growthPartner.currentVersion ? `Active version ${growthPartner.currentVersion}` : growthPartner.draftVersion ? `Draft version ${growthPartner.draftVersion}` : "Preparation needed"}</p></div>
-          <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Partner connection</p><p className="mt-1 text-[14px] font-semibold text-ink">{paused ? "Paused" : verified ? "Checks passed" : growthPartner.runtimeAgentInstanceId ? "Verification needed" : "Not linked yet"}</p></div>
+          <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Partner connection</p><p className="mt-1 text-[14px] font-semibold text-ink">{connectionLabel}</p></div>
           <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Permanent conversation</p><p className="mt-1 text-[14px] font-semibold text-ink">{ready ? "Ready" : growthPartner.conversationId ? "History available" : "Waiting for setup"}</p></div>
         </div>
         <p className="mt-4 text-[12px] leading-relaxed text-muted">{nativeCrm ? "The iAcquire team applies your industry Blueprint to your CRM." : "The iAcquire team links your CRM."} Calendar availability and customer messaging each require their own verified connections and approvals.

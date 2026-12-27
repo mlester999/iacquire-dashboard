@@ -133,6 +133,10 @@ describe("Growth Partner Control Center states", () => {
     ["failed health", { runtimeStatus: "error", runtimeHealthOk: true }, "Needs attention"],
     ["negative health", { runtimeStatus: "online", runtimeHealthOk: false }, "Needs attention"],
     ["in setup", { runtimeStatus: "provisioning", runtimeHealthOk: null }, "Setting up"],
+    ["approved edit waiting for sync", { status: "provisioning", runtimeStatus: "provisioning", runtimeHealthOk: null, runtimeCheck: "sync_pending" }, "Sync pending"],
+    ["old version rejected at check", { status: "setup_required", runtimeStatus: "setup_required", runtimeHealthOk: false, runtimeCheck: "sync_pending" }, "Sync pending"],
+    ["held during sync", { status: "paused", runtimeStatus: "provisioning", runtimeCheck: "sync_pending" }, "Paused"],
+    ["disabled during sync", { runtimeEnabled: false, runtimeStatus: "provisioning", runtimeCheck: "sync_pending" }, "Paused"],
     ["healthy runtime", { runtimeStatus: "online", runtimeHealthOk: true }, "Online"],
     ["revoked credential after a health pass", { status: "setup_required", runtimeCheck: "unverified" }, "Setup check needed"],
     ["previous configuration still active", { status: "setup_required", runtimeCheck: "sync_pending" }, "Sync pending"],
@@ -144,6 +148,17 @@ describe("Growth Partner Control Center states", () => {
     render(<GrowthPartnerControlCenter {...props({ state: partnerState(stateOverrides) })} />);
     const connection = screen.getByRole("group", { name: "Partner connection" });
     expect(within(connection).getByText(expected)).toBeTruthy();
+  });
+
+  it("offers saved history and a support path during a sync without assuming automatic delivery", () => {
+    render(<GrowthPartnerControlCenter {...props({
+      state: partnerState({ status: "provisioning", currentVersion: 1, currentBusinessBrain: brain, runtimeStatus: "provisioning", runtimeHealthOk: null, runtimeCheck: "sync_pending" }),
+      canOpenSetup: true,
+    })} />);
+    expect(screen.getByText(/read past messages and draft questions/i)).toBeTruthy();
+    expect(screen.getByText(/ask iAcquire support to check the profile/i)).toBeTruthy();
+    expect(screen.queryByText("Setting up")).toBeNull();
+    expect(screen.getByRole("link", { name: "Check setup" }).getAttribute("href")).toBe("/setup");
   });
 
   it("uses the canonical Control Center names and the real memory and goals panels", () => {

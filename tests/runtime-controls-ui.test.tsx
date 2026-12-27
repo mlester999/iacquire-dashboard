@@ -59,7 +59,7 @@ vi.mock("@/components/ui/primitives", async () => {
 const ORG = "11111111-1111-4111-8111-111111111111";
 const data = (over: Partial<RuntimeControlsData> = {}): RuntimeControlsData => ({
   orgId: ORG,
-  flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true, signingConfigured: true },
+  flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true },
   tiers: { tools: false, proposals: false },
   profiles: [
     { id: "a1", name: "AI Growth Partner", enabled: true, hasProfile: true },
@@ -100,11 +100,11 @@ describe("who sees the controls", () => {
 describe("a control behind a switch that is off", () => {
   it("distinguishes workspace access from deployment configuration without promising a connected worker", () => {
     const fixture = data({ tiers: { tools: true, proposals: true } });
-    const view = render(<RuntimeControls data={{ ...fixture, flags: { ...fixture.flags, workerConfigured: false, signingConfigured: false } }} />);
+    const view = render(<RuntimeControls data={{ ...fixture, flags: { ...fixture.flags, workerConfigured: false } }} />);
     const section = screen.getByRole("region", { name: "Runtime configuration" });
     expect(within(section).getByText("Worker setup incomplete")).toBeTruthy();
-    expect(within(section).getByText("Signing setup incomplete")).toBeTruthy();
-    expect(within(section).getByText("Requires business tools")).toBeTruthy();
+    expect(within(section).getAllByText("Configured")).toHaveLength(2);
+    expect(within(section).queryByText(/Signing setup/)).toBeNull();
     expect(screen.getByRole("button", { name: "Synchronize: The whole client runtime" })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByRole("button", { name: "Retry setup: AI Growth Partner" }));
     expect(screen.getByRole("dialog").textContent).toContain("cannot process the new request");
@@ -112,6 +112,44 @@ describe("a control behind a switch that is off", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getAllByText("Configured")).toHaveLength(3);
     expect(mocks.requeue).not.toHaveBeenCalled();
+  });
+
+  it("blocks new proposals when only reads are deployed, leaving turn-off and emergency controls available", () => {
+    const fixture = data({ tiers: { tools: true, proposals: false } });
+    const view = render(<RuntimeControls data={{ ...fixture, flags: { ...fixture.flags, clientProposals: false } }} />);
+    const proposals = screen.getByRole("button", { name: "Turn on: Change proposals" });
+    expect(proposals).toHaveProperty("disabled", true);
+    expect(within(screen.getByRole("region", { name: "Business tools" })).getByText(SWITCHED_OFF_REASON)).toBeTruthy();
+    fireEvent.click(proposals);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.tiers).not.toHaveBeenCalled();
+    view.rerender(<RuntimeControls data={{ ...fixture, flags: { ...fixture.flags, clientTools: false, clientProposals: false }, tiers: { tools: true, proposals: true } }} />);
+    for (const name of ["Turn off: Business tools (reads)", "Turn off: Change proposals", "End access: All business-tool access"]) {
+      expect(screen.getByRole("button", { name })).toHaveProperty("disabled", false);
+    }
+  });
+
+  it("distinguishes saving proposal permission for later from taking a profile offline", () => {
+    render(<RuntimeControls data={data()} />);
+    expect(within(screen.getByRole("region", { name: "Runtime configuration" })).getByText("Requires business tools")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Turn on: Change proposals" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("profiles stay unchanged");
+    expect(dialog.textContent).not.toMatch(/restarted in an approved window/);
+  });
+
+  it("warns when turning on reads also activates saved proposal permission, only if proposals are deployed", () => {
+    const fixture = data({ tiers: { tools: false, proposals: true } });
+    const view = render(<RuntimeControls data={fixture} />);
+    const openReads = () => fireEvent.click(screen.getByRole("button", { name: "Turn on: Business tools (reads)" }));
+    openReads();
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("also activates the saved permission to propose changes");
+    expect(dialog.textContent).toContain("A person must approve each proposal");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    view.rerender(<RuntimeControls data={{ ...fixture, flags: { ...fixture.flags, clientProposals: false } }} />);
+    openReads();
+    expect(screen.getByRole("dialog").textContent).not.toContain("also activates");
   });
 
   it("does not confirm a stale change after the tier has already switched", () => {
@@ -126,7 +164,7 @@ describe("a control behind a switch that is off", () => {
   });
 
   it("is disabled with the reason beside it and cannot be pressed", () => {
-    render(<RuntimeControls data={data({ flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false, signingConfigured: false } })} />);
+    render(<RuntimeControls data={data({ flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false } })} />);
     for (const name of ["Contain: AI Growth Partner", "Contain: Previous profile · Lead Hunter", "Synchronize: The whole client runtime", "Turn on: Business tools (reads)", "Turn on: Change proposals"]) {
       const button = screen.getByRole("button", { name }) as HTMLButtonElement;
       expect(button.disabled, name).toBe(true);
@@ -138,7 +176,7 @@ describe("a control behind a switch that is off", () => {
   });
 
   it("leaves the controls that do not depend on a switch usable", () => {
-    render(<RuntimeControls data={data({ flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false, signingConfigured: false } })} />);
+    render(<RuntimeControls data={data({ flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false } })} />);
     expect((screen.getByRole("button", { name: "End access: All business-tool access" }) as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByRole("button", { name: "Retry setup: AI Growth Partner" }) as HTMLButtonElement).disabled).toBe(false);
   });

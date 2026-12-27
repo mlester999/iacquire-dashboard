@@ -33,8 +33,16 @@ export function runtimeReadySql(alias = "a", opts: { credentialRevocation?: bool
  and ${a}.tool_inventory_verified_at is not null and ${a}.tool_inventory_expires_at is not null and ${credential}, false)`;
 }
 
-/** Match the Partner run gate. A managed profile with a different version is still syncing.
- * Manually connected profiles have no recorded managed version. Check authorization separately. */
+/** A known version mismatch on a linked profile. This can require manual help.
+ * A first connection or an unversioned legacy profile has no two versions to compare. */
+export function partnerProfileSyncPendingSql(alias = "a"): string {
+  if (!SAFE_ALIAS.test(alias)) throw new Error(`Not a table alias: ${alias}`);
+  return `coalesce(${alias}.enabled and ${alias}.status <> 'disabled' and ${alias}.credential_id is not null
+    and ${alias}.hermes_profile is not null and ${alias}.hermes_profile_config_version_id <> ${alias}.active_config_version_id, false)`;
+}
+
+/** Match the Partner run gate. A tracked profile must use the active version.
+ * Legacy connections can lack a recorded version. Check authorization separately. */
 export function partnerRuntimeReadySql(alias = "a", opts: { credentialRevocation?: boolean } = {}): string {
   const ready = runtimeReadySql(alias, opts);
   return `coalesce(${ready} and ${alias}.mode <> 'paused' and ${alias}.last_health_check_at is not null

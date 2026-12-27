@@ -350,7 +350,7 @@ describe("the Super Admin's switch", () => {
 
   it("turns the tier on for a client workspace, audits it, and synchronizes the employees once; the same call again changes nothing", async () => {
     const w = await world();
-    flags(true);
+    flags(true, true);
     const user = await admin();
     const on = await setClientBusinessTools(user, { orgId: w.org.id, tools: true });
     expect(on.changed).toBe(true);
@@ -370,9 +370,28 @@ describe("the Super Admin's switch", () => {
     expect(await syncJobs(w.org.id)).toHaveLength(2);
   });
 
-  it("does not take employees offline for a proposals switch that changes nothing while the tools are off", async () => {
+  it("keeps online profiles untouched when reads are deployed without proposals, even for a combined request", async () => {
     const w = await world();
     flags(true);
+    const user = await admin();
+    const initial = await footprint(w.org.id);
+    await expect(setClientBusinessTools(user, { orgId: w.org.id, tools: true, proposals: true })).rejects.toMatchObject({ code: "conflict" });
+    expect(await footprint(w.org.id)).toEqual(initial);
+    await setSwitch(w.org.id, CLIENT_BUSINESS_TOOLS_FEATURE, true);
+    const before = await footprint(w.org.id);
+    const online = await employee(w.agents.lead_hunter);
+    expect(online).toMatchObject({ status: "online", last_health_ok: true });
+    await expect(setClientBusinessTools(user, { orgId: w.org.id, proposals: true })).rejects.toMatchObject({ code: "conflict" });
+    expect(await footprint(w.org.id)).toEqual(before);
+    await setSwitch(w.org.id, CLIENT_BUSINESS_PROPOSALS_FEATURE, true);
+    expect(await setClientBusinessTools(user, { orgId: w.org.id, proposals: false })).toEqual({ changed: true, sync: null });
+    expect(await syncJobs(w.org.id)).toEqual([]);
+    expect(await employee(w.agents.lead_hunter)).toEqual(online);
+  });
+
+  it("does not take employees offline for a proposals switch that changes nothing while the tools are off", async () => {
+    const w = await world();
+    flags(true, true);
     const user = await admin();
     const statusBefore = await q<{ id: string; status: string; last_health_ok: boolean | null }>("select id, status, last_health_ok from agent_instances where org_id = $1 order by id", [w.org.id]);
     const result = await setClientBusinessTools(user, { orgId: w.org.id, proposals: true });

@@ -543,8 +543,8 @@ export async function requestBusinessToolSync(db: Queryable, orgId: string, agen
 /**
  * A Super Admin switches a client workspace's business tools (reads) and/or its change proposals on or off, and the employees' profiles are synchronized to match. The switches and the
  * synchronization request are one transaction, so a failed request leaves the switch where it was and the same call can simply be made again. A synchronization is asked for when the
- * tools switch changed, or when the proposals switch changed while the tools are really on (with the tools off the proposals switch changes nothing in any profile, so nobody is taken
- * offline for it). Never for an agency or a demo workspace, and then nothing is written.
+ * tools switch changed, or when the proposals switch changed while proposals are deployed and workspace reads are on. An admin can stage proposals before enabling workspace reads
+ * and can remove either permission after the deployment switch is off. Never for an agency or a demo workspace.
  */
 export async function setClientBusinessTools(user: SessionUser, input: { orgId: string; tools?: boolean; proposals?: boolean; reason?: string }): Promise<{ changed: boolean; sync: BusinessToolSyncResult | null }> {
   if (user.platformRole !== "agency_super_admin") throw new AppError("forbidden", "Only a Super Admin can switch a workspace's business tools.");
@@ -555,9 +555,17 @@ export async function setClientBusinessTools(user: SessionUser, input: { orgId: 
       const { rows } = await db.query<{ kind: string; is_demo: boolean }>("select kind,is_demo from organizations where id=$1", [input.orgId]);
       if (!rows[0]) throw new AppError("not_found", "Workspace not found.");
       if (rows[0].kind !== "client" || rows[0].is_demo) throw new AppError("conflict", "Business tools are switched on only for a real client workspace, never an agency's or a demo.");
+      // Check both requested activations before changing either switch, including direct calls and stale confirmation dialogs.
+      const config = env();
+      if ((input.tools === true || input.proposals === true) && !config.HERMES_CLIENT_BUSINESS_MCP_ENABLED) {
+        throw new AppError("conflict", "Business tools are turned off in this deployment. No workspace settings changed.");
+      }
+      if (input.proposals === true && !config.HERMES_CLIENT_BUSINESS_MCP_PROPOSALS_ENABLED) {
+        throw new AppError("conflict", "Change proposals are turned off in this deployment. No workspace settings changed.");
+      }
       const toolsChanged = input.tools !== undefined && (await setOrgFeatureIn(db, user, { orgId: input.orgId, feature: CLIENT_BUSINESS_TOOLS_FEATURE, enabled: input.tools, reason: input.reason })).changed;
       const proposalsChanged = input.proposals !== undefined && (await setOrgFeatureIn(db, user, { orgId: input.orgId, feature: CLIENT_BUSINESS_PROPOSALS_FEATURE, enabled: input.proposals, reason: input.reason })).changed;
-      const needsSync = toolsChanged || (proposalsChanged && (await clientBusinessToolsOn(input.orgId, db)));
+      const needsSync = toolsChanged || (proposalsChanged && config.HERMES_CLIENT_BUSINESS_MCP_PROPOSALS_ENABLED && (await clientBusinessToolsOn(input.orgId, db)));
       const sync = needsSync ? await requestBusinessToolSync(db, input.orgId, undefined, user.id) : null;
       return { changed: toolsChanged || proposalsChanged, sync };
     });
