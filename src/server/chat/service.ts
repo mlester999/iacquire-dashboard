@@ -510,39 +510,76 @@ function bookingResultEvidence(status: BookingResult["status"], ids: { bookingId
   return ids.bookingId ? serverMarker(cls, { kind: "appointment_booking", id: ids.bookingId }) : serverMarker(cls);
 }
 
-async function insertChatScheduleReply(
-  db: Queryable,
-  ctx: OrgContext,
-  input: { conversationId: string; agentId: string; content: string; evidence?: ServerEvidenceMarker },
-): Promise<string> {
-  const { rows } = await db.query<{ id: string }>(
-    `insert into chat_messages (conversation_id, org_id, role, content, status, evidence)
-     values ($1, $2, 'assistant', $3, 'complete', $4::jsonb) returning id`,
-    [input.conversationId, ctx.org.orgId, input.content, serverEvidenceJson(input.evidence)],
-  );
-  await db.query("update chat_conversations set last_message_at = now() where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId]);
-  await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: input.agentId, kind: "agent_message" });
-  return rows[0].id;
+type ChatPreviewRequest = {
+  agentId: string;
+  conversationId: string;
+  userMessageId: string | null;
+  expectedPreviewId?: string | null;
+};
+
+const PREVIEW_CHANGED = "This request doesn’t match the latest preview. Nothing was changed. Review the current preview or ask for a new one.";
+const OTHER_PREVIEW = "Another member has a preview waiting for a decision. Ask them to finish or discard it, or try again after it expires.";
+
+// A shared conversation has one slot per type of preview. A second member cannot
+// replace a live preview, and a new tab cannot authorize a different proposal.
+function belongsToAnotherMember(
+  pending: { status: string; requestedBy: string; expiresAt: string } | null, userId: string,
+) {
+  return pending?.status === "pending" && pending.requestedBy !== userId && Date.parse(pending.expiresAt) > Date.now();
 }
 
-async function insertChatTaskReply(
+// Save the assistant message and its preview in the same transaction. The UUID
+// shown to the browser is the proposal ID, so a stale confirmation fails closed.
+async function savePreviewReply(
   db: Queryable,
   ctx: OrgContext,
-  input: { conversationId: string; agentId: string; content: string; evidence?: ServerEvidenceMarker },
-): Promise<string> {
-  const { rows } = await db.query<{ id: string }>(
-    `insert into chat_messages (conversation_id, org_id, role, content, status, evidence)
-     values ($1, $2, 'assistant', $3, 'complete', $4::jsonb) returning id`,
-    [input.conversationId, ctx.org.orgId, input.content, serverEvidenceJson(input.evidence)],
+  input: ChatPreviewRequest,
+  content: string,
+  evidence?: ServerEvidenceMarker,
+  assistantMessageId: string = crypto.randomUUID(),
+): Promise<SendResult> {
+  await db.query(
+    `insert into chat_messages (id, conversation_id, org_id, role, content, status, evidence)
+     values ($1, $2, $3, 'assistant', $4, 'complete', $5::jsonb)`,
+    [assistantMessageId, input.conversationId, ctx.org.orgId, content, serverEvidenceJson(evidence)],
   );
   await db.query("update chat_conversations set last_message_at = now() where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId]);
   await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: input.agentId, kind: "agent_message" });
-  return rows[0].id;
+  return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
+}
+
+type AppointmentPreviewSlot = "pending_workforce_booking" | "pending_workforce_appointment_change";
+
+// Calendar checks may leave the database transaction. Invalidate the requester's
+// previous preview before doing that work, including when the new request fails.
+async function retireAppointmentPreview(ctx: OrgContext, input: ChatPreviewRequest, slot: AppointmentPreviewSlot) {
+  await withSystem((db) => db.query(
+    `update chat_conversations set ${slot} = null
+      where id = $1 and org_id = $2 and agent_instance_id = $3 and deleted_at is null
+        and (user_id = $4::uuid or growth_partner_id is not null)
+        and ${slot}->>'status' = 'pending' and ${slot}->>'requestedBy' = $4::uuid::text`,
+    [input.conversationId, ctx.org.orgId, input.agentId, ctx.user.id],
+  ));
+}
+
+// A late discard, expiry or invalid marker must never overwrite a new proposal,
+// a claim being processed, or an approval that finished on a different server.
+async function replaceAppointmentPreview(
+  ctx: OrgContext, input: ChatPreviewRequest, slot: AppointmentPreviewSlot,
+  original: unknown, replacement: PendingChatBooking | PendingChatAppointmentChange | null,
+) {
+  const { rows } = await withSystem((db) => db.query(
+    `update chat_conversations set ${slot} = $5::jsonb
+      where id = $1 and org_id = $2 and agent_instance_id = $3 and deleted_at is null
+        and ${slot} = $4::jsonb returning id`,
+    [input.conversationId, ctx.org.orgId, input.agentId, JSON.stringify(original), replacement ? JSON.stringify(replacement) : null],
+  ));
+  return rows.length === 1;
 }
 
 async function handleChatScheduleAction(
   ctx: OrgContext,
-  input: { agentId: string; agentRole: WorkforceRoleKey; conversationId: string; userMessageId: string | null; action: ChatScheduleAction },
+  input: ChatPreviewRequest & { agentRole: WorkforceRoleKey; action: ChatScheduleAction },
 ): Promise<SendResult> {
   return withSystem(async (db) => {
     const { rows: conversations } = await db.query<{
@@ -563,15 +600,7 @@ async function handleChatScheduleAction(
     const conversation = conversations[0];
     if (!conversation) throw new AppError("not_found", "Conversation not found.");
 
-    const reply = async (content: string, evidence?: ServerEvidenceMarker) => {
-      const assistantMessageId = await insertChatScheduleReply(db, ctx, {
-        conversationId: input.conversationId,
-        agentId: input.agentId,
-        content,
-        evidence,
-      });
-      return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
-    };
+    const reply = (content: string, evidence?: ServerEvidenceMarker) => savePreviewReply(db, ctx, input, content, evidence);
 
     const rawPending = conversation.pending_workforce_schedule;
     const pending = parsePendingChatSchedule(rawPending);
@@ -580,6 +609,9 @@ async function handleChatScheduleAction(
       return reply("I couldn't verify the saved schedule preview, so I discarded it. No schedule was saved. Please request a fresh preview.");
     }
 
+    if (input.action.kind !== "confirm" && input.action.kind !== "cancel" && pending?.status === "pending" && pending.requestedBy === ctx.user.id) {
+      await db.query("update chat_conversations set pending_workforce_schedule = null where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId]);
+    }
     if (input.action.kind === "clarification") return reply(input.action.message);
 
     if (input.action.kind === "proposal" || input.action.kind === "update_existing" || input.action.kind === "set_existing_enabled") {
@@ -720,6 +752,7 @@ async function handleChatScheduleAction(
         }
       }
 
+      if (belongsToAnotherMember(pending, ctx.user.id)) return reply(OTHER_PREVIEW);
       const proposal: PendingChatSchedule = {
         version: 1,
         proposalId: crypto.randomUUID(),
@@ -764,7 +797,7 @@ async function handleChatScheduleAction(
       const operationLabel = setEnabledOnlyForPreview ? (enabledAfterSave ? "Resume" : "Pause") : "Schedule";
       const nextNotice = nextLabel ? ` The next planned time is ${nextLabel} (${timezone}).` : "";
       const content = `${operationLabel} preview for ${definition.label}: ${scheduleCadenceLabel(proposal.cadence, proposal.recurrenceRule)} in ${timezone}.${scheduleWorkWindowNotice(proposal.businessHours, proposal.recurrenceRule)}${nextNotice}${existingNotice}${activationNotice} Reply exactly “confirm schedule” to save it, or “cancel schedule” to discard it. This preview expires in 15 minutes.`;
-      return reply(content, serverMarker("proposed_change"));
+      return savePreviewReply(db, ctx, input, content, serverMarker("proposed_change"), proposal.proposalId);
     }
 
     if (!pending) {
@@ -775,6 +808,7 @@ async function handleChatScheduleAction(
     if (pending.requestedBy !== ctx.user.id || pending.agentInstanceId !== input.agentId || pending.agentRole !== input.agentRole) {
       return reply("I couldn't match this preview to the current employee and requester. No schedule was saved; request a new preview.");
     }
+    if (pending.status === "pending" && input.expectedPreviewId !== pending.proposalId) return reply(PREVIEW_CHANGED);
 
     if (input.action.kind === "cancel") {
       if (pending.status === "accepted" && pending.scheduleId) {
@@ -1372,24 +1406,11 @@ async function handleChatOutboundControlIntent(
 
 async function handleChatTaskIntent(
   ctx: OrgContext,
-  input: { agentId: string; conversationId: string; userMessageId: string | null; intent: Exclude<WorkforceChatTaskIntent, { kind: "none" }> },
+  input: ChatPreviewRequest & { intent: Exclude<WorkforceChatTaskIntent, { kind: "none" }> },
 ): Promise<SendResult> {
   const intent = input.intent;
   const needsTaskPermission = intent.kind === "proposal" || intent.kind === "confirm";
-  if (needsTaskPermission && !(await chatActionAllowed(ctx, input.agentId, "chat:task_create"))) {
-    const assistantMessageId = await persistChatAssistantMessage({
-      orgId: ctx.org.orgId, userId: ctx.user.id, agentId: input.agentId, conversationId: input.conversationId,
-      content: "The AI Growth Partner's task permission is switched off, so I couldn't prepare or create a task. No task was changed.",
-    });
-    return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
-  }
-  if (needsTaskPermission && !ctx.can("tasks.manage")) {
-    const assistantMessageId = await persistChatAssistantMessage({
-      orgId: ctx.org.orgId, userId: ctx.user.id, agentId: input.agentId, conversationId: input.conversationId,
-      content: "Your workspace role can't create CRM tasks. Ask an owner or admin to prepare this follow-up. No task was created.",
-    });
-    return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
-  }
+  const disabled = needsTaskPermission && !(await chatActionAllowed(ctx, input.agentId, "chat:task_create"));
 
   return withSystem(async (db) => {
     const { rows: conversations } = await db.query<{ id: string; pending_workforce_task: unknown }>(
@@ -1407,12 +1428,7 @@ async function handleChatTaskIntent(
     const conversation = conversations[0];
     if (!conversation) throw new AppError("not_found", "Conversation not found.");
 
-    const reply = async (content: string, evidence?: ServerEvidenceMarker) => {
-      const assistantMessageId = await insertChatTaskReply(db, ctx, {
-        conversationId: input.conversationId, agentId: input.agentId, content, evidence,
-      });
-      return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
-    };
+    const reply = (content: string, evidence?: ServerEvidenceMarker) => savePreviewReply(db, ctx, input, content, evidence);
     const rawPending = conversation.pending_workforce_task;
     const pending = parsePendingChatTask(rawPending);
     if (rawPending !== null && !pending) {
@@ -1421,11 +1437,19 @@ async function handleChatTaskIntent(
       return reply("I couldn't verify the saved task preview, so I discarded it. No task was created. Please request a fresh preview.");
     }
 
+    if ((intent.kind === "proposal" || intent.kind === "clarification") && pending?.status === "pending" && pending.requestedBy === ctx.user.id) {
+      await db.query("update chat_conversations set pending_workforce_task = null where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId]);
+    }
+    if (disabled) return reply("The AI Growth Partner's task permission is switched off, so I couldn't prepare or create a task. No task was changed.");
+    if (needsTaskPermission && !ctx.can("tasks.manage")) {
+      return reply("Your workspace role can't create CRM tasks. Ask an owner or admin to prepare this follow-up. No task was created.");
+    }
     if (intent.kind === "clarification") return reply(intent.message);
 
     if (intent.kind === "cancel") {
       if (!pending) return reply("There is no task preview to cancel. No task was created.");
       if (pending.requestedBy !== ctx.user.id) return reply("That task preview belongs to another workspace user. No task was changed.");
+      if (pending.status === "pending" && input.expectedPreviewId !== pending.proposalId) return reply(PREVIEW_CHANGED);
       if (pending.status === "accepted" && pending.taskId) {
         return reply(`That task was already created, so this chat command didn't cancel it. [Open the task](/crm/tasks?task=${pending.taskId}) to change its status.`);
       }
@@ -1463,6 +1487,7 @@ async function handleChatTaskIntent(
         contact = rows[0];
       }
 
+      if (belongsToAnotherMember(pending, ctx.user.id)) return reply(OTHER_PREVIEW);
       const now = new Date();
       const next: PendingChatTask = {
         version: 1,
@@ -1485,7 +1510,7 @@ async function handleChatTaskIntent(
         weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: next.timezone,
       }).format(new Date(next.dueAt));
       const contactLabel = contact ? ` Link: ${chatSafeText(contact.name)}.` : "";
-      return reply(`Task preview: “${chatSafeText(next.title)}”, due ${dueLabel} (${next.timezone}).${contactLabel} Nothing has been created. Reply “confirm task” to create it, or “cancel task” to discard this preview.`, serverMarker("proposed_change"));
+      return savePreviewReply(db, ctx, input, `Task preview: “${chatSafeText(next.title)}”, due ${dueLabel} (${next.timezone}).${contactLabel} Nothing has been created. Reply “confirm task” to create it, or “cancel task” to discard this preview.`, serverMarker("proposed_change"), next.proposalId);
     }
 
     const switchedOff = await chatAbilityRefusal(ctx, {
@@ -1496,6 +1521,7 @@ async function handleChatTaskIntent(
     if (pending.requestedBy !== ctx.user.id || pending.agentInstanceId !== input.agentId) {
       return reply("That task preview is no longer available to confirm. No task was created.");
     }
+    if (pending.status === "pending" && input.expectedPreviewId !== pending.proposalId) return reply(PREVIEW_CHANGED);
     if (pending.status === "accepted" && pending.taskId) {
       return reply(`That task was already created. [Open the task](/crm/tasks?task=${pending.taskId}).`, serverMarker("record_retrieval", { kind: "task", id: pending.taskId }));
     }
@@ -1516,11 +1542,17 @@ async function handleChatTaskIntent(
     }
     if (pending.contactId) {
       if (!ctx.can("contacts.view")) return reply("Your workspace role can't view the linked CRM contact, so I couldn't confirm this task. No task was created.");
-      const contact = await db.query("select 1 from contacts where id = $1 and org_id = $2 and deleted_at is null and archived_at is null", [pending.contactId, ctx.org.orgId]);
-      if (!contact.rows[0]) {
+      const contact = await db.query<{ name: string }>(
+        `select coalesce(nullif(display_name, ''), nullif(concat_ws(' ', first_name, last_name), '')) as name
+           from contacts where id = $1 and org_id = $2 and deleted_at is null and archived_at is null for share`,
+        [pending.contactId, ctx.org.orgId],
+      );
+      if (contact.rows[0]?.name !== pending.contactName) {
         pending.status = "expired";
         await db.query("update chat_conversations set pending_workforce_task = $3::jsonb where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId, JSON.stringify(pending)]);
-        return reply("The linked CRM contact is no longer active. This preview has expired; no task was created.");
+        return reply(contact.rows[0]
+          ? "The linked CRM contact was renamed. Review the contact and request a fresh preview. No task was created."
+          : "The linked CRM contact is no longer active. This preview has expired. No task was created.");
       }
     }
 
@@ -1534,7 +1566,7 @@ async function handleChatTaskIntent(
         contactId: pending.contactId,
       }, {
         source: "user",
-        idempotencyKey: `growth-partner-chat-task:${input.userMessageId ?? crypto.randomUUID()}`,
+        idempotencyKey: `growth-partner-chat-task:${pending.proposalId}`,
       });
       if (task.created) {
         await recordAudit({
@@ -2122,7 +2154,7 @@ async function handleChatAppointmentPolicyIntent(
 
 async function handleChatBookingIntent(
   ctx: OrgContext,
-  input: { agentId: string; agentRole: WorkforceRoleKey; conversationId: string; userMessageId: string | null; intent: WorkforceChatBookingIntent },
+  input: ChatPreviewRequest & { agentRole: WorkforceRoleKey; intent: WorkforceChatBookingIntent },
 ): Promise<SendResult> {
   const reply = async (content: string, evidence?: ServerEvidenceMarker) => {
     const assistantMessageId = await persistChatAssistantMessage({
@@ -2136,7 +2168,9 @@ async function handleChatBookingIntent(
     return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
   };
 
-  // The parser already limits this to the Appointment Setter; the policy table decides again here, from the employee's own database row, and records a refusal.
+  if (input.intent.kind === "proposal" || input.intent.kind === "clarification") {
+    await retireAppointmentPreview(ctx, input, "pending_workforce_booking");
+  }
   if (!(await chatActionAllowed(ctx, input.agentId, "chat:booking_request"))) return reply(`${chatIdentityLabel(input.agentRole)} can't prepare appointment requests. No booking was made.`);
   if (input.intent.kind === "none") return reply("I couldn't prepare that appointment request. No booking was made.");
   if (input.intent.kind === "clarification") return reply(input.intent.message);
@@ -2209,7 +2243,8 @@ async function handleChatBookingIntent(
       );
       if (!rows[0]) throw new AppError("not_found", "Conversation not found.");
       const existing = parsePendingChatBooking(rows[0].pending_workforce_booking);
-      if (existing?.status === "processing") return false;
+      if (existing?.status === "processing") return "busy" as const;
+      if (belongsToAnotherMember(existing, ctx.user.id)) return "other" as const;
       await db.query("update chat_conversations set pending_workforce_booking = $3::jsonb where id = $1 and org_id = $2", [
         input.conversationId, ctx.org.orgId, JSON.stringify(proposal),
       ]);
@@ -2223,10 +2258,12 @@ async function handleChatBookingIntent(
         result: "success",
         metadata: { agentRole: input.agentRole, startAt: proposal.startAt, timeZone },
       }, db);
-      return true;
+      return savePreviewReply(db, ctx, input,
+        `Appointment preview for ${chatSafeText(contact.name)}: ${formatSlot(proposal.startAt, timeZone)}. This does not hold or book the slot. Reply “confirm booking” to submit it; the calendar will be checked again and the workspace approval rules still apply. This preview expires in 15 minutes.`, serverMarker("proposed_change"), proposal.proposalId);
     });
-    if (!stored) return reply("A booking request is already being processed in this conversation. Check Appointments before requesting another one.");
-    return reply(`Appointment preview for ${chatSafeText(contact.name)}: ${formatSlot(proposal.startAt, timeZone)}. This does not hold or book the slot. Reply “confirm booking” to submit it; the calendar will be checked again and the workspace approval rules still apply. This preview expires in 15 minutes.`, serverMarker("proposed_change"));
+    if (stored === "other") return reply(OTHER_PREVIEW);
+    if (stored === "busy") return reply("A booking request is already being processed in this conversation. Check Appointments before requesting another one.");
+    return stored;
   }
 
   const initial = await withSystem(async (db) => {
@@ -2239,10 +2276,7 @@ async function handleChatBookingIntent(
   });
   const pending = parsePendingChatBooking(initial);
   if (initial !== null && !pending) {
-    await withSystem((db) => db.query(
-      "update chat_conversations set pending_workforce_booking = null where id = $1 and org_id = $2",
-      [input.conversationId, ctx.org.orgId],
-    ));
+    if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_booking", initial, null)) return reply(PREVIEW_CHANGED);
     return reply("I couldn't verify the saved appointment preview, so I discarded it. No booking was made. Please request a fresh preview.");
   }
   if (!pending) return reply(input.intent.kind === "confirm"
@@ -2251,15 +2285,14 @@ async function handleChatBookingIntent(
   if (pending.requestedBy !== ctx.user.id || pending.agentInstanceId !== input.agentId || (input.agentRole !== "appointment_setter" && input.agentRole !== "growth_partner")) {
     return reply("I couldn't match this preview to the current employee and requester. No booking was made; request a fresh preview.");
   }
+  if (pending.status === "pending" && input.expectedPreviewId !== pending.proposalId) return reply(PREVIEW_CHANGED);
 
   if (input.intent.kind === "cancel") {
     if (pending.status === "accepted") return reply("This preview was already submitted. It cannot cancel or change that appointment. Use Appointments to review the booking.");
     if (pending.status === "processing") return reply("The booking request is already being processed, so I can't discard it now. Check Appointments before taking further action.");
     if (pending.status === "pending") {
       pending.status = "cancelled";
-      await withSystem((db) => db.query("update chat_conversations set pending_workforce_booking = $3::jsonb where id = $1 and org_id = $2", [
-        input.conversationId, ctx.org.orgId, JSON.stringify(pending),
-      ]));
+      if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_booking", initial, pending)) return reply(PREVIEW_CHANGED);
     }
     return reply(pending.status === "expired"
       ? "This appointment preview has expired. No booking was made."
@@ -2281,23 +2314,19 @@ async function handleChatBookingIntent(
     return reply("This appointment preview was already used. Check Appointments before requesting a new time.");
   }
   if (pending.status === "cancelled") return reply("This appointment preview was discarded. No booking was made.");
-  if (pending.status === "expired" || Date.parse(pending.expiresAt) <= Date.now()) {
-    pending.status = "expired";
-    await withSystem((db) => db.query("update chat_conversations set pending_workforce_booking = $3::jsonb where id = $1 and org_id = $2", [
-      input.conversationId, ctx.org.orgId, JSON.stringify(pending),
-    ]));
-    return reply("This appointment preview has expired. No booking was made; request a fresh preview.");
-  }
   if (pending.status === "processing") {
     const processingAt = Date.parse(pending.processingAt ?? "");
     if (Number.isFinite(processingAt) && Date.now() - processingAt > 10 * 60_000) {
       pending.status = "expired";
-      await withSystem((db) => db.query("update chat_conversations set pending_workforce_booking = $3::jsonb where id = $1 and org_id = $2", [
-        input.conversationId, ctx.org.orgId, JSON.stringify(pending),
-      ]));
+      if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_booking", initial, pending)) return reply(PREVIEW_CHANGED);
       return reply("I couldn't confirm the result of the earlier booking request. Check Appointments before retrying so you don't create a duplicate.");
     }
     return reply("The booking request is still being processed. Check Appointments before sending another request.");
+  }
+  if (pending.status === "expired" || Date.parse(pending.expiresAt) <= Date.now()) {
+    pending.status = "expired";
+    if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_booking", initial, pending)) return reply(PREVIEW_CHANGED);
+    return reply("This appointment preview has expired. No booking was made; request a fresh preview.");
   }
 
   // A switch-off after the preview blocks the confirmation: the preview stays, nothing is booked and no approval is created.
@@ -2325,9 +2354,7 @@ async function handleChatBookingIntent(
     || currentTimeZone !== pending.timeZone
   ) {
     pending.status = "expired";
-    await withSystem((db) => db.query("update chat_conversations set pending_workforce_booking = $3::jsonb where id = $1 and org_id = $2", [
-      input.conversationId, ctx.org.orgId, JSON.stringify(pending),
-    ]));
+    if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_booking", initial, pending)) return reply(PREVIEW_CHANGED);
     return reply("The contact or workspace timezone changed after this preview. No booking was made; request a fresh preview.");
   }
 
@@ -2339,7 +2366,8 @@ async function handleChatBookingIntent(
       [input.conversationId, ctx.org.orgId, input.agentId, ctx.user.id],
     );
     const current = parsePendingChatBooking(rows[0]?.pending_workforce_booking);
-    if (!current || current.proposalId !== pending.proposalId || current.status !== "pending") return null;
+    if (!current || current.proposalId !== input.expectedPreviewId || current.status !== "pending" ||
+        current.requestedBy !== ctx.user.id || current.agentInstanceId !== input.agentId || Date.parse(current.expiresAt) <= Date.now()) return null;
     current.status = "processing";
     current.processingAt = new Date().toISOString();
     await db.query("update chat_conversations set pending_workforce_booking = $3::jsonb where id = $1 and org_id = $2", [
@@ -2406,7 +2434,7 @@ function appointmentChangeReplyText(pending: PendingChatAppointmentChange): stri
 
 async function handleChatAppointmentChangeIntent(
   ctx: OrgContext,
-  input: { agentId: string; agentRole: WorkforceRoleKey; conversationId: string; userMessageId: string | null; intent: WorkforceChatAppointmentChangeIntent },
+  input: ChatPreviewRequest & { agentRole: WorkforceRoleKey; intent: WorkforceChatAppointmentChangeIntent },
 ): Promise<SendResult> {
   const reply = async (content: string, evidence?: ServerEvidenceMarker) => {
     const assistantMessageId = await persistChatAssistantMessage({
@@ -2420,6 +2448,9 @@ async function handleChatAppointmentChangeIntent(
     return { conversationId: input.conversationId, userMessageId: input.userMessageId, assistantMessageId, runId: null, jobId: null };
   };
 
+  if (input.intent.kind === "proposal" || input.intent.kind === "clarification") {
+    await retireAppointmentPreview(ctx, input, "pending_workforce_appointment_change");
+  }
   if (!(await chatActionAllowed(ctx, input.agentId, "chat:appointment_change"))) return reply(`${chatIdentityLabel(input.agentRole)} can't prepare appointment changes. No appointment was changed.`);
   if (input.intent.kind === "none") return reply("I couldn't identify one exact appointment change request. No appointment was changed.");
   if (input.intent.kind === "clarification") return reply(input.intent.message);
@@ -2510,7 +2541,8 @@ async function handleChatAppointmentChangeIntent(
       );
       if (!rows[0]) throw new AppError("not_found", "Conversation not found.");
       const existing = parsePendingChatAppointmentChange(rows[0].pending_workforce_appointment_change);
-      if (existing?.status === "processing") return false;
+      if (existing?.status === "processing") return "busy" as const;
+      if (belongsToAnotherMember(existing, ctx.user.id)) return "other" as const;
       await db.query("update chat_conversations set pending_workforce_appointment_change = $3::jsonb where id = $1 and org_id = $2", [
         input.conversationId, ctx.org.orgId, JSON.stringify(proposal),
       ]);
@@ -2519,10 +2551,11 @@ async function handleChatAppointmentChangeIntent(
         action: "workforce.chat_appointment_change_previewed", targetType: "appointment", targetId: appointment.id, result: "success",
         metadata: { operation: proposal.operation, startAt: proposal.expected.startAt, newStartAt: proposal.newStartAt, timeZone },
       }, db);
-      return true;
+      return savePreviewReply(db, ctx, input, appointmentChangeReplyText(proposal), appointmentChangeEvidence(proposal), proposal.proposalId);
     });
-    if (!stored) return reply("An appointment change request is already being submitted in this conversation. Check Approvals before trying again.");
-    return reply(appointmentChangeReplyText(proposal), appointmentChangeEvidence(proposal));
+    if (stored === "other") return reply(OTHER_PREVIEW);
+    if (stored === "busy") return reply("An appointment change request is already being submitted in this conversation. Check Approvals before trying again.");
+    return stored;
   }
 
   const initial = await withSystem(async (db) => {
@@ -2535,34 +2568,34 @@ async function handleChatAppointmentChangeIntent(
   });
   const pending = parsePendingChatAppointmentChange(initial);
   if (initial !== null && !pending) {
-    await withSystem((db) => db.query("update chat_conversations set pending_workforce_appointment_change = null where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId]));
+    if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_appointment_change", initial, null)) return reply(PREVIEW_CHANGED);
     return reply("I couldn't verify the saved appointment change preview, so I discarded it. No appointment was changed. Prepare a fresh request.");
   }
   if (!pending) return reply(input.intent.kind === "confirm" ? "There is no appointment change preview to confirm. No appointment was changed." : "There is no appointment change preview to discard. No appointment was changed.");
   if (pending.requestedBy !== ctx.user.id || pending.agentInstanceId !== input.agentId || (input.agentRole !== "appointment_setter" && input.agentRole !== "growth_partner")) {
     return reply("I couldn't match this preview to the current employee and requester. No appointment was changed; prepare a fresh request.");
   }
+  if (pending.status === "pending" && input.expectedPreviewId !== pending.proposalId) return reply(PREVIEW_CHANGED);
+  if (input.intent.operation && input.intent.operation !== pending.operation) {
+    return reply("The requested action doesn’t match the appointment preview. Review whether you want to cancel or reschedule. No change was submitted.");
+  }
   if (input.intent.kind === "discard") {
     if (pending.status === "accepted") return reply("This request was already submitted for review. Use Approvals to review it; no appointment has changed yet.");
     if (pending.status === "processing") return reply("The request is already being submitted. Check Approvals before taking another action.");
     if (pending.status === "pending") {
       pending.status = "cancelled";
-      await withSystem((db) => db.query("update chat_conversations set pending_workforce_appointment_change = $3::jsonb where id = $1 and org_id = $2", [
-        input.conversationId, ctx.org.orgId, JSON.stringify(pending),
-      ]));
+      if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_appointment_change", initial, pending)) return reply(PREVIEW_CHANGED);
     }
     return reply(pending.status === "expired" ? "This appointment change preview expired. No appointment was changed." : "Appointment change preview discarded. No appointment was changed.");
   }
   if (pending.status === "accepted" && pending.approvalId) return reply(appointmentChangeReplyText(pending), appointmentChangeEvidence(pending));
   if (pending.status === "cancelled") return reply("This appointment change preview was discarded. No appointment was changed.");
+  if (pending.status === "processing") return reply("This appointment change request is already being submitted. Check Approvals before retrying.");
   if (pending.status === "expired" || Date.parse(pending.expiresAt) <= Date.now()) {
     pending.status = "expired";
-    await withSystem((db) => db.query("update chat_conversations set pending_workforce_appointment_change = $3::jsonb where id = $1 and org_id = $2", [
-      input.conversationId, ctx.org.orgId, JSON.stringify(pending),
-    ]));
+    if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_appointment_change", initial, pending)) return reply(PREVIEW_CHANGED);
     return reply("This appointment change preview expired. Prepare a fresh request; no appointment was changed.");
   }
-  if (pending.status === "processing") return reply("This appointment change request is already being submitted. Check Approvals before retrying.");
 
   // A switch-off after the preview blocks the confirmation: no approval request is created.
   const switchedOffNow = await chatAbilityRefusal(ctx, { agentId: input.agentId, agentRole: input.agentRole, actionId: "chat:appointment_change", need: chatActionNeed("chat:appointment_change") });
@@ -2579,7 +2612,7 @@ async function handleChatAppointmentChangeIntent(
     });
     if (!row || row.version !== pending.expected.version || new Date(row.start_at).toISOString() !== pending.expected.startAt || new Date(row.end_at).toISOString() !== pending.expected.endAt || row.status !== pending.expected.status || row.provider !== pending.expected.provider || (row.last_event_at ? new Date(row.last_event_at).toISOString() : null) !== pending.expected.lastEventAt) {
       pending.status = "expired";
-      await withSystem((db) => db.query("update chat_conversations set pending_workforce_appointment_change = $3::jsonb where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId, JSON.stringify(pending)]));
+      if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_appointment_change", initial, pending)) return reply(PREVIEW_CHANGED);
       return reply("This appointment changed after the preview. Prepare a fresh request; no appointment was changed.");
     }
     const calendarId = row.provider === "native" ? row.appointment_type_id : row.ghl_calendar_id;
@@ -2600,7 +2633,7 @@ async function handleChatAppointmentChangeIntent(
     const durationMs = new Date(row.end_at).getTime() - new Date(row.start_at).getTime();
     if (!availability.ok || durationMs !== availability.slotMinutes * 60_000 || !availability.slots.some((slot) => new Date(slot.start).getTime() === Date.parse(replacementStartAt))) {
       pending.status = "expired";
-      await withSystem((db) => db.query("update chat_conversations set pending_workforce_appointment_change = $3::jsonb where id = $1 and org_id = $2", [input.conversationId, ctx.org.orgId, JSON.stringify(pending)]));
+      if (!await replaceAppointmentPreview(ctx, input, "pending_workforce_appointment_change", initial, pending)) return reply(PREVIEW_CHANGED);
       return reply("The replacement time is no longer available under the calendar's current rules. Prepare a fresh request; no appointment was changed.");
     }
   }
@@ -2612,7 +2645,9 @@ async function handleChatAppointmentChangeIntent(
       [input.conversationId, ctx.org.orgId, input.agentId, ctx.user.id],
     );
     const current = parsePendingChatAppointmentChange(rows[0]?.pending_workforce_appointment_change);
-    if (!current || current.proposalId !== pending.proposalId || current.status !== "pending") return { status: "changed" as const };
+    if (!current || current.proposalId !== input.expectedPreviewId || current.status !== "pending" ||
+        current.requestedBy !== ctx.user.id || current.agentInstanceId !== input.agentId || current.operation !== pending.operation ||
+        Date.parse(current.expiresAt) <= Date.now()) return { status: "changed" as const };
     const { rows: appointmentRows } = await db.query<{ contact_id: string | null; status: string; start_at: Date; end_at: Date; provider: string; version: number; last_event_at: Date | null }>(
       `select contact_id, status, start_at, end_at, provider, version, last_event_at from appointment_refs where id = $1 and org_id = $2 for update`,
       [current.appointmentId, ctx.org.orgId],
@@ -2814,6 +2849,8 @@ export interface SendInput {
   conversationId?: string | null;
   content?: string;
   clientMessageId?: string;
+  /** Exact assistant preview rendered when the sender began the confirmation or discard. */
+  expectedPreviewId?: string | null;
   regenerateMessageId?: string;
   inferenceOnly?: boolean;
 }
@@ -3376,6 +3413,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
       agentId: agent.id,
       conversationId: prepared.conversationId,
       userMessageId: prepared.userMessageId,
+      expectedPreviewId: input.expectedPreviewId,
       intent: taskIntent,
     });
   }
@@ -3399,6 +3437,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
       agentRole: input.agentRole,
       conversationId: prepared.conversationId,
       userMessageId: prepared.userMessageId,
+      expectedPreviewId: input.expectedPreviewId,
       intent: bookingIntent,
     });
   }
@@ -3411,6 +3450,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
       agentRole: input.agentRole,
       conversationId: prepared.conversationId,
       userMessageId: prepared.userMessageId,
+      expectedPreviewId: input.expectedPreviewId,
       intent: appointmentChangeIntent,
     });
   }
@@ -3490,6 +3530,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
       agentRole: input.agentRole,
       conversationId: prepared.conversationId,
       userMessageId: prepared.userMessageId,
+      expectedPreviewId: input.expectedPreviewId,
       action: { kind: scheduleConfirmation },
     });
   }

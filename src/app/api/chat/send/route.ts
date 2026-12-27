@@ -18,6 +18,7 @@ const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const bodySchema = z.object({
   role: z.enum([...AGENT_ROLE_KEYS, AI_GROWTH_PARTNER_ROLE_KEY]),
   expectedViewerId: uuid.optional(),
+  expectedPreviewId: uuid.nullish(),
   conversationId: uuid.nullish(),
   content: z.string().max(8000).optional(),
   clientMessageId: z.string().max(64).optional(),
@@ -38,6 +39,7 @@ export async function POST(req: Request) {
       conversationId: parsed.data.conversationId ?? null,
       content: parsed.data.content,
       clientMessageId: parsed.data.clientMessageId,
+      expectedPreviewId: parsed.data.expectedPreviewId,
       regenerateMessageId: parsed.data.regenerateMessageId,
     });
     if (!result.runId) return NextResponse.json(result);

@@ -9,7 +9,7 @@ import { RATE_LIMITS } from "@/server/security/rate-limit";
 import type { AgentRoleKey } from "@/lib/agents";
 import { ACTION_CLAIM_CORRECTION } from "@/lib/action-claims";
 import { parseEvidenceMarker, type EvidenceMarker } from "@/lib/evidence-class";
-import { sendChatMessage } from "@/server/chat/service";
+import { sendChatMessage, type SendResult } from "@/server/chat/service";
 import { subscribe, type ChatStreamEvent } from "@/server/chat/hub";
 import { connectHermesProfile, createConfigVersion, runHealthCheck } from "@/server/workforce/service";
 import { loadCapabilityActivity } from "@/server/workforce/capability-status";
@@ -49,9 +49,12 @@ const stored = async (id: string) => (await withSystem((db) => db.query<StoredMe
 const runCount = async () => Number((await withSystem((db) => db.query<{ n: string }>("select count(*)::text as n from agent_runs where org_id = $1", [org.id]))).rows[0].n);
 const modelRequests = () => mock.requests.filter((request) => request.method === "POST" && request.path === "/v1/runs").length;
 
-async function say(role: AgentRoleKey, content: string, conversationId?: string | null) {
+async function say(role: AgentRoleKey, content: string, preview?: SendResult) {
   await withSystem((db) => db.query("delete from rate_limit_buckets where bucket_key = $1", [`${RATE_LIMITS.agentMessageByUser.name}:${owner.id}`]));
-  return sendChatMessage(ctxFor(owner, org, "owner"), { agentRole: role, content, conversationId: conversationId ?? undefined, clientMessageId: crypto.randomUUID() });
+  return sendChatMessage(ctxFor(owner, org, "owner"), {
+    agentRole: role, content, clientMessageId: crypto.randomUUID(),
+    conversationId: preview?.conversationId, expectedPreviewId: preview?.assistantMessageId,
+  });
 }
 async function regenerate(role: AgentRoleKey, messageId: string) {
   await withSystem((db) => db.query("delete from rate_limit_buckets where bucket_key = $1", [`${RATE_LIMITS.agentMessageByUser.name}:${owner.id}`]));
@@ -182,7 +185,7 @@ describe("Regenerate", () => {
     expect((await stored(preview.assistantMessageId)).status).toBe("complete");
 
     // The preview can still be confirmed: asking again did not hide or break it.
-    const confirm = await say("operations_manager", "confirm schedule", preview.conversationId);
+    const confirm = await say("operations_manager", "confirm schedule", preview);
     expect((await stored(confirm.assistantMessageId)).content).toContain("Saved");
   });
 

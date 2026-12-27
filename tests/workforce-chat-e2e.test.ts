@@ -231,6 +231,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       expect(schedulePreview.conversationId).toBe(growthPartnerConversationId);
       await sendChatMessage(ctx, {
         agentRole: "growth_partner", conversationId: growthPartnerConversationId,
+        expectedPreviewId: schedulePreview.assistantMessageId,
         content: "confirm schedule", clientMessageId: crypto.randomUUID(),
       });
       const created = (await withSystem((db) => db.query<{ id: string; enabled: boolean; recurrence_rule: Record<string, unknown>; payload: Record<string, unknown> }>(
@@ -252,6 +253,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       expect(changeText).toContain("one run at 2:00 PM");
       const changeConfirm = await sendChatMessage(ctx, {
         agentRole: "growth_partner", conversationId: growthPartnerConversationId,
+        expectedPreviewId: changePreview.assistantMessageId,
         content: "confirm schedule", clientMessageId: crypto.randomUUID(),
       });
       const changed = (await withSystem((db) => db.query<{ id: string; enabled: boolean; recurrence_rule: Record<string, unknown>; business_hours: Record<string, unknown>; payload: Record<string, unknown>; next_run_at: Date }>(
@@ -289,6 +291,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       await setScheduleEnabled(ctx, created.id, false);
       const stalePauseConfirm = await sendChatMessage(ctx, {
         agentRole: "growth_partner", conversationId: growthPartnerConversationId,
+        expectedPreviewId: stalePausePreview.assistantMessageId,
         content: "confirm schedule", clientMessageId: crypto.randomUUID(),
       });
       expect((await withSystem((db) => db.query<{ content: string }>(
@@ -335,6 +338,7 @@ describe("AI Growth Partner chat to native workflow", () => {
 
       const pauseConfirm = await sendChatMessage(ctx, {
         agentRole: "growth_partner", conversationId: growthPartnerConversationId,
+        expectedPreviewId: pausePreview.assistantMessageId,
         content: "confirm schedule", clientMessageId: crypto.randomUUID(),
       });
       const pauseResult = (await withSystem((db) => db.query<{ id: string; enabled: boolean; payload: Record<string, unknown> }>(
@@ -361,6 +365,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       ))).rows[0].content).toMatch(/Resume preview.*currently paused.*workspace schedule automation/i);
       const resumeConfirm = await sendChatMessage(ctx, {
         agentRole: "growth_partner", conversationId: growthPartnerConversationId,
+        expectedPreviewId: resumePreview.assistantMessageId,
         content: "confirm schedule", clientMessageId: crypto.randomUUID(),
       });
       expect((await withSystem((db) => db.query<{ enabled: boolean; payload: Record<string, unknown> }>(
@@ -1040,6 +1045,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const confirmed = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "growth_partner",
       conversationId: growthPartnerConversationId,
+      expectedPreviewId: sent.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1104,6 +1110,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       const pauseConfirmed = await sendChatMessage(ctx, {
         agentRole: "growth_partner",
         conversationId: growthPartnerConversationId,
+        expectedPreviewId: pausePreview.assistantMessageId,
         content: "confirm schedule",
         clientMessageId: crypto.randomUUID(),
       });
@@ -1134,6 +1141,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       await sendChatMessage(ctx, {
         agentRole: "growth_partner",
         conversationId: growthPartnerConversationId,
+        expectedPreviewId: resumePreview.assistantMessageId,
         content: "confirm schedule",
         clientMessageId: crypto.randomUUID(),
       });
@@ -1220,6 +1228,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       const confirmed = await sendChatMessage(ctx, {
         agentRole: "growth_partner",
         conversationId: growthPartnerConversationId,
+        expectedPreviewId: preview.assistantMessageId,
         content: "confirm schedule",
         clientMessageId: crypto.randomUUID(),
       });
@@ -1275,6 +1284,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       const legacyConfirmed = await sendChatMessage(ctx, {
         agentRole: "growth_partner",
         conversationId: growthPartnerConversationId,
+        expectedPreviewId: legacyPreview.assistantMessageId,
         content: "confirm schedule",
         clientMessageId: crypto.randomUUID(),
       });
@@ -1299,6 +1309,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       const staleConfirm = await sendChatMessage(ctx, {
         agentRole: "growth_partner",
         conversationId: growthPartnerConversationId,
+        expectedPreviewId: stalePreview.assistantMessageId,
         content: "confirm schedule",
         clientMessageId: crypto.randomUUID(),
       });
@@ -1507,11 +1518,17 @@ describe("AI Growth Partner chat to native workflow", () => {
     expect(previewReply).toContain("Schedule preview");
     expect(previewReply).toContain("paused");
     expect(previewReply).toContain("confirm schedule");
+    const stale = await sendChatMessage(ctxFor(owner, org, "owner"), {
+      agentRole: "operations_manager", conversationId: preview.conversationId,
+      content: "confirm schedule", expectedPreviewId: crypto.randomUUID(), clientMessageId: crypto.randomUUID(),
+    });
+    expect(stale.runId).toBeNull();
     expect((await withSystem((db) => db.query("select id from ai_work_schedules where org_id = $1 and agent_instance_id = $2 and capability = 'proactive_review'", [org.id, growthPartnerAgentId]))).rows).toHaveLength(0);
 
     const confirm = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "operations_manager",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1539,6 +1556,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const repeated = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "operations_manager",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1567,6 +1585,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "sales_assistant",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "cancel schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1699,6 +1718,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const confirm = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "operations_manager",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1733,6 +1753,7 @@ describe("AI Growth Partner chat to native workflow", () => {
       const confirm = await sendChatMessage(previewCtx, {
         agentRole: "operations_manager",
         conversationId: preview.conversationId,
+        expectedPreviewId: preview.assistantMessageId,
         content: "confirm schedule",
         clientMessageId: crypto.randomUUID(),
       });
@@ -1754,6 +1775,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "lead_hunter",
       conversationId: leadPreview.conversationId,
+      expectedPreviewId: leadPreview.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1781,6 +1803,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "appointment_setter",
       conversationId: appointmentPreview.conversationId,
+      expectedPreviewId: appointmentPreview.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1821,11 +1844,17 @@ describe("AI Growth Partner chat to native workflow", () => {
       [preview.conversationId, org.id],
     ))).rows[0].pending_workforce_booking;
     expect(proposal).toMatchObject({ status: "pending", contactId: contact.rows[0].id, requestedBy: owner.id, agentInstanceId: growthPartnerAgentId });
+    const stale = await sendChatMessage(ctxFor(owner, org, "owner"), {
+      agentRole: "appointment_setter", conversationId: preview.conversationId,
+      content: "confirm booking", expectedPreviewId: crypto.randomUUID(), clientMessageId: crypto.randomUUID(),
+    });
+    expect(stale.runId).toBeNull();
     expect((await withSystem((db) => db.query("select id from appointment_bookings where org_id = $1 and contact_id = $2", [org.id, contact.rows[0].id]))).rows).toHaveLength(0);
 
     const confirm = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "appointment_setter",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm booking",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1853,6 +1882,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const repeat = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "appointment_setter",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm booking",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1912,12 +1942,18 @@ describe("AI Growth Partner chat to native workflow", () => {
     const previewReply = (await withSystem((db) => db.query<{ content: string }>("select content from chat_messages where id = $1", [preview.assistantMessageId]))).rows[0].content;
     expect(previewReply).toContain("Cancellation preview");
     expect(previewReply).toContain("owner or admin approval");
+    const mismatch = await sendChatMessage(memberContext, {
+      agentRole: "appointment_setter", conversationId: preview.conversationId,
+      content: "confirm reschedule", expectedPreviewId: preview.assistantMessageId, clientMessageId: crypto.randomUUID(),
+    });
+    expect(mismatch.runId).toBeNull();
     expect((await withSystem((db) => db.query("select id from approval_requests where org_id = $1 and kind = 'appointment_change' and target_id = $2", [org.id, appointmentId]))).rows).toHaveLength(0);
     expect((await withSystem((db) => db.query<{ status: string }>("select status from appointment_refs where id = $1 and org_id = $2", [appointmentId, org.id]))).rows[0].status).toBe("confirmed");
 
     const confirm = await sendChatMessage(memberContext, {
       agentRole: "appointment_setter",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm appointment change",
       clientMessageId: crypto.randomUUID(),
     });
@@ -1971,11 +2007,22 @@ describe("AI Growth Partner chat to native workflow", () => {
     const previewReply = (await withSystem((db) => db.query<{ content: string }>("select content from chat_messages where id = $1", [preview.assistantMessageId]))).rows[0].content;
     expect(previewReply).toContain("Reschedule preview");
     expect(previewReply).toContain("replacement time is not held");
+    const mismatch = await sendChatMessage(memberContext, {
+      agentRole: "appointment_setter", conversationId: preview.conversationId,
+      content: "confirm cancellation", expectedPreviewId: preview.assistantMessageId, clientMessageId: crypto.randomUUID(),
+    });
+    const stale = await sendChatMessage(memberContext, {
+      agentRole: "appointment_setter", conversationId: preview.conversationId,
+      content: "confirm appointment change", expectedPreviewId: crypto.randomUUID(), clientMessageId: crypto.randomUUID(),
+    });
+    expect([mismatch.runId, stale.runId]).toEqual([null, null]);
+    expect((await withSystem((db) => db.query("select id from approval_requests where org_id = $1 and kind = 'appointment_change' and target_id = $2", [org.id, appointmentId]))).rows).toHaveLength(0);
     expect((await withSystem((db) => db.query<{ start_at: Date }>("select start_at from appointment_refs where id = $1", [appointmentId]))).rows[0].start_at.toISOString()).toBe(startAt.toISOString());
 
     const confirm = await sendChatMessage(memberContext, {
       agentRole: "appointment_setter",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm appointment change",
       clientMessageId: crypto.randomUUID(),
     });
@@ -2006,6 +2053,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const confirm = await sendChatMessage(ctxFor(owner, org, "owner"), {
       agentRole: "performance_analyst",
       conversationId: preview.conversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm schedule",
       clientMessageId: crypto.randomUUID(),
     });
@@ -2122,6 +2170,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const confirm = await sendChatMessage(ctx, {
       agentRole: "growth_partner",
       conversationId: growthPartnerConversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm task",
       clientMessageId: crypto.randomUUID(),
     });
@@ -2144,6 +2193,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const repeatedConfirm = await sendChatMessage(ctx, {
       agentRole: "growth_partner",
       conversationId: growthPartnerConversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "confirm task",
       clientMessageId: crypto.randomUUID(),
     });
@@ -2157,6 +2207,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const cancelCreated = await sendChatMessage(ctx, {
       agentRole: "growth_partner",
       conversationId: growthPartnerConversationId,
+      expectedPreviewId: preview.assistantMessageId,
       content: "cancel task",
       clientMessageId: crypto.randomUUID(),
     });
@@ -2167,7 +2218,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     expect((await withSystem((db) => db.query<{ status: string }>("select status from tasks where id = $1 and org_id = $2", [task.id, org.id]))).rows[0].status).toBe("open");
 
     const cancelledTitle = `review ${token} quote`;
-    await sendChatMessage(ctx, {
+    const cancelPreview = await sendChatMessage(ctx, {
       agentRole: "growth_partner",
       conversationId: growthPartnerConversationId,
       content: `Schedule a follow-up task to review ${token} quote for tomorrow`,
@@ -2176,6 +2227,7 @@ describe("AI Growth Partner chat to native workflow", () => {
     const cancelled = await sendChatMessage(ctx, {
       agentRole: "growth_partner",
       conversationId: growthPartnerConversationId,
+      expectedPreviewId: cancelPreview.assistantMessageId,
       content: "cancel task",
       clientMessageId: crypto.randomUUID(),
     });
@@ -2204,6 +2256,66 @@ describe("AI Growth Partner chat to native workflow", () => {
     expect((await withSystem((db) => db.query<{ count: number }>(
       "select count(*)::int as count from tasks where org_id = $1 and title = $2", [org.id, ambiguousTitle],
     ))).rows[0].count).toBe(0);
+    await resetAgentMessageRateLimit(member.id);
+  });
+
+  it("requires a current task preview from the requesting member, even after an invalid replacement or a stale tab", async () => {
+    await resetAgentMessageRateLimit(owner.id);
+    await resetAgentMessageRateLimit(member.id);
+    const requester = ctxFor(owner, org, "owner");
+    const colleague = ctxFor(member, org, "member");
+    expect(colleague.can("tasks.manage")).toBe(true);
+    const token = crypto.randomUUID().slice(0, 8);
+    const original = `review ${token} estimate`;
+    const revised = `check ${token} materials`;
+    const originalRequest = `Create a task to ${original} for tomorrow`;
+    const missingContact = `Create a task to ${revised} for tomorrow for contact Missing ${token}`;
+    const requestStart = mock.requests.length;
+    const ask = async (ctx: typeof requester, content: string, expectedPreviewId?: string) => {
+      const result = await sendChatMessage(ctx, {
+        agentRole: "growth_partner", conversationId: growthPartnerConversationId,
+        content, expectedPreviewId, clientMessageId: crypto.randomUUID(),
+      });
+      expect(result.runId).toBeNull();
+      const reply = await withSystem((db) => db.query<{ content: string }>(
+        "select content from chat_messages where org_id = $1 and conversation_id = $2 and id = $3",
+        [org.id, growthPartnerConversationId, result.assistantMessageId],
+      ));
+      return { id: result.assistantMessageId, text: reply.rows[0].content };
+    };
+    const saved = async () => (await withSystem((db) => db.query<{ title: string }>(
+      "select title from tasks where org_id = $1 and title in ($2, $3)", [org.id, original, revised],
+    ))).rows;
+
+    // A failed second request must not silently leave the first task available to confirm.
+    const first = await ask(requester, originalRequest);
+    expect(first.text).toContain("Task preview");
+    expect((await ask(requester, missingContact)).text).toContain("couldn't find one active CRM contact");
+    await ask(requester, "confirm task", first.id);
+    expect(await saved()).toEqual([]);
+    const beforeClarification = await ask(requester, originalRequest);
+    expect(beforeClarification.text).toContain("Task preview");
+    expect((await ask(requester, "Create a task for tomorrow")).text).toContain("what the follow-up task should be");
+    await ask(requester, "confirm task", beforeClarification.id);
+    expect(await saved()).toEqual([]);
+
+    const stale = await ask(requester, originalRequest);
+    const current = await ask(requester, `Create a task to ${revised} for tomorrow`);
+    expect(stale.text).toContain("Task preview");
+    expect(current.text).toContain("Task preview");
+    expect(current.id).not.toBe(stale.id);
+    await ask(requester, "confirm task", stale.id);
+    await ask(requester, "cancel task", stale.id);
+    await ask(requester, "confirm task");
+    await ask(colleague, missingContact);
+    expect((await ask(colleague, originalRequest)).text).toContain("Another member has a preview");
+    await ask(colleague, "confirm task", current.id);
+    await ask(colleague, "cancel task", current.id);
+    expect(await saved()).toEqual([]);
+    expect((await ask(requester, "confirm task", current.id)).text).toContain("Open the task");
+    expect(await saved()).toEqual([{ title: revised }]);
+    expect(mock.requests.slice(requestStart).some((request) => request.method === "POST" && request.path === "/v1/runs")).toBe(false);
+    await resetAgentMessageRateLimit(owner.id);
     await resetAgentMessageRateLimit(member.id);
   });
 

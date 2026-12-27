@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withSystem } from "@/server/db";
 import { RATE_LIMITS } from "@/server/security/rate-limit";
-import { sendChatMessage } from "@/server/chat/service";
+import { sendChatMessage, type SendResult } from "@/server/chat/service";
 import { decideApproval } from "@/server/approvals/service";
 import { setNativeAppointmentStatus } from "@/server/calendars/booking";
 import { nativeAvailability } from "@/server/calendars/native-availability";
@@ -56,9 +56,12 @@ const ownerCtx = () => ctxFor(owner(), a.org, "owner");
 async function resetRateLimit() {
   await withSystem((db) => db.query("delete from rate_limit_buckets where bucket_key = $1", [`${RATE_LIMITS.agentMessageByUser.name}:${owner().id}`]));
 }
-async function ask(content: string, conversationId?: string) {
+async function ask(content: string, preview?: SendResult) {
   await resetRateLimit();
-  const sent = await sendChatMessage(ownerCtx(), { agentRole: "appointment_setter", content, clientMessageId: crypto.randomUUID(), ...(conversationId ? { conversationId } : {}) });
+  const sent = await sendChatMessage(ownerCtx(), {
+    agentRole: "appointment_setter", content, clientMessageId: crypto.randomUUID(),
+    conversationId: preview?.conversationId, expectedPreviewId: preview?.assistantMessageId,
+  });
   const reply = (await withSystem((db) => db.query<{ content: string }>("select content from chat_messages where id = $1 and org_id = $2", [sent.assistantMessageId, a.org.id]))).rows[0].content;
   return { ...sent, reply };
 }
@@ -113,7 +116,6 @@ afterAll(async () => {
 
 describe("Appointment Setter acceptance (production configuration)", () => {
   let chosen: number; // the 12:00 Manila start, at least three days out, that the booking steps use
-  let conversationId: string;
   let approvalId: string;
   let bookingId: string;
 
@@ -193,13 +195,12 @@ describe("Appointment Setter acceptance (production configuration)", () => {
     const before = { appointments: await appointments(), outbound: await outboundMessages(), email: await emailOutbox() };
 
     const preview = await ask(`Book an appointment with Acceptance Prospect at ${isoMinute(chosen)}`);
-    conversationId = preview.conversationId;
     expect(preview.reply).toContain("Appointment preview for Acceptance Prospect");
     expect(preview.reply).toContain("does not hold or book the slot");
     expect(await bookings()).toBe(0);
     expect(await offers(chosen)).toBe(true); // a preview holds nothing
 
-    const confirm = await ask("confirm booking", conversationId);
+    const confirm = await ask("confirm booking", preview);
     expect(confirm.reply).toContain("not booked yet");
     const booking = (await withSystem((db) => db.query<{ id: string; status: string; requested_by_kind: string; requested_by_user: string | null; agent_id: string | null; conversation_id: string | null; approval_id: string | null; start_at: Date }>(
       "select id, status, requested_by_kind, requested_by_user, agent_id, conversation_id, approval_id, start_at from appointment_bookings where org_id = $1", [a.org.id]))).rows;

@@ -43,6 +43,29 @@ describe("Appointment Setter chat appointment change intent", () => {
     expect(parseWorkforceChatAppointmentChangeIntent("sales_assistant", "Cancel Jane Doe's appointment at 2026-11-02T09:00+08:00")).toEqual({ kind: "none" });
   });
 
+  it.each(["appointment_setter", "growth_partner"] as const)("preserves the named operation for %s decisions", (role) => {
+    const parse = (text: string) => parseWorkforceChatAppointmentChangeIntent(role, text);
+    expect(parse("Confirm cancellation!")).toEqual({ kind: "confirm", operation: "cancel" });
+    expect(parse("  confirm the appointment   reschedule. ")).toEqual({ kind: "confirm", operation: "reschedule" });
+    expect(parse("discard the cancellation preview")).toEqual({ kind: "discard", operation: "cancel" });
+    expect(parse("cancel appointment reschedule preview.")).toEqual({ kind: "discard", operation: "reschedule" });
+    expect(parse("confirm the appointment change")).toEqual({ kind: "confirm" });
+    expect(parse("cancel the appointment change preview")).toEqual({ kind: "discard" });
+  });
+
+  it.each([
+    "confirm change",
+    "confirm appointment change?",
+    "confirm reschedule or cancellation",
+    "confirm cancellation?!",
+    "“confirm cancellation”",
+    "discard appointment change preview?",
+    "cancel reschedule preview?",
+    "confirm cancellation" + ".".repeat(2000) + "do not submit",
+  ])("does not treat unclear wording as a preview decision (case %#)", (text) => {
+    expect(parseWorkforceChatAppointmentChangeIntent("growth_partner", text).kind).toBe("clarification");
+  });
+
   it("rejects malformed date, time and timezone values", () => {
     expect(parseWorkforceChatAppointmentChangeIntent(
       "appointment_setter",

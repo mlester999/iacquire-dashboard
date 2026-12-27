@@ -61,6 +61,12 @@ function parseInstant(value: string): string | null {
   return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 }
 
+function bookingDecision(text: string): "confirm" | "cancel" | null {
+  if (/^confirm (?:(?:this|the) )?(?:appointment )?booking[.!]?$/i.test(text)) return "confirm";
+  if (/^(?:cancel (?:(?:this|the) )?|discard (?:the )?)(?:appointment )?booking(?: preview)?[.!]?$/i.test(text)) return "cancel";
+  return null;
+}
+
 /**
  * Parse only one appointment request with one exact contact name and an explicit ISO 8601 offset.
  * The preview is read-only; the caller must obtain a separate, explicit confirmation before it
@@ -68,12 +74,15 @@ function parseInstant(value: string): string | null {
  */
 export function parseWorkforceChatBookingIntent(role: WorkforceRoleKey, content: string): WorkforceChatBookingIntent {
   if (role !== "appointment_setter" && role !== "growth_partner") return { kind: "none" };
-  const text = content.replace(/\s+/g, " ").trim().slice(0, 2000);
+  const text = content.replace(/\s+/g, " ").trim();
   if (!text) return { kind: "none" };
 
-  const command = text.toLocaleLowerCase("en-US").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  if (/^(?:confirm|confirm this) (?:the )?(?:appointment )?booking$/.test(command)) return { kind: "confirm" };
-  if (/^(?:cancel|discard|cancel this) (?:the )?(?:appointment )?booking(?: preview)?$/.test(command)) return { kind: "cancel" };
+  const decision = bookingDecision(text);
+  if (decision) return { kind: decision };
+  // Punctuation-stripped text can prompt a clarification but cannot authorize a decision.
+  if (bookingDecision(text.replace(/[^\p{L}\p{N}]+/gu, " ").trim())) {
+    return { kind: "clarification", message: "No booking was submitted. Request a fresh preview and use the exact confirmation shown." };
+  }
 
   if (!asksToBook(text) || RECURRING.test(text)) return { kind: "none" };
   const hasAvailabilityRequest = /\b(?:availability|available slots?|available times?|open slots?)\b/i.test(text);

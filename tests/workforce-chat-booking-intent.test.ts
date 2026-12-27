@@ -56,8 +56,28 @@ describe("Appointment Setter chat booking intent", () => {
   it("routes exact confirmation and cancellation phrases and preserves read-only availability requests", () => {
     expect(parseWorkforceChatBookingIntent("appointment_setter", "confirm booking")).toEqual({ kind: "confirm" });
     expect(parseWorkforceChatBookingIntent("appointment_setter", "cancel booking preview")).toEqual({ kind: "cancel" });
+    expect(parseWorkforceChatBookingIntent("growth_partner", " Confirm   this appointment booking! ")).toEqual({ kind: "confirm" });
+    expect(parseWorkforceChatBookingIntent("growth_partner", "confirm the booking.")).toEqual({ kind: "confirm" });
+    expect(parseWorkforceChatBookingIntent("growth_partner", "cancel this booking!")).toEqual({ kind: "cancel" });
+    expect(parseWorkforceChatBookingIntent("growth_partner", "discard the appointment booking preview.")).toEqual({ kind: "cancel" });
     expect(parseWorkforceChatBookingIntent("appointment_setter", "Check our calendar and schedule an appointment for an available time")).toEqual({ kind: "none" });
     expect(parseWorkforceChatBookingIntent("appointment_setter", "Check our appointment availability and help me schedule a consultation")).toEqual({ kind: "none" });
     expect(parseWorkforceChatBookingIntent("sales_assistant", "Book an appointment with Jane Doe at 2026-11-02T09:00+08:00")).toEqual({ kind: "none" });
+  });
+
+  it.each([
+    "confirm booking?",
+    "confirm this appointment booking?!",
+    "“confirm booking”",
+    "confirm-booking",
+    "cancel booking preview?",
+    "discard booking preview…",
+  ])("asks for clarification instead of treating a question or quote as a decision (case %#)", (text) => {
+    expect(parseWorkforceChatBookingIntent("growth_partner", text).kind).toBe("clarification");
+  });
+
+  it("checks the complete message before interpreting a booking decision", () => {
+    const text = "confirm booking" + ".".repeat(2000) + "do not submit";
+    expect(parseWorkforceChatBookingIntent("growth_partner", text).kind).toBe("none");
   });
 });

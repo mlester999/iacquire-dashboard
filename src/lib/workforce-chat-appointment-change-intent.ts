@@ -5,7 +5,7 @@ export type WorkforceChatAppointmentChangeIntent =
   | { kind: "none" }
   | { kind: "clarification"; message: string }
   | { kind: "proposal"; operation: "cancel" | "reschedule"; contactName: string; appointmentAt: string; newStartAt: string | null }
-  | { kind: "confirm" | "discard" };
+  | { kind: "confirm" | "discard"; operation?: "cancel" | "reschedule" };
 
 const ISO = "(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?:Z|[+-]\\d{2}:\\d{2}))";
 const CANCEL_APPOINTMENT = new RegExp(`^(?:please\\s+)?cancel\\s+(?:the\\s+)?(?:appointment|meeting|call)\\s+(?:for|with)\\s+(.+?)\\s+(?:at|on)\\s+${ISO}[.!]?\\s*$`, "i");
@@ -46,11 +46,17 @@ function makeProposal(operation: "cancel" | "reschedule", contactName: string, o
 /** Parse only an exact upcoming appointment change request. A separate chat confirmation and owner/admin approval are required. */
 export function parseWorkforceChatAppointmentChangeIntent(role: WorkforceRoleKey, content: string): WorkforceChatAppointmentChangeIntent {
   if (role !== "appointment_setter" && role !== "growth_partner") return { kind: "none" };
-  const text = content.replace(/\s+/g, " ").trim().slice(0, 2000);
+  const text = content.replace(/\s+/g, " ").trim();
   if (!text) return { kind: "none" };
-  const command = text.toLocaleLowerCase("en-US").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  if (/^confirm (?:the )?(?:appointment )?(?:change|cancellation|reschedule)$/.test(command)) return { kind: "confirm" };
-  if (/^(?:discard|cancel) (?:the )?(?:appointment )?(?:change|cancellation|reschedule) preview$/.test(command)) return { kind: "discard" };
+  // Match the whole reply before normalizing punctuation. A question or quoted example is not consent.
+  const lower = text.toLocaleLowerCase("en-US");
+  const confirm = lower.match(/^confirm (?:the )?(appointment change|(?:appointment )?(?:cancellation|reschedule))[.!]?$/);
+  const decision = confirm ?? lower.match(/^(?:discard|cancel) (?:the )?(appointment change|(?:appointment )?(?:cancellation|reschedule)) preview[.!]?$/);
+  if (decision) {
+    const kind = confirm ? "confirm" : "discard";
+    if (decision[1] === "appointment change") return { kind };
+    return { kind, operation: decision[1].endsWith("cancellation") ? "cancel" : "reschedule" };
+  }
 
   const cancel = text.match(CANCEL_APPOINTMENT) ?? text.match(CANCEL_NAME_FIRST);
   if (cancel) return makeProposal("cancel", cancel[1], cancel[2]);
@@ -58,6 +64,13 @@ export function parseWorkforceChatAppointmentChangeIntent(role: WorkforceRoleKey
   if (reschedule) return makeProposal("reschedule", reschedule[1], reschedule[2], reschedule[3]);
 
   // A question about what already happened is not a request to change anything. Exact commands were matched above.
+  const command = lower.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  if (/^(?:confirm|discard|cancel) (?:the )?(?:appointment )?(?:cancellation|reschedule|change)\b/.test(command)) {
+    return {
+      kind: "clarification",
+      message: "No appointment change was submitted. Request a fresh preview for one cancellation or reschedule, then use the exact confirmation shown.",
+    };
+  }
   if (CHANGE_REQUEST.test(text) && APPOINTMENT.test(text) && !asksAboutWhatHappened(command)) {
     return {
       kind: "clarification",

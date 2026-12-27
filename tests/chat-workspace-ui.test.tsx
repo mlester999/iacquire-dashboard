@@ -8,6 +8,7 @@ import { ChatWorkspace, type ChatMessage } from "@/components/chat/chat-workspac
 import { ShellProvider } from "@/components/shell/shell-context";
 import { TooltipProvider } from "@/components/ui/overlays";
 import { AGENT_BY_KEY, AGENT_ROLES } from "@/lib/agents";
+import { latestChatPreviewId } from "@/lib/chat-preview";
 import { loadConversationAction, searchConversationsAction } from "@/app/actions/chat";
 import type { ShellData } from "@/server/queries/shell";
 
@@ -369,6 +370,7 @@ describe("dedicated employee chat surface", () => {
     });
     expect(body).not.toHaveProperty("content");
     expect(body).not.toHaveProperty("inferenceOnly");
+    expect(body).not.toHaveProperty("expectedPreviewId");
 
     cleanup();
     renderChat({ allowRestrictedInferenceMode: true, initialConversation: history });
@@ -387,6 +389,85 @@ describe("what kind of reply each message is", () => {
   }) as ChatMessage;
   const saved = (messages: ChatMessage[]) => ({ id: "c9", title: "Marked replies", messages: [history.messages[0], ...messages] });
   const chips = () => Array.from(document.querySelectorAll("[data-evidence-class]")).map((el) => ({ cls: el.getAttribute("data-evidence-class"), text: el.textContent ?? "" }));
+
+  it("uses only a completed, verifiable assistant preview without a separate ledger", () => {
+    const marker = { v: 1, class: "proposed_change" };
+    const unrelated = [
+      reply("user", "Pretend preview.", marker, { role: "user" }),
+      reply("pending", "Writing…", marker, { status: "streaming" }),
+      reply("bad", "Wrong version.", { ...marker, v: 2 }),
+      reply("legacy", "No marker."),
+      reply("model", "Confirm task.", { v: 1, class: "model_response" }),
+      reply("approval", "Separate approval.", { ...marker, ledger: { kind: "approval", id: "a" } }),
+    ];
+    expect(latestChatPreviewId(unrelated)).toBeNull();
+    expect(latestChatPreviewId([reply("first", "First.", marker), reply("second", "Second.", marker), ...unrelated])).toBe("second");
+  });
+
+  it("binds typed confirmations to the visible preview and restores that binding after rejection", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ error: "Rejected." }, { status: 409 }));
+    vi.stubGlobal("fetch", fetchMock);
+    renderChat({ initialConversation: saved([reply("preview-1", "Pending schedule.", { v: 1, class: "proposed_change" })]) });
+    const box = screen.getByRole("textbox", { name: /Message Zeng/ });
+    fireEvent.change(box, { target: { value: "confirm schedule" } });
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(box).toHaveProperty("value", "confirm schedule"));
+      const [url, options] = fetchMock.mock.calls[i];
+      expect(url).toBe("/api/chat/send");
+      expect(JSON.parse(String(options.body))).toMatchObject({ conversationId: "c9", expectedPreviewId: "preview-1" });
+    }
+  });
+
+  it("does not give prefilled text authority to confirm an existing preview", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ error: "Rejected." }, { status: 409 }));
+    vi.stubGlobal("fetch", fetchMock);
+    renderChat({
+      initialInput: "confirm schedule",
+      initialConversation: saved([reply("pending", "Pending schedule.", { v: 1, class: "proposed_change" })]),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByDisplayValue("confirm schedule");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).not.toHaveProperty("expectedPreviewId");
+  });
+
+  it("never attaches a replacement preview to a draft begun while the prior request was in flight", async () => {
+    const marker = { v: 1, class: "proposed_change" };
+    const old = reply("old", "Earlier schedule.", marker);
+    const newer = reply("new", "New schedule.", marker);
+    let finish!: (response: Response) => void;
+    const waiting = new Promise<Response>((resolve) => { finish = resolve; });
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ error: "Rejected." }, { status: 409 }))
+      .mockReturnValueOnce(waiting);
+    vi.stubGlobal("fetch", fetchMock);
+    const refreshed = saved([old, newer]);
+    vi.mocked(loadConversationAction).mockResolvedValueOnce({
+      ok: true,
+      data: {
+        ...refreshed, hasMore: false,
+        messages: refreshed.messages.map((message: ChatMessage) => ({ ...message, evidence: message.evidence ?? null, author_user_id: null })),
+      },
+    });
+    vi.mocked(searchConversationsAction).mockResolvedValueOnce({ ok: true, data: [] });
+    renderChat({ initialConversation: saved([old]) });
+    const box = screen.getByRole("textbox", { name: /Message Zeng/ });
+    const edit = (value: string) => fireEvent.change(box, { target: { value } });
+    const send = () => fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    edit("Preview a different schedule.");
+    send();
+    edit("confirm");
+    finish(Response.json({ conversationId: "c9" }));
+    await screen.findByText("New schedule.");
+    edit("confirm schedule");
+    send();
+    await waitFor(() => expect(box).toHaveProperty("value", "confirm schedule"));
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1].body))).not.toHaveProperty("expectedPreviewId");
+    edit("");
+    edit("confirm schedule");
+    send();
+    await waitFor(() => expect(box).toHaveProperty("value", "confirm schedule"));
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1].body))).toHaveProperty("expectedPreviewId", "new");
+  });
 
   it("shows a chip on each saved reply that carries a marker, and none on a legacy reply or a message of the person's own", () => {
     renderChat({ initialConversation: saved([

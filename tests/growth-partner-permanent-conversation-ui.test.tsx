@@ -429,6 +429,55 @@ describe("Growth Partner live progress and recovery", () => {
     status: "complete" as const, content: "Saved final reply", workJobRunning: false, workJobId: null, evidence: null,
   };
 
+  const proposal = {
+    ...reply, id: "preview-one", content: "Task preview for the first estimate", runId: null,
+    evidence: { v: 1 as const, class: "proposed_change" as const },
+  };
+
+  it("binds typed confirmation and manual retry to the displayed proposal", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Response.json({ error: "Temporary refusal" }, { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<PermanentGrowthPartnerConversation {...props} initial={{ ...empty, messages: [proposal] }} />);
+    const field = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    fireEvent.change(field, { target: { value: "confirm task" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText("Temporary refusal");
+    expect(field).toHaveProperty("value", "confirm task");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) expect(JSON.parse(call[1].body).expectedPreviewId).toBe(proposal.id);
+  });
+
+  it("never retargets an in-progress confirmation to a different preview on refresh", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Response.json({ error: "Needs review" }, { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const replacement = { ...proposal, id: "preview-two", content: "New estimate", createdAt: "2026-11-07T00:02:00.000Z" };
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({
+      ok: true, data: { ...empty, messages: [proposal, replacement], nextCursor: null },
+    });
+    render(<PermanentGrowthPartnerConversation {...props} initial={{ ...empty, messages: [proposal] }} />);
+    const field = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    fireEvent.change(field, { target: { value: "confirm" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh conversation" }));
+    await screen.findByText("New estimate");
+    fireEvent.change(field, { target: { value: "confirm task" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText("Needs review");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).not.toHaveProperty("expectedPreviewId");
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.change(field, { target: { value: "cancel task" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).expectedPreviewId).toBe(replacement.id);
+  });
+
+  it("does not attach a preview to a prefilled decision", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Response.json({ error: "Needs review" }, { status: 400 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<PermanentGrowthPartnerConversation {...props} initial={{ ...empty, messages: [proposal] }} initialInput="confirm task" />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).not.toHaveProperty("expectedPreviewId");
+  });
+
   it("restores an unacknowledged draft after a silent POST and reuses its ID only on explicit retry", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn()

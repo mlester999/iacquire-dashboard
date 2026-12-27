@@ -215,9 +215,13 @@ function capabilityFor(role: WorkforceRoleKey, task: string): { capability: Capa
 
 /** Deterministic, role-scoped parser. A non-null result is a preview or clarification only. */
 export function parseWorkforceChatScheduleIntent(role: WorkforceRoleKey, content: string): WorkforceChatScheduleIntent {
-  const text = content.replace(/\s+/g, " ").trim().slice(0, 2000);
+  const text = content.replace(/\s+/g, " ").trim();
   const researchOwner = role === "growth_partner" ? "AI Growth Partner" : "Lead Hunter";
   if (!text) return { kind: "none" };
+
+  if (isScheduleConfirmation(text.replace(/[^\p{L}\p{N}]+/gu, " ")) && !isScheduleConfirmation(text)) {
+    return { kind: "clarification", message: "No schedule was changed. Request a fresh preview and use the exact confirmation shown." };
+  }
 
   const scheduleToggle = role === "growth_partner" ? text.match(SCHEDULE_TOGGLE) : null;
   if (scheduleToggle) {
@@ -321,8 +325,8 @@ export function parseWorkforceChatScheduleIntent(role: WorkforceRoleKey, content
 }
 
 export function isScheduleConfirmation(content: string): "confirm" | "cancel" | null {
-  const text = content.toLocaleLowerCase("en-US").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  if (/^(?:confirm schedule|confirm this schedule|create this schedule)$/.test(text)) return "confirm";
-  if (/^(?:cancel schedule|cancel this schedule|discard schedule)$/.test(text)) return "cancel";
+  const text = content.replace(/\s+/g, " ").trim();
+  if (/^(?:confirm schedule|confirm this schedule|create this schedule)[.!]?$/i.test(text)) return "confirm";
+  if (/^(?:cancel schedule|cancel this schedule|discard schedule)[.!]?$/i.test(text)) return "cancel";
   return null;
 }

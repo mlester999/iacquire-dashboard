@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withSystem } from "@/server/db";
 import { RATE_LIMITS } from "@/server/security/rate-limit";
-import { sendChatMessage } from "@/server/chat/service";
+import { sendChatMessage, type SendResult } from "@/server/chat/service";
 import { decideApproval } from "@/server/approvals/service";
 import { bookNativeAppointment, setNativeAppointmentStatus } from "@/server/calendars/booking";
 import { nativeAvailability } from "@/server/calendars/native-availability";
@@ -70,9 +70,12 @@ async function switchOff(h: Harness, role: AgentRoleKey, disabledTools: string[]
   });
 }
 
-async function ask(h: Harness, role: AgentRoleKey, content: string, conversationId?: string) {
+async function ask(h: Harness, role: AgentRoleKey, content: string, preview?: SendResult) {
   await withSystem((db) => db.query("delete from rate_limit_buckets where bucket_key = $1", [`${RATE_LIMITS.agentMessageByUser.name}:${h.a.people.owner.id}`]));
-  const sent = await sendChatMessage(ctxFor(h.a.people.owner, h.a.org, "owner"), { agentRole: role, content, clientMessageId: crypto.randomUUID(), ...(conversationId ? { conversationId } : {}) });
+  const sent = await sendChatMessage(ctxFor(h.a.people.owner, h.a.org, "owner"), {
+    agentRole: role, content, clientMessageId: crypto.randomUUID(),
+    conversationId: preview?.conversationId, expectedPreviewId: preview?.assistantMessageId,
+  });
   const row = (await withSystem((db) => db.query<{ content: string; evidence: EvidenceMarker | null }>("select content, evidence from chat_messages where id = $1 and org_id = $2", [sent.assistantMessageId, h.a.org.id]))).rows[0];
   return { ...sent, reply: row.content, evidence: row.evidence };
 }
@@ -108,7 +111,7 @@ afterAll(async () => {
 });
 
 describe("a booking request in chat", () => {
-  it("is refused with the ability off: no preview, no approval, no booking, and the refusal is recorded", async () => {
+  it("invalidates the old booking preview on a refused replacement and requires a fresh one after access returns", async () => {
     const h = await harness("Router Booking Off Co");
     await contact(h, "Router Prospect");
     const start = await offeredStart(h);
@@ -130,6 +133,23 @@ describe("a booking request in chat", () => {
     expect(await bookings(h)).toBe(0);
     expect(await approvals(h)).toBe(0);
     expect(await denials(h, "chat:booking_request")).toBeGreaterThanOrEqual(1);
+
+    const replacement = await ask(h, "appointment_setter", phrase, on);
+    expect(replacement.conversationId).toBe(on.conversationId);
+    expect(replacement.reply).toMatch(/switched off in Allowed actions/);
+    expect(await pending(on.conversationId, "pending_workforce_booking")).toBeNull();
+    await switchOff(h, "appointment_setter", []);
+    const stale = await ask(h, "appointment_setter", "confirm booking", on);
+    expect(stale.reply).toContain("no pending appointment preview");
+    expect(await bookings(h)).toBe(0);
+    expect(await approvals(h)).toBe(0);
+    const fresh = await ask(h, "appointment_setter", phrase, on);
+    expect(fresh.reply).toContain("Appointment preview");
+    expect(fresh.assistantMessageId).not.toBe(on.assistantMessageId);
+    const submitted = await ask(h, "appointment_setter", "confirm booking", fresh);
+    expect(submitted.reply).toContain("not booked yet");
+    expect(await bookings(h)).toBe(1);
+    expect(await approvals(h)).toBe(1);
   });
 
   it("cannot be confirmed after the ability was switched off, and can once it is switched back on", async () => {
@@ -140,7 +160,7 @@ describe("a booking request in chat", () => {
     expect(preview.reply).toContain("Appointment preview");
 
     await switchOff(h, "appointment_setter", ["appointments.request_change"]);
-    const refused = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const refused = await ask(h, "appointment_setter", "confirm booking", preview);
     expect(refused.reply).toMatch(/switched off in Allowed actions/);
     expect(refused.reply).not.toMatch(/not booked yet|confirmed it/);
     expect(await bookings(h)).toBe(0);
@@ -149,7 +169,7 @@ describe("a booking request in chat", () => {
     expect(await pending(preview.conversationId, "pending_workforce_booking")).toMatchObject({ status: "pending" });
 
     await switchOff(h, "appointment_setter", []);
-    const submitted = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const submitted = await ask(h, "appointment_setter", "confirm booking", preview);
     expect(submitted.reply).toContain("not booked yet");
     expect(await bookings(h)).toBe(1);
     expect(await approvals(h)).toBe(1);
@@ -184,17 +204,25 @@ describe("an appointment change request in chat", () => {
     expect(preview.reply).toContain("Cancellation preview");
 
     await switchOff(h, "appointment_setter", ["appointments.request_change"]);
-    const refusedConfirm = await ask(h, "appointment_setter", "confirm appointment change", preview.conversationId);
+    const refusedConfirm = await ask(h, "appointment_setter", "confirm appointment change", preview);
     expect(refusedConfirm.reply).toMatch(/switched off in Allowed actions/);
     expect(await approvals(h)).toBe(0);
-    const refusedPreview = await ask(h, "appointment_setter", phrase);
+    expect(await pending(preview.conversationId, "pending_workforce_appointment_change")).toMatchObject({ status: "pending" });
+    const refusedPreview = await ask(h, "appointment_setter", phrase, preview);
+    expect(refusedPreview.conversationId).toBe(preview.conversationId);
     expect(refusedPreview.reply).toMatch(/switched off in Allowed actions/);
     expect(refusedPreview.reply).not.toContain("Cancellation preview");
     expect(await pending(refusedPreview.conversationId, "pending_workforce_appointment_change")).toBeNull();
     expect(await denials(h, "chat:appointment_change")).toBeGreaterThanOrEqual(2);
 
     await switchOff(h, "appointment_setter", []);
-    const submitted = await ask(h, "appointment_setter", "confirm appointment change", preview.conversationId);
+    const stale = await ask(h, "appointment_setter", "confirm appointment change", preview);
+    expect(stale.reply).toContain("no appointment change preview");
+    expect(await approvals(h)).toBe(0);
+    const fresh = await ask(h, "appointment_setter", phrase, preview);
+    expect(fresh.reply).toContain("Cancellation preview");
+    expect(fresh.assistantMessageId).not.toBe(preview.assistantMessageId);
+    const submitted = await ask(h, "appointment_setter", "confirm appointment change", fresh);
     expect(submitted.reply).toContain("not changed yet");
     expect(await approvals(h)).toBe(1);
     const card = (await withSystem((db) => db.query<{ reason: string; expected_effect: string }>("select reason, expected_effect from approval_requests where org_id = $1 and kind = 'appointment_change'", [h.a.org.id]))).rows[0];
@@ -212,18 +240,25 @@ describe("a schedule request in chat", () => {
     expect(await pending(preview.conversationId, "pending_workforce_schedule")).toMatchObject({ status: "pending" });
 
     await switchOff(h, "operations_manager", ["tasks.read"]);
-    const refusedConfirm = await ask(h, "operations_manager", "confirm schedule", preview.conversationId);
+    const refusedConfirm = await ask(h, "operations_manager", "confirm schedule", preview);
     expect(refusedConfirm.reply).toMatch(/switched off in Allowed actions/);
     expect(await schedules(h)).toBe(0);
     expect(await pending(preview.conversationId, "pending_workforce_schedule")).toMatchObject({ status: "pending" });
-    const refusedPreview = await ask(h, "operations_manager", phrase);
+    const refusedPreview = await ask(h, "operations_manager", phrase, preview);
+    expect(refusedPreview.conversationId).toBe(preview.conversationId);
     expect(refusedPreview.reply).toMatch(/switched off in Allowed actions/);
     expect(refusedPreview.reply).not.toContain("Schedule preview");
     expect(await pending(refusedPreview.conversationId, "pending_workforce_schedule")).toBeNull();
     expect(await denials(h, "capability:proactive_review")).toBeGreaterThanOrEqual(2);
 
     await switchOff(h, "operations_manager", []);
-    const saved = await ask(h, "operations_manager", "confirm schedule", preview.conversationId);
+    const stale = await ask(h, "operations_manager", "confirm schedule", preview);
+    expect(stale.reply).toContain("no pending schedule preview");
+    expect(await schedules(h)).toBe(0);
+    const fresh = await ask(h, "operations_manager", phrase, preview);
+    expect(fresh.reply).toContain("Schedule preview");
+    expect(fresh.assistantMessageId).not.toBe(preview.assistantMessageId);
+    const saved = await ask(h, "operations_manager", "confirm schedule", fresh);
     expect(saved.reply).toContain("Saved");
     expect(await schedules(h)).toBe(1);
   });
@@ -240,7 +275,7 @@ describe("a booking that lands waiting for the host to confirm it", () => {
     });
     const start = await offeredStart(h);
     const preview = await ask(h, "appointment_setter", `Book an appointment with Waiting Prospect at ${start.iso}`);
-    const result = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const result = await ask(h, "appointment_setter", "confirm booking", preview);
     const booking = (await withSystem((db) => db.query<{ id: string; status: string; appointment_id: string }>("select id, status, appointment_id from appointment_bookings where org_id = $1", [h.a.org.id]))).rows[0];
     expect(booking.status).toBe("booked");
     expect((await withSystem((db) => db.query<{ status: string }>("select status from appointment_refs where id = $1", [booking.appointment_id]))).rows[0].status).toBe("new");
@@ -252,12 +287,12 @@ describe("a booking that lands waiting for the host to confirm it", () => {
     expect(result.evidence).toEqual({ v: 1, class: "approved_write", ledger: { kind: "appointment_booking", id: booking.id } });
 
     // Repeating the confirmation says the same, from the appointment's state now.
-    const again = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const again = await ask(h, "appointment_setter", "confirm booking", preview);
     expect(again.reply).toContain("host has not confirmed it yet");
     expect(again.evidence?.class).toBe("approved_write");
 
     await setNativeAppointmentStatus(h.a.actor("owner"), booking.appointment_id, "confirmed");
-    const settled = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const settled = await ask(h, "appointment_setter", "confirm booking", preview);
     expect(settled.reply).toContain("the calendar confirmed it");
     expect(settled.evidence).toEqual({ v: 1, class: "completed_action", ledger: { kind: "appointment_booking", id: booking.id } });
     expect(await bookings(h)).toBe(1);
@@ -271,7 +306,7 @@ describe("a booking that lands waiting for the host to confirm it", () => {
       await db.query("update agent_instances set mode = 'autonomous' where id = $1", [h.agents.appointment_setter]);
     });
     const preview = await ask(h, "appointment_setter", `Book an appointment with Immediate Prospect at ${(await offeredStart(h)).iso}`);
-    const result = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const result = await ask(h, "appointment_setter", "confirm booking", preview);
     const booking = (await withSystem((db) => db.query<{ id: string }>("select id from appointment_bookings where org_id = $1", [h.a.org.id]))).rows[0];
     expect(result.reply).toContain("The calendar confirmed Immediate Prospect");
     expect(result.evidence).toEqual({ v: 1, class: "completed_action", ledger: { kind: "appointment_booking", id: booking.id } });
@@ -281,7 +316,7 @@ describe("a booking that lands waiting for the host to confirm it", () => {
     const h = await harness("Router Approval Host Co", { requiresConfirmation: true });
     await contact(h, "Approval Prospect");
     const preview = await ask(h, "appointment_setter", `Book an appointment with Approval Prospect at ${(await offeredStart(h)).iso}`);
-    const submitted = await ask(h, "appointment_setter", "confirm booking", preview.conversationId);
+    const submitted = await ask(h, "appointment_setter", "confirm booking", preview);
     expect(submitted.reply).toContain("not booked yet");
     const waiting = (await withSystem((db) => db.query<{ approval_id: string }>("select approval_id from appointment_bookings where org_id = $1", [h.a.org.id]))).rows[0];
     const decided = await decideApproval(ctxFor(h.a.people.owner, h.a.org, "owner"), waiting.approval_id, "approve");

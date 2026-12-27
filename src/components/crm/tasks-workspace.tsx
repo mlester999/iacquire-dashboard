@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Card, EmptyState, Field, Input, Select, Textarea } from "@/components/ui/primitives";
 import { Dialog, Sheet } from "@/components/ui/overlays";
 import { cn } from "@/lib/utils";
+import { taskDateField, taskDateOffset, type TaskDateDraft } from "@/lib/crm/task-dates";
 import { addTaskCommentAction, createTaskAction, searchContactsAction, setTaskStatusAction, taskCommentsAction, updateTaskAction } from "@/app/actions/crm";
 import { RecordPicker, useCrmAction } from "@/components/crm/ui";
 import { PRIORITY_TONE, TaskList } from "@/components/crm/record-panels";
@@ -26,14 +27,44 @@ const VIEWS: Array<{ value: TaskView_; label: string }> = [
 const STATUS_LABEL: Record<TaskStatus, string> = { open: "To do", in_progress: "In progress", done: "Done", cancelled: "Cancelled" };
 const PRIORITIES: TaskPriority[] = ["low", "normal", "high", "urgent"];
 
-/** A datetime-local value in the browser's time zone, and back. */
-function toLocalInput(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+function useTaskDate(timeZone: string, saved: string | null = null) {
+  const [draft, setDraft] = React.useState<TaskDateDraft>();
+  const date = React.useMemo(() => taskDateField(timeZone, saved, draft), [timeZone, saved, draft]);
+  return { ...date, timeZone, setDraft };
 }
-const fromLocalInput = (v: string) => (v ? new Date(v).toISOString() : null);
+
+function TaskDateInput({ id, label, date, disabled, reminder }: {
+  id: string; label: string; date: ReturnType<typeof useTaskDate>; disabled?: boolean; reminder?: boolean;
+}) {
+  const repeated = date.options.length > 1;
+  const helpId = `${id}-help`;
+  return (
+    <Field label={label} htmlFor={id} optional className="min-w-0">
+      <Input
+        id={id} type="datetime-local" className="min-w-0" value={date.value} disabled={disabled}
+        aria-describedby={helpId} aria-invalid={!repeated && !!date.error}
+        onChange={(e) => date.setDraft({ value: e.target.value })}
+      />
+      {repeated && (
+        <Select
+          aria-label={`${label} occurrence`} aria-describedby={helpId} aria-invalid={!!date.error}
+          required disabled={disabled} value={date.selected ?? ""}
+          onChange={(e) => date.setDraft({ value: date.value, occurrence: e.target.value })}
+        >
+          <option value="" disabled>Choose an occurrence</option>
+          {date.options.map((iso, index) => (
+            <option key={iso} value={iso}>{index === 0 ? "First" : "Second"} · {taskDateOffset(iso, date.timeZone)}</option>
+          ))}
+        </Select>
+      )}
+      <div id={helpId} className="space-y-1 text-[13px] leading-relaxed text-muted [overflow-wrap:anywhere]">
+        <p>Workspace time · {date.timeZone}</p>
+        {date.error && <p className="text-danger-ink" role="alert">{date.error}</p>}
+        {reminder && <p>The assignee gets a notification then.</p>}
+      </div>
+    </Field>
+  );
+}
 
 export function TasksWorkspace({
   scope, tasks, counts, members, state, openTask,
@@ -67,7 +98,7 @@ export function TasksWorkspace({
   const search = useUrlSearch(state.q, state, (q) => router.replace(hrefWith({ q: q || null })));
 
   // Keep the open task's details current after a refresh.
-  const current = open ? tasks.find((t) => t.id === open.id) ?? open : null;
+  const current = open ? tasks.find((t) => t.id === open.id) ?? (openTask?.id === open.id ? openTask : open) : null;
 
   return (
     <div className="space-y-4">
@@ -166,18 +197,20 @@ export function TasksWorkspace({
 
 function TaskDialog({ scope, members, onClose }: { scope: CrmScope; members: Array<{ id: string; name: string }>; onClose: () => void }) {
   const { run, busy } = useCrmAction();
-  const [form, setForm] = React.useState({ title: "", description: "", due: "", priority: "normal" as TaskPriority, assigneeId: scope.userId ?? "" });
+  const [form, setForm] = React.useState({ title: "", description: "", priority: "normal" as TaskPriority, assigneeId: scope.userId ?? "" });
+  const due = useTaskDate(scope.timezone);
   const [contact, setContact] = React.useState<{ id: string; name: string } | null>(null);
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()} title="New task" size="md"
-      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button form="task-form" type="submit" disabled={!form.title.trim()} loading={busy("create")}>Create task</Button></>}>
+      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button form="task-form" type="submit" disabled={!form.title.trim() || !!due.error} loading={busy("create")}>Create task</Button></>}>
       <form id="task-form" className="grid gap-3 sm:grid-cols-2" onSubmit={async (e) => {
         e.preventDefault();
-        const r = await run("create", () => createTaskAction(scope.orgId, { title: form.title, description: form.description || null, dueAt: fromLocalInput(form.due), priority: form.priority, assigneeId: form.assigneeId || null, contactId: contact?.id ?? null }), "Task created.");
+        if (due.error) return;
+        const r = await run("create", () => createTaskAction(scope.orgId, { title: form.title, description: form.description || null, dueAt: due.change ?? null, priority: form.priority, assigneeId: form.assigneeId || null, contactId: contact?.id ?? null }), "Task created.");
         if (r) onClose();
       }}>
         <Field label="Title" htmlFor="t-title" className="sm:col-span-2"><Input id="t-title" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} maxLength={200} placeholder="Call back about the quote" autoFocus /></Field>
-        <Field label="Due" htmlFor="t-due" optional><Input id="t-due" type="datetime-local" value={form.due} onChange={(e) => setForm({ ...form, due: e.target.value })} /></Field>
+        <TaskDateInput label="Due" id="t-due" date={due} />
         <Field label="Priority" htmlFor="t-priority"><Select id="t-priority" value={form.priority} onChange={(e) => setForm({ ...form, priority: e.target.value as TaskPriority })}>{PRIORITIES.map((p) => <option key={p} value={p} className="capitalize">{p[0].toUpperCase() + p.slice(1)}</option>)}</Select></Field>
         <Field label="Assignee" htmlFor="t-assignee" className="sm:col-span-2">
           <Select id="t-assignee" value={form.assigneeId} onChange={(e) => setForm({ ...form, assigneeId: e.target.value })}>
@@ -202,7 +235,9 @@ function TaskDialog({ scope, members, onClose }: { scope: CrmScope; members: Arr
 function TaskSheet({ scope, task, members, onClose }: { scope: CrmScope; task: TaskView; members: Array<{ id: string; name: string }>; onClose: () => void }) {
   const { run, busy } = useCrmAction();
   const canManage = !!scope.can["tasks.manage"] && !scope.readOnly;
-  const [form, setForm] = React.useState({ title: task.title, description: task.description ?? "", due: toLocalInput(task.dueAt), remind: toLocalInput(task.remindAt), priority: task.priority, assigneeId: task.assignee?.id ?? "" });
+  const [form, setForm] = React.useState({ title: task.title, description: task.description ?? "", priority: task.priority, assigneeId: task.assignee?.id ?? "" });
+  const due = useTaskDate(scope.timezone, task.dueAt);
+  const remind = useTaskDate(scope.timezone, task.remindAt);
   const [comments, setComments] = React.useState<Array<{ id: string; body: string; author: string | null; mine: boolean; createdAt: string }> | null>(null);
   const [comment, setComment] = React.useState("");
   const [commentsVersion, setCommentsVersion] = React.useState(0);
@@ -215,7 +250,16 @@ function TaskSheet({ scope, task, members, onClose }: { scope: CrmScope; task: T
       live = false;
     };
   }, [scope.orgId, task.id, commentsVersion]);
-  const dirty = form.title !== task.title || form.description !== (task.description ?? "") || form.due !== toLocalInput(task.dueAt) || form.remind !== toLocalInput(task.remindAt) || form.priority !== task.priority || form.assigneeId !== (task.assignee?.id ?? "");
+  // Sending an unchanged reminder would reset its delivery status on the server.
+  const patch = {
+    ...(form.title !== task.title && { title: form.title }),
+    ...(form.description !== (task.description ?? "") && { description: form.description || null }),
+    ...(due.change !== undefined && { dueAt: due.change }),
+    ...(remind.change !== undefined && { remindAt: remind.change }),
+    ...(form.priority !== task.priority && { priority: form.priority }),
+    ...(form.assigneeId !== (task.assignee?.id ?? "") && { assigneeId: form.assigneeId || null }),
+  };
+  const canSave = canManage && Object.keys(patch).length > 0 && !!form.title.trim() && !due.error && !remind.error;
   return (
     <Sheet open onOpenChange={(o) => !o && onClose()} title="Task" description={task.source !== "user" ? <>Created by {task.source === "agent" ? "your AI Growth Partner" : task.source === "workflow" ? "an automation" : "iAcquire"} · <RelativeTime iso={task.createdAt} timezone={scope.timezone} /></> : <>Created <RelativeTime iso={task.createdAt} timezone={scope.timezone} /></>}>
       <div className="space-y-5 p-5">
@@ -229,11 +273,12 @@ function TaskSheet({ scope, task, members, onClose }: { scope: CrmScope; task: T
         </div>
         <form className="grid gap-3 sm:grid-cols-2" onSubmit={async (e) => {
           e.preventDefault();
-          await run("save", () => updateTaskAction(scope.orgId, task.id, { title: form.title, description: form.description || null, dueAt: fromLocalInput(form.due), remindAt: fromLocalInput(form.remind), priority: form.priority, assigneeId: form.assigneeId || null }), "Task saved.");
+          if (!canSave) return;
+          await run("save", () => updateTaskAction(scope.orgId, task.id, patch), "Task saved.");
         }}>
           <Field label="Title" htmlFor="ts-title" className="sm:col-span-2"><Input id="ts-title" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} disabled={!canManage} maxLength={200} /></Field>
-          <Field label="Due" htmlFor="ts-due" optional><Input id="ts-due" type="datetime-local" value={form.due} onChange={(e) => setForm({ ...form, due: e.target.value })} disabled={!canManage} /></Field>
-          <Field label="Remind me" htmlFor="ts-remind" optional hint="The assignee gets a notification then"><Input id="ts-remind" type="datetime-local" value={form.remind} onChange={(e) => setForm({ ...form, remind: e.target.value })} disabled={!canManage} /></Field>
+          <TaskDateInput label="Due" id="ts-due" date={due} disabled={!canManage} />
+          <TaskDateInput label="Remind me" id="ts-remind" date={remind} disabled={!canManage} reminder />
           <Field label="Priority" htmlFor="ts-priority"><Select id="ts-priority" value={form.priority} onChange={(e) => setForm({ ...form, priority: e.target.value as TaskPriority })} disabled={!canManage}>{PRIORITIES.map((p) => <option key={p} value={p}>{p[0].toUpperCase() + p.slice(1)}</option>)}</Select></Field>
           <Field label="Assignee" htmlFor="ts-assignee">
             <Select id="ts-assignee" value={form.assigneeId} onChange={(e) => setForm({ ...form, assigneeId: e.target.value })} disabled={!canManage}>
@@ -242,7 +287,7 @@ function TaskSheet({ scope, task, members, onClose }: { scope: CrmScope; task: T
             </Select>
           </Field>
           <Field label="Details" htmlFor="ts-desc" optional className="sm:col-span-2"><Textarea id="ts-desc" rows={4} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} disabled={!canManage} maxLength={2000} /></Field>
-          {canManage && <div className="flex justify-end sm:col-span-2"><Button type="submit" disabled={!dirty || !form.title.trim()} loading={busy("save")}>Save changes</Button></div>}
+          {canManage && <div className="flex justify-end sm:col-span-2"><Button type="submit" disabled={!canSave} loading={busy("save")}>Save changes</Button></div>}
         </form>
 
         {(task.contact || task.opportunity || task.company) && (

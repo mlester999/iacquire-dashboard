@@ -171,8 +171,27 @@ describe("AI workforce chat schedule intent", () => {
 
   it("only treats clear confirmation phrases as schedule authorization", () => {
     expect(isScheduleConfirmation("confirm schedule")).toBe("confirm");
+    expect(isScheduleConfirmation(" Confirm  this schedule. ")).toBe("confirm");
     expect(isScheduleConfirmation("Create this schedule!")).toBe("confirm");
     expect(isScheduleConfirmation("cancel schedule")).toBe("cancel");
+    expect(isScheduleConfirmation("cancel this schedule.")).toBe("cancel");
+    expect(isScheduleConfirmation("Discard schedule!")).toBe("cancel");
     expect(isScheduleConfirmation("yes, schedule something")).toBeNull();
+  });
+
+  it.each([
+    "confirm schedule?",
+    "create this schedule?!",
+    "“confirm this schedule”",
+    "confirm-schedule",
+    "cancel schedule?",
+    "discard schedule…",
+  ])("asks for clarification instead of treating a question or quote as a decision (case %#)", (text) => {
+    expect(isScheduleConfirmation(text)).toBeNull();
+    expect(parseWorkforceChatScheduleIntent("growth_partner", text).kind).toBe("clarification");
+  });
+
+  it("checks the complete message before interpreting a schedule decision", () => {
+    expect(isScheduleConfirmation("confirm schedule" + ".".repeat(2000) + "do not save")).toBeNull();
   });
 });

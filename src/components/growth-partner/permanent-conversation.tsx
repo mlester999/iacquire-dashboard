@@ -13,6 +13,7 @@ import { EvidenceChip } from "@/components/chat/evidence-chip";
 import { Markdown } from "@/components/markdown";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Badge, Card, CardContent, Input } from "@/components/ui/primitives";
+import { latestChatPreviewId } from "@/lib/chat-preview";
 import { chatDateSeparatorLabel, conversationDateKey, formatChatTime, fullTimestamp } from "@/lib/conversation-time";
 import type { EvidenceMarker } from "@/lib/evidence-class";
 import type { ChatStreamEvent } from "@/server/chat/hub";
@@ -262,7 +263,8 @@ export function PermanentGrowthPartnerConversation({
   const [loadingOlder, setLoadingOlder] = React.useState(false);
   const [searching, setSearching] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
-  const [input, setInput] = React.useState(initialInput ?? "");
+  const [draft, setDraft] = React.useState<{ text: string; previewId: string | null }>({ text: initialInput ?? "", previewId: null });
+  const input = draft.text;
   const [sendBlocker, setSendBlocker] = React.useState(initial?.conversation.sendBlocker);
   const [sending, setSending] = React.useState(false);
   const [stoppingId, setStoppingId] = React.useState<string | null>(null);
@@ -454,10 +456,14 @@ export function PermanentGrowthPartnerConversation({
       ? retryClientMessageId.current.id
       : crypto.randomUUID();
     const localId = clientMessageId ? "local-" + clientMessageId : null;
+    // Preserve the proposal that was visible when typing began. Refreshes, search
+    // results, prefills and automatic recovery must not authorize a different one.
+    const expectedPreviewId = !retry && !results && draft.previewId && draft.previewId === latestChatPreviewId(messages)
+      ? draft.previewId : undefined;
     const undoPending = () => {
       if (!localId) return;
       setMessages((current) => current.filter((message) => message.id !== localId));
-      setInput((current) => current || input);
+      setDraft((current) => current.text ? current : draft);
     };
 
     setIssue("");
@@ -467,7 +473,7 @@ export function PermanentGrowthPartnerConversation({
     scrollToLatest();
     if (localId && clientMessageId) {
       retryClientMessageId.current = { id: clientMessageId, content };
-      setInput("");
+      setDraft({ text: "", previewId: null });
       const createdAt = new Date().toISOString();
       setMessages((current) => [...current, {
         id: localId, role: "user", authorUserId: null, authorLabel: "You", content,
@@ -486,6 +492,7 @@ export function PermanentGrowthPartnerConversation({
         body: JSON.stringify({
           role: "growth_partner", conversationId,
           expectedViewerId: viewerId,
+          expectedPreviewId,
           ...(retry ? { regenerateMessageId: retry.id } : { content, clientMessageId }),
         }),
       }));
@@ -600,7 +607,7 @@ export function PermanentGrowthPartnerConversation({
   ].slice(0, 3);
   const showPrompts = !results && (isEmpty || showIdeas) && (!input.trim() || prompts.some((prompt) => prompt.text === input));
   const applyPrompt = (text: string) => {
-    setInput(text);
+    setDraft({ text, previewId: null });
     setIssue("");
     setShowIdeas(false);
     composerRef.current?.focus();
@@ -728,7 +735,11 @@ export function PermanentGrowthPartnerConversation({
                 id="growth-partner-message"
                 aria-describedby="growth-partner-message-help"
                 value={input}
-                onChange={(event) => setInput(event.target.value)}
+                onChange={(event) => {
+                  const text = event.target.value;
+                  const previewId = !text.trim() || results ? null : input.trim() ? draft.previewId : latestChatPreviewId(messages);
+                  setDraft({ text, previewId });
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !sendBlocker && online) {
                     event.preventDefault();

@@ -39,6 +39,7 @@ import {
 import { type AgentRoleMeta, type AgentStatus } from "@/lib/agents";
 import { deriveEmployeeReadiness, type EmployeeReadiness, type ReadinessExtras } from "@/lib/workforce-readiness";
 import { chatNavTargets } from "@/lib/chat-navigation";
+import { latestChatPreviewId } from "@/lib/chat-preview";
 import { parseEvidenceMarker, type EvidenceMarker } from "@/lib/evidence-class";
 import { operationsManagerRuntimeNotice } from "@/lib/operations-manager-runtime";
 import { detectBrowserTimeZone, resolveChatTimeZone } from "@/lib/chat-timezone";
@@ -245,7 +246,14 @@ export function ChatWorkspace(props: Props) {
     props.activeRunId ? { runId: props.activeRunId, assistantId: null } : null,
   );
   const [activity, setActivity] = React.useState<string | null>(null);
-  const [input, setInput] = React.useState(props.initialInput ?? "");
+  const [draft, setDraft] = React.useState<{ text: string; previewId: string | null }>({ text: props.initialInput ?? "", previewId: null });
+  // Capture the preview when typing starts. A later history refresh cannot retarget a confirmation.
+  const editDraft = (text: string) => {
+    setDraft((current) => ({
+      text,
+      previewId: !text.trim() ? null : current.text.trim() ? current.previewId : latestChatPreviewId(messages),
+    }));
+  };
   const [search, setSearch] = React.useState("");
   const [railOpen, setRailOpen] = React.useState(false);
   const [listState, setListState] = React.useState<ListState>("idle");
@@ -328,6 +336,7 @@ export function ChatWorkspace(props: Props) {
     const res = await loadConversationAction(id);
     if (!res.ok) return toast.error(res.error);
     setConversationId(id);
+    setDraft((current) => ({ ...current, previewId: null }));
     setMessages(res.data.messages as ChatMessage[]);
     setHasMore(Boolean(res.data.hasMore));
     setActivity(null);
@@ -340,6 +349,7 @@ export function ChatWorkspace(props: Props) {
     setRailOpen(false);
     if (streaming) return toast.info("Wait for the current answer to finish, or stop it first.");
     setConversationId(null);
+    setDraft((current) => ({ ...current, previewId: null }));
     setMessages([]);
     setHasMore(false);
     setActivity(null);
@@ -435,11 +445,17 @@ export function ChatWorkspace(props: Props) {
     if ((!content && !opts?.regenerateMessageId) || streaming || !ready) return;
     stickRef.current = true;
     const clientMessageId = crypto.randomUUID();
+    const expectedPreviewId = !opts && draft.previewId && draft.previewId === latestChatPreviewId(messages)
+      ? draft.previewId : undefined;
+    const restoreDraft = () => {
+      if (opts?.regenerateMessageId) return;
+      setDraft((current) => current.text ? current : { text: content, previewId: expectedPreviewId ?? null });
+    };
     let placeholderId: string | null = null;
     if (!opts?.regenerateMessageId) {
       placeholderId = `local-${clientMessageId}`;
       setMessages((prev) => [...prev, { id: placeholderId!, role: "user", content, status: "complete", run_id: null, work_job_id: null, error_code: null, created_at: new Date().toISOString() }]);
-      setInput("");
+      setDraft({ text: "", previewId: null });
     } else {
       setMessages((prev) => prev.filter((m) => m.id !== opts.regenerateMessageId));
     }
@@ -452,13 +468,13 @@ export function ChatWorkspace(props: Props) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(restrictedInference
           ? { role: meta.key, clientMessageId }
-          : { role: meta.key, conversationId, content: opts?.regenerateMessageId ? undefined : content, clientMessageId, regenerateMessageId: opts?.regenerateMessageId }),
+          : { role: meta.key, conversationId, content: opts?.regenerateMessageId ? undefined : content, clientMessageId, regenerateMessageId: opts?.regenerateMessageId, expectedPreviewId }),
       });
     } catch {
       setStreaming(null);
       toast.error("Network problem — your message wasn't sent.");
       if (placeholderId) setMessages((prev) => prev.filter((m) => m.id !== placeholderId));
-      setInput(content);
+      restoreDraft();
       return;
     }
     if (res.ok && res.headers.get("content-type")?.includes("application/json")) {
@@ -468,7 +484,7 @@ export function ChatWorkspace(props: Props) {
       setStreaming(null);
       if (!data?.conversationId) {
         if (placeholderId) setMessages((prev) => prev.filter((m) => m.id !== placeholderId));
-        setInput(content);
+        restoreDraft();
         toast.error(data?.error ?? "Something went wrong.");
         return;
       }
@@ -483,7 +499,7 @@ export function ChatWorkspace(props: Props) {
       const data = await res.json().catch(() => ({ error: "Something went wrong." }));
       setStreaming(null);
       if (placeholderId) setMessages((prev) => prev.filter((m) => m.id !== placeholderId));
-      setInput(content);
+      restoreDraft();
       toast.error(data.error ?? "Something went wrong.");
       return;
     }
@@ -667,9 +683,9 @@ export function ChatWorkspace(props: Props) {
 
         {ready ? (
           <Composer
-            value={input}
-            onChange={setInput}
-            onSend={() => send(input)}
+            value={draft.text}
+            onChange={editDraft}
+            onSend={() => send(draft.text)}
             onStop={stop}
             streaming={Boolean(streaming)}
             canStop={Boolean(streaming?.runId)}

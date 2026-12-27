@@ -10,7 +10,7 @@ import { RATE_LIMITS } from "@/server/security/rate-limit";
 import { AGENT_ROLE_KEYS, type AgentRoleKey } from "@/lib/agents";
 import { parseEvidenceMarker, type EvidenceMarker } from "@/lib/evidence-class";
 import type { EmployeeEvidence } from "@/lib/employee-evidence";
-import { getConversation, sendChatMessage } from "@/server/chat/service";
+import { getConversation, sendChatMessage, type SendResult } from "@/server/chat/service";
 import { subscribe, type ChatStreamEvent } from "@/server/chat/hub";
 import { connectHermesProfile, createConfigVersion, runHealthCheck } from "@/server/workforce/service";
 import { defaultSettings } from "@/server/workforce/compiler";
@@ -37,10 +37,13 @@ const stored = async (id: string) => (await withSystem((db) => db.query<StoredMe
 async function resetRateLimit(userId: string) {
   await withSystem((db) => db.query("delete from rate_limit_buckets where bucket_key = $1", [`${RATE_LIMITS.agentMessageByUser.name}:${userId}`]));
 }
-async function say(user: typeof owner, role: "owner" | "member", agentRole: AgentRoleKey, content: string, conversationId?: string | null, ctxEdit?: (ctx: ReturnType<typeof ctxFor>) => ReturnType<typeof ctxFor>) {
+async function say(user: typeof owner, role: "owner" | "member", agentRole: AgentRoleKey, content: string, preview?: SendResult | null, ctxEdit?: (ctx: ReturnType<typeof ctxFor>) => ReturnType<typeof ctxFor>) {
   await resetRateLimit(user.id);
   const base = ctxFor(user, org, role);
-  return sendChatMessage(ctxEdit ? ctxEdit(base) : base, { agentRole, content, conversationId: conversationId ?? undefined, clientMessageId: crypto.randomUUID() });
+  return sendChatMessage(ctxEdit ? ctxEdit(base) : base, {
+    agentRole, content, clientMessageId: crypto.randomUUID(),
+    conversationId: preview?.conversationId, expectedPreviewId: preview?.assistantMessageId,
+  });
 }
 async function waitForMessage(id: string, timeoutMs = 10_000) {
   const start = Date.now();
@@ -228,14 +231,14 @@ describe("a schedule", () => {
     expect(previewRow.evidence).toEqual({ v: 1, class: "proposed_change" });
     expect((await withSystem((db) => db.query("select id from ai_work_schedules where org_id = $1", [org.id]))).rows).toHaveLength(0);
 
-    const confirm = await say(owner, "owner", "operations_manager", "confirm schedule", preview.conversationId);
+    const confirm = await say(owner, "owner", "operations_manager", "confirm schedule", preview);
     const schedule = (await withSystem((db) => db.query<{ id: string }>("select id from ai_work_schedules where org_id = $1 and agent_instance_id = $2", [org.id, agents.operations_manager]))).rows;
     expect(schedule).toHaveLength(1);
     const saved = await stored(confirm.assistantMessageId);
     expect(saved.content).toContain("Saved");
     expect(saved.evidence).toEqual({ v: 1, class: "approved_write", ledger: { kind: "schedule", id: schedule[0].id } });
 
-    const repeat = await say(owner, "owner", "operations_manager", "confirm schedule", preview.conversationId);
+    const repeat = await say(owner, "owner", "operations_manager", "confirm schedule", preview);
     expect((await stored(repeat.assistantMessageId)).evidence).toEqual({ v: 1, class: "system_notice" });
   });
 });
@@ -250,7 +253,7 @@ describe("a booking", () => {
     expect(previewRow.content).toContain("Appointment preview");
     expect(previewRow.evidence).toEqual({ v: 1, class: "proposed_change" });
 
-    const confirm = await say(owner, "owner", "appointment_setter", "confirm booking", preview.conversationId);
+    const confirm = await say(owner, "owner", "appointment_setter", "confirm booking", preview);
     const booking = (await withSystem((db) => db.query<{ id: string; status: string; approval_id: string }>("select id, status, approval_id from appointment_bookings where org_id = $1 and contact_id = $2", [org.id, contact.rows[0].id]))).rows[0];
     expect(booking.status).toBe("awaiting_approval");
     const result = await stored(confirm.assistantMessageId);
@@ -258,7 +261,7 @@ describe("a booking", () => {
     // Waiting for a person is not a completed action; the marker names the approval that holds it.
     expect(result.evidence).toEqual({ v: 1, class: "proposed_change", ledger: { kind: "approval", id: booking.approval_id } });
 
-    const repeat = await say(owner, "owner", "appointment_setter", "confirm booking", preview.conversationId);
+    const repeat = await say(owner, "owner", "appointment_setter", "confirm booking", preview);
     const again = await stored(repeat.assistantMessageId);
     expect(again.content).toContain("already waiting");
     expect(again.evidence?.class).toBe("proposed_change");
@@ -279,7 +282,7 @@ describe("a booking", () => {
       const preview = await say(owner, "owner", "appointment_setter", `Book an appointment with Marker Booked Contact at ${startAt.toISOString().slice(0, 16)}Z`);
       expect((await stored(preview.assistantMessageId)).evidence).toEqual({ v: 1, class: "proposed_change" });
 
-      const confirm = await say(owner, "owner", "appointment_setter", "confirm booking", preview.conversationId);
+      const confirm = await say(owner, "owner", "appointment_setter", "confirm booking", preview);
       const booking = (await withSystem((db) => db.query<{ id: string; status: string }>("select id, status from appointment_bookings where org_id = $1 and contact_id = $2", [org.id, contact.rows[0].id]))).rows[0];
       expect(booking.status).toBe("booked");
       const done = await stored(confirm.assistantMessageId);
@@ -287,7 +290,7 @@ describe("a booking", () => {
       expect(done.evidence).toEqual({ v: 1, class: "completed_action", ledger: { kind: "appointment_booking", id: booking.id } });
 
       // Confirming again repeats nothing, and says what is true with the same marker.
-      const repeat = await say(owner, "owner", "appointment_setter", "confirm booking", preview.conversationId);
+      const repeat = await say(owner, "owner", "appointment_setter", "confirm booking", preview);
       const again = await stored(repeat.assistantMessageId);
       expect(again.content).toContain("already submitted and the calendar confirmed it");
       expect(again.evidence).toEqual(done.evidence);
@@ -332,7 +335,7 @@ describe("an appointment change", () => {
     expect(previewRow.content).toContain("Cancellation preview");
     expect(previewRow.evidence).toEqual({ v: 1, class: "proposed_change" });
 
-    const confirm = await say(member, "member", "appointment_setter", "confirm appointment change", preview.conversationId);
+    const confirm = await say(member, "member", "appointment_setter", "confirm appointment change", preview);
     const approval = (await withSystem((db) => db.query<{ id: string }>("select id from approval_requests where org_id = $1 and kind = 'appointment_change' and target_id = $2", [org.id, appointment.rows[0].id]))).rows[0];
     const submitted = await stored(confirm.assistantMessageId);
     expect(submitted.content).toContain("not changed yet");
@@ -420,9 +423,10 @@ describe("every place that writes an assistant row stamps a marker", () => {
         at = text.indexOf("insert into chat_messages", at + 10);
       }
     }
-    // service.ts: the model placeholders, the schedule and general replies, and the Growth Partner stream; the other files persist approval, handoff, lead-research and report evidence.
+    // Chat has two streaming inserts, one general reply and one shared preview
+    // insert for schedules, tasks, bookings and appointment changes.
     expect(sites.sort()).toEqual([
-      "server/approvals/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/workforce-handoff.ts", "server/leads/research-job.ts", "server/workforce/reports.ts",
+      "server/approvals/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/service.ts", "server/chat/workforce-handoff.ts", "server/leads/research-job.ts", "server/workforce/reports.ts",
     ]);
   });
 });
