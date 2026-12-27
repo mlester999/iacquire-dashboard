@@ -52,6 +52,26 @@ beforeEach(() => {
 });
 
 describe("internal workforce job endpoint", () => {
+  it("blocks reading, cancellation and retries if the user or workspace changed in another tab", async () => {
+    const ctx = context("client", "none");
+    routeState.ctx = ctx;
+    const valid = { "x-work-workspace": ctx.org.orgId, "x-work-viewer": ctx.user.id };
+    for (const headers of [{ ...valid, "x-work-viewer": "old" }, { ...valid, "x-work-workspace": "old" }]) {
+      const read = await GET(new Request(BASE, { headers }), params);
+      expect(read.status).toBe(409);
+      expect(read.headers.get("Cache-Control")).toBe("private, no-store");
+      for (const action of ["cancel", "retry"]) {
+        const response = await POST(new Request(BASE, { method: "POST", headers, body: JSON.stringify({ action }) }), params);
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ code: "conflict" });
+      }
+    }
+    expect(routeState.getWorkJobView).not.toHaveBeenCalled();
+    expect(routeState.cancelWorkJob).not.toHaveBeenCalled();
+    expect(routeState.retryWorkJobForUser).not.toHaveBeenCalled();
+    expect((await GET(new Request(BASE, { headers: valid }), params)).status).toBe(200);
+  });
+
   it("blocks agency staff from reading job results or controlling jobs", async () => {
     const read = await GET(new Request(BASE), params);
     const cancel = await POST(new Request(BASE, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel" }) }), params);

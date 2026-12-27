@@ -1087,15 +1087,17 @@ function employeesStep(f: LaunchFacts, clock: Clock): LaunchStep {
 function verificationStep(f: LaunchFacts, clock: Clock): LaunchStep {
   if (f.growthPartner) {
     const partner = f.growthPartner;
-    const verification: LaunchItem = partner.runtimeReady
+    const verification: LaunchItem = partner.status === "paused"
+      ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "The AI Growth Partner is paused. iAcquire needs to review its runtime state before work resumes." }
+      : partner.status === "migration_required"
+      ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "The switch to one AI Growth Partner still needs review. Existing conversations and profiles are preserved." }
+      : partner.runtimeReady
       ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "done", required: true, owner: "system", detail: "The dedicated profile, identity, permitted tools and connection have passed their live checks." }
       : partner.healthFailed
         ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "The latest profile or tool check did not pass. iAcquire can review the recorded result and retry." }
         : partner.provisioning === "failed"
           ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "Preparing the dedicated profile did not finish. iAcquire can review the setup request and retry." }
-          : partner.status === "paused"
-            ? { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "action_required", required: true, owner: "iacquire", detail: "The AI Growth Partner is paused. iAcquire needs to review its runtime state before work resumes." }
-            : { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "in_progress", required: true, owner: "iacquire", detail: partner.profileConnected ? "The profile is linked; its identity, tools and connection still need a passing check." : "iAcquire is preparing a dedicated profile for your workspace." };
+          : { key: "growth_partner.runtime", label: "Runtime identity and tool checks", state: "in_progress", required: true, owner: "iacquire", detail: partner.profileConnected ? "The profile is linked. Its identity, tools and connection still need a passing check." : "iAcquire is preparing a dedicated profile for your workspace." };
     return { key: "verification", title: "Partner verification", ...summarize([item(verification)]) };
   }
   const verification = new Map(f.verification.map((v) => [v.role, v]));

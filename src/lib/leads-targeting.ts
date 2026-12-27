@@ -4,19 +4,31 @@ import { z } from "zod";
 export const INFLUENCER_RESEARCH_AVAILABLE = false;
 export const INFLUENCER_PLATFORM_ADAPTERS: readonly string[] = [];
 
-const list = (max: number) => z.array(z.string().trim().min(1).max(120)).max(max).default([]);
+export const TARGETING_TAG_LENGTH = 120;
+export const TARGETING_TAG_LIMITS = {
+  industries: 15,
+  countries: 15,
+  regions: 20,
+  servicesNeeded: 15,
+  keywords: 20,
+  buyingSignals: 15,
+  excluded: 30,
+} as const;
+export type TargetingTag = keyof typeof TARGETING_TAG_LIMITS;
+export const TARGETING_CHANGED = "The saved targeting rules changed while you were editing. Your draft is still here.";
+const list = (key: TargetingTag) => z.array(z.string().trim().min(1).max(TARGETING_TAG_LENGTH)).max(TARGETING_TAG_LIMITS[key]).default([]);
 
 /** Lead targeting rules captured in the Leads workspace. Company-provided data only. */
 export const targetingSchema = z.object({
-  industries: list(15),
-  countries: list(15),
-  regions: list(20),
+  industries: list("industries"),
+  countries: list("countries"),
+  regions: list("regions"),
   businessSize: z.enum(["any", "solo", "2-10", "11-50", "51-200", "200+"]).default("any"),
-  servicesNeeded: list(15),
-  keywords: list(20),
+  servicesNeeded: list("servicesNeeded"),
+  keywords: list("keywords"),
   customerType: z.enum(["b2b", "b2c", "both"]).default("b2b"),
-  buyingSignals: list(15),
-  excluded: list(30),
+  buyingSignals: list("buyingSignals"),
+  excluded: list("excluded"),
   minimumCriteria: z.string().trim().max(1000).default(""),
   influencer: z
     .object({

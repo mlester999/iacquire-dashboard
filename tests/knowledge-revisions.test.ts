@@ -6,7 +6,7 @@ import { defaultSettings } from "@/server/workforce/compiler";
 import { buildRunInstructions, createConfigVersion } from "@/server/workforce/service";
 import { buildExport } from "@/server/offboarding/export";
 import { readZip } from "@/server/offboarding/zip";
-import { decideHeldKnowledge, getKnowledge, listKnowledgeRevisions, restoreKnowledgeRevision, saveKnowledgeSection } from "@/server/knowledge/service";
+import { decideHeldKnowledge, getKnowledge, listHeldKnowledge, listKnowledgeRevisions, restoreKnowledgeRevision, saveKnowledgeSection } from "@/server/knowledge/service";
 import { seedKnowledgeFromAnswers } from "@/server/onboarding/employee-sync";
 import { getDashboard } from "@/server/queries/dashboard";
 import { addMember, agentId, createOrg, createUser, ctxFor } from "./support/fixtures";
@@ -47,8 +47,10 @@ const row = async (section: string, orgId = org.id) =>
       [orgId, section],
     ),
   )).rows[0];
-const decide = (section: string, approve: boolean, orgId = org.id) =>
-  withSystem((db) => decideHeldKnowledge(db, { orgId, section, approve, agencyUserId: admin.id }));
+const decide = async (section: string, approve: boolean, orgId = org.id) => {
+  const review = (await withSystem((db) => listHeldKnowledge(db, orgId, admin.id))).find((row) => row.section === section);
+  return withSystem((db) => decideHeldKnowledge(db, { orgId, section, approve, agencyUserId: admin.id, expectedReview: review?.review_version ?? "" }));
+};
 const history = (section: string) => listKnowledgeRevisions(ctx, section);
 
 describe("every save is a revision", () => {
@@ -360,7 +362,7 @@ describe("the onboarding seeder uses the same writer", () => {
     expect((await seed(o, u, `${FLAGGED} SEED-FLAGGED`)).written).toEqual([]);
     expect(await revisionsOf(o.id)).toHaveLength(2);
 
-    await withSystem((db) => decideHeldKnowledge(db, { orgId: o.id, section: "business_description", approve: false, agencyUserId: admin.id }));
+    await decide("business_description", false, o.id);
     expect(await sectionOf(o.id)).toMatchObject({ content: "We install roofs in Chicago SEED-APPROVED", review_status: "approved", pending_content: null });
     expect((await revisionsOf(o.id)).map((r) => r.review_status)).toEqual(["approved", "rejected"]);
   });
@@ -406,9 +408,9 @@ describe("the dashboard", () => {
     await saveKnowledgeSection(c, "policies", `${FLAGGED} DASH-WAITING`);
     expect(await alert()).toBe(true);
     await saveKnowledgeSection(c, "faq", `${FLAGGED} DASH-FIRST-SAVE`);
-    await withSystem((db) => decideHeldKnowledge(db, { orgId: o.id, section: "policies", approve: false, agencyUserId: admin.id }));
+    await decide("policies", false, o.id);
     expect(await alert()).toBe(true);
-    await withSystem((db) => decideHeldKnowledge(db, { orgId: o.id, section: "faq", approve: true, agencyUserId: admin.id }));
+    await decide("faq", true, o.id);
     expect(await alert()).toBe(false);
   });
 });

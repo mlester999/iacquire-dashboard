@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { getGrowthPartnerConversationPage } from "@/server/ai-growth-partner/service";
+import { getGrowthPartnerConversationPage, searchGrowthPartnerConversation } from "@/server/ai-growth-partner/service";
 import { withSystem, withUser } from "@/server/db";
 import { addMember, createOrg, createUser, ctxFor } from "./support/fixtures";
 
@@ -32,6 +32,38 @@ async function createPermanentThread() {
 }
 
 describe("Growth Partner conversation paging and recovery", () => {
+  it("exposes the shared thread without inviting a send on an unconnected profile", async () => {
+    const { ctx, thread } = await createPermanentThread();
+    const history = await getGrowthPartnerConversationPage(ctx);
+    expect(history?.conversation).toMatchObject({ id: thread.id, sendBlocker: "setup" });
+    expect(history?.conversation).not.toHaveProperty("credential_id");
+    expect(history?.conversation).not.toHaveProperty("hermes_profile");
+  });
+
+  it("rejects a stale thread before returning history, search results or repairing messages", async () => {
+    const { org, thread, ctx, runtime, owner } = await createPermanentThread();
+    const oldThreadId = randomUUID();
+    const messageId = await withSystem(async (db) => {
+      const run = await db.query<{ id: string }>(
+        `insert into agent_runs (org_id, agent_instance_id, user_id, purpose, idempotency_key, status, started_at)
+         values ($1, $2, $3, 'chat', $4, 'failed', now()) returning id`,
+        [org.id, runtime, owner.id, randomUUID()],
+      );
+      const message = await db.query<{ id: string }>(
+        `insert into chat_messages (conversation_id, org_id, role, content, status, run_id)
+         values ($1, $2, 'assistant', 'Current thread only', 'streaming', $3) returning id`,
+        [thread.id, org.id, run.rows[0].id],
+      );
+      return message.rows[0].id;
+    });
+    await expect(getGrowthPartnerConversationPage(ctx, undefined, oldThreadId)).rejects.toMatchObject({ code: "conflict" });
+    await expect(searchGrowthPartnerConversation(ctx, "Current thread", oldThreadId)).rejects.toMatchObject({ code: "conflict" });
+    const stored = await withSystem((db) => db.query<{ status: string }>("select status from chat_messages where id = $1", [messageId]));
+    expect(stored.rows[0].status).toBe("streaming");
+    expect((await getGrowthPartnerConversationPage(ctx, undefined, thread.id))?.messages[0]).toMatchObject({ id: messageId, status: "failed" });
+    expect(await searchGrowthPartnerConversation(ctx, "Current thread", thread.id)).toHaveLength(1);
+  });
+
   it("pages through equal timestamps with a stable (created_at, id) cursor and no gaps", async () => {
     const { org, owner, thread, ctx } = await createPermanentThread();
     const createdAt = new Date("2026-05-01T10:00:00.000Z");
@@ -61,6 +93,37 @@ describe("Growth Partner conversation paging and recovery", () => {
 
     expect(collected).toEqual(expectedIds);
     expect(new Set(collected).size).toBe(75);
+  });
+
+  it("only offers a retry when the sender's exact original question is still linked", async () => {
+    const { org, owner, runtime, thread, ctx } = await createPermanentThread();
+    const runId = randomUUID();
+    const replyId = randomUUID();
+    await withSystem(async (db) => {
+      await db.query(
+        `insert into agent_runs (id, org_id, agent_instance_id, user_id, conversation_id, purpose, idempotency_key, status)
+         values ($1, $2, $3, $4, $5, 'chat', $6, 'failed')`,
+        [runId, org.id, runtime, owner.id, thread.id, randomUUID()],
+      );
+      await db.query(
+        `insert into chat_messages (id, conversation_id, org_id, role, content, status, run_id)
+         values ($1, $2, $3, 'assistant', '', 'failed', $4)`,
+        [replyId, thread.id, org.id, runId],
+      );
+      await db.query("update agent_runs set assistant_message_id = $1 where id = $2", [replyId, runId]);
+    });
+    const reply = async () => (await getGrowthPartnerConversationPage(ctx))?.messages.find((item) => item.id === replyId);
+    const linkQuestion = () => withSystem((db) => db.query(
+      `insert into chat_messages (conversation_id, org_id, role, content, author_user_id, run_id)
+       values ($1, $2, 'user', 'Which leads are due?', $3, $4)`,
+      [thread.id, org.id, owner.id, runId],
+    ));
+    await linkQuestion();
+    expect(await reply()).toMatchObject({ canControlRun: true, retryable: true });
+    await linkQuestion();
+    expect(await reply()).toMatchObject({ canControlRun: true, retryable: false });
+    await withSystem((db) => db.query("update chat_messages set run_id = null where run_id = $1 and role = 'user'", [runId]));
+    expect(await reply()).toMatchObject({ canControlRun: true, retryable: false });
   });
 
   it("repairs terminal and timed-out streams while leaving a live run alone", async () => {

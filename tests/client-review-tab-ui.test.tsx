@@ -8,7 +8,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 const actions = vi.hoisted(() => {
   const ok = () => vi.fn(async (..._args: unknown[]) => ({ ok: true as const }));
   return {
-    decideHeldKnowledgeAction: ok(), decideHeldEmployeeNoteAction: ok(), decideHeldDocumentAction: ok(),
+    decideHeldKnowledgeAction: vi.fn(async (..._args: unknown[]): Promise<{ ok: true } | { ok: false; code: string; error: string }> => ({ ok: true })),
+    decideHeldEmployeeNoteAction: ok(), decideHeldDocumentAction: ok(),
     // The rest of what the page imports, never used here.
     decideHeldVersionAction: ok(), assignStaffAction: ok(), connectHermesAction: ok(), healthCheckAction: ok(), inviteClientUserAction: ok(), provisioningBundleAction: ok(),
     requeueProvisioningAction: ok(), revokeInvitationAction: ok(), setAgentEnabledAction: ok(), setGhlMappingAction: ok(), setTenantStatusAction: ok(),
@@ -16,7 +17,8 @@ const actions = vi.hoisted(() => {
   };
 });
 vi.mock("@/app/(admin)/admin/actions", () => actions);
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh() {}, push() {}, replace() {} }), usePathname: () => "/admin/clients/o1" }));
+const refresh = vi.hoisted(() => vi.fn());
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh, push() {}, replace() {} }), usePathname: () => "/admin/clients/o1" }));
 vi.mock("next/link", () => ({ default: ({ children, href, ...rest }: { children: React.ReactNode; href: string }) => <a href={href} {...rest}>{children}</a> }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), warning: vi.fn(), success: vi.fn() } }));
 
@@ -29,7 +31,7 @@ function detail(over: Partial<TenantDetail> = {}): TenantDetail {
   return {
     org: { id: ORG },
     heldVersions: [],
-    heldKnowledge: [{ section: "policies", content: "A waiting edit about refunds.", risk_flags: ["prompt_injection"], updated_at: at }],
+    heldKnowledge: [{ section: "policies", content: "A waiting edit about refunds.", risk_flags: ["prompt_injection"], updated_at: at, review_version: "version-a" }],
     heldNotes: [{ id: "note-1", agent_id: "a1", agent_role: "sales_assistant", title: "Discount rule", content: "A held note.", risk_flags: ["prompt_injection"], updated_at: at }],
     heldDocuments: [
       { id: "doc-1", filename: "price-list.txt", scope: "shared", agent_role: null, held_text: "Held document text.", risk_flags: ["prompt_injection"], created_at: at },
@@ -41,6 +43,7 @@ function detail(over: Partial<TenantDetail> = {}): TenantDetail {
 }
 
 beforeEach(() => {
+  refresh.mockClear();
   for (const fn of Object.values(actions)) fn.mockClear();
 });
 afterEach(cleanup);
@@ -52,9 +55,9 @@ describe("the Reviews tab", () => {
     render(<ReviewsTab data={detail()} timeZone="UTC" canDecide />);
 
     fireEvent.click(within(cardOf(/Knowledge · Policies/)).getByRole("button", { name: "Approve" }));
-    await waitFor(() => expect(actions.decideHeldKnowledgeAction).toHaveBeenCalledWith(ORG, "policies", true));
+    await waitFor(() => expect(actions.decideHeldKnowledgeAction).toHaveBeenCalledWith(ORG, "policies", true, "version-a"));
     fireEvent.click(within(cardOf(/Knowledge · Policies/)).getByRole("button", { name: "Reject" }));
-    await waitFor(() => expect(actions.decideHeldKnowledgeAction).toHaveBeenCalledWith(ORG, "policies", false));
+    await waitFor(() => expect(actions.decideHeldKnowledgeAction).toHaveBeenCalledWith(ORG, "policies", false, "version-a"));
 
     fireEvent.click(within(cardOf(/Profile note · Previous profile · Sales Assistant · Discount rule/)).getByRole("button", { name: "Reject" }));
     await waitFor(() => expect(actions.decideHeldEmployeeNoteAction).toHaveBeenCalledWith(ORG, "note-1", false));
@@ -67,6 +70,34 @@ describe("the Reviews tab", () => {
     await waitFor(() => expect(actions.decideHeldDocumentAction).toHaveBeenCalledWith(ORG, "doc-1", false));
     expect(screen.getByText("Held document text.")).toBeTruthy();
     expect(screen.getByText("Shared across workspace profiles")).toBeTruthy();
+  });
+
+  it("requires a fresh section before another decision after a conflict", async () => {
+    actions.decideHeldKnowledgeAction.mockResolvedValueOnce({ ok: false, code: "conflict", error: "This section changed." });
+    const { rerender } = render(<ReviewsTab data={detail()} timeZone="UTC" canDecide />);
+    const card = () => within(cardOf(/Knowledge · Policies/));
+    fireEvent.click(card().getByRole("button", { name: "Approve" }));
+    expect((await card().findByRole("alert")).textContent).toContain("This section changed.");
+    expect(card().queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(card().queryByRole("button", { name: "Reject" })).toBeNull();
+    fireEvent.click(card().getByRole("button", { name: "Refresh reviews" }));
+    expect(refresh).toHaveBeenCalledOnce();
+    const replacement = { ...detail().heldKnowledge[0], content: "Updated policy", review_version: "version-b" };
+    rerender(<ReviewsTab data={detail({ heldKnowledge: [replacement] })} timeZone="UTC" canDecide />);
+    expect(card().getByText("Updated policy")).toBeTruthy();
+    fireEvent.click(card().getByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(actions.decideHeldKnowledgeAction).toHaveBeenLastCalledWith(ORG, "policies", false, "version-b"));
+  });
+
+  it("withdraws a stale preview and refreshes reviews if access ended", async () => {
+    actions.decideHeldKnowledgeAction.mockResolvedValueOnce({ ok: false, code: "forbidden", error: "Support session required." });
+    render(<ReviewsTab data={detail()} timeZone="UTC" canDecide />);
+    const card = within(cardOf(/Knowledge · Policies/));
+    fireEvent.click(card.getByRole("button", { name: "Reject" }));
+    expect((await card.findByRole("alert")).textContent).toContain("Support session required.");
+    expect(screen.queryByText("A waiting edit about refunds.")).toBeNull();
+    expect(card.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
   it("lets a document held before its text was kept be rejected only, and says why", async () => {

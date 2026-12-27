@@ -52,7 +52,6 @@ const KNOWN_JSON_PARSES = [
   "src/app/api/aqi/tutorials/[slug]/route.ts",
   "src/app/api/aqi/tutorials/route.ts",
   "src/app/api/automation-studio/[id]/chat/route.ts",
-  "src/app/api/chat/send/route.ts",
   "src/app/api/help/route.ts",
   "src/app/api/inbox/conversations/[id]/assist/route.ts",
   "src/app/api/work/jobs/[id]/route.ts",
@@ -70,6 +69,7 @@ describe("every API route reads a file or free-text body with a ceiling", () => 
       "src/app/api/knowledge/upload/route.ts",
       "src/app/api/support/uploads/route.ts",
       "src/app/api/onboarding/suggest/route.ts",
+      "src/app/api/chat/send/route.ts",
     ]) expect(names, expected).toContain(expected);
   });
 

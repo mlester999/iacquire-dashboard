@@ -81,7 +81,7 @@ export async function listTriggers(ctx: OrgContext): Promise<TriggerView[]> {
   });
 }
 
-export async function saveTrigger(ctx: OrgContext, input: { eventType: string; enabled: boolean }): Promise<{ id: string; enabled: boolean }> {
+export async function saveTrigger(ctx: OrgContext, input: { eventType: string; enabled: boolean; createOnly?: boolean }): Promise<{ id: string; enabled: boolean }> {
   if (!ctx.can("agents.configure")) throw new AppError("forbidden", "Only owners and admins can manage AI triggers.");
   const capability = TRIGGER_EVENT_CAPABILITIES[input.eventType];
   const definition = assertTriggerAccess(ctx, input.eventType, capability);
@@ -109,9 +109,11 @@ export async function saveTrigger(ctx: OrgContext, input: { eventType: string; e
          enabled = excluded.enabled,
          last_event_id = case when excluded.enabled then excluded.last_event_id else ai_work_triggers.last_event_id end,
          updated_at = now()
+       where not $8::boolean
        returning id, enabled`,
-      [ctx.org.orgId, agent.agentId, ctx.user.id, capability, input.eventType, Boolean(input.enabled), latestEventId],
+      [ctx.org.orgId, agent.agentId, ctx.user.id, capability, input.eventType, Boolean(input.enabled), latestEventId, input.createOnly === true],
     );
+    if (!rows[0]) throw new AppError("conflict", "A trigger already exists for this event. Refresh the board to manage it.");
     await recordAudit({
       orgId: ctx.org.orgId,
       actorUserId: ctx.user.id,

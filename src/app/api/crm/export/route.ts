@@ -3,7 +3,7 @@ import { toPublicError } from "@/server/errors";
 import { consumeRateLimit } from "@/server/security/rate-limit";
 import { resolveCrmActor } from "@/server/crm/request";
 import { exportContactsCsv } from "@/server/crm/exports";
-import { decodeFilter } from "@/lib/crm/filter-codec";
+import { parseContactView } from "@/lib/crm/contact-view";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -19,15 +19,23 @@ export async function GET(req: Request) {
   try {
     const url = new URL(req.url);
     const orgParam = url.searchParams.get("org");
-    const list = url.searchParams.get("list");
-    const actor = await resolveCrmActor(orgParam && UUID.test(orgParam) ? orgParam : null, "contacts.export");
+    const workspace = url.searchParams.get("workspaceId");
+    const viewer = url.searchParams.get("viewerId");
+    const view = parseContactView(Object.fromEntries(url.searchParams));
+    if (!view || (orgParam !== null && !UUID.test(orgParam)) || Array.from(url.searchParams.keys()).some((key) => url.searchParams.getAll(key).length > 1)) {
+      return NextResponse.json({ error: "The contact view is invalid. Reload it before exporting." }, { status: 400 });
+    }
+    const actor = await resolveCrmActor(orgParam, "contacts.export");
+    if ((workspace !== null || viewer !== null) && (workspace !== actor.orgId || viewer !== actor.userId)) {
+      return NextResponse.json({ error: "Your account or workspace changed. Reload contacts before exporting." }, { status: 409 });
+    }
     const limit = await consumeRateLimit({ name: "crm-export", limit: 10, windowSeconds: 600 }, actor.userId ?? actor.orgId);
     if (!limit.allowed) return NextResponse.json({ error: "Too many exports in a short time. Please wait a few minutes." }, { status: 429, headers: { "Retry-After": String(limit.retryAfterSeconds ?? 600) } });
     const query = {
-      smartListId: list && UUID.test(list) ? list : null,
-      filter: decodeFilter(url.searchParams.get("f") ?? undefined) ?? undefined,
-      search: url.searchParams.get("q")?.slice(0, 120) || undefined,
-      archived: (["only", "include"].includes(url.searchParams.get("archived") ?? "") ? url.searchParams.get("archived") : "exclude") as "exclude" | "only" | "include",
+      smartListId: view.list,
+      filter: view.filter ?? undefined,
+      search: view.q || undefined,
+      archived: view.archived,
     };
     const iterator = exportContactsCsv(actor, query);
     // Pull the first chunk before answering, so a permission or filter problem is a clean error rather than a broken download.

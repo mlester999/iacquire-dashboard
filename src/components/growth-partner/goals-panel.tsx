@@ -29,16 +29,21 @@ export function GrowthPartnerGoalsPanel({
   const router = useRouter();
   const [metric, setMetric] = React.useState<GrowthPartnerGoalMetric>("leads_approved");
   const [cadence, setCadence] = React.useState<GrowthPartnerGoalCadence>("weekly");
-  const [targetText, setTargetText] = React.useState("");
+  const [edit, setEdit] = React.useState<{ text: string; baseRevision: number | null } | null>(null);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const selectedGoal = goals.find((goal) => goal.metric === metric && goal.cadence === cadence);
+  const targetText = edit?.text ?? String(selectedGoal?.targetValue ?? "");
+  const changedElsewhere = edit !== null && edit.baseRevision !== (selectedGoal?.revision ?? null);
+  const validTarget = /^\d+$/.test(targetText) && Number(targetText) >= 1 && Number(targetText) <= 100_000;
+  const canSave = canManage && hasPartner && busy === null && !changedElsewhere && validTarget
+    && Number(targetText) !== selectedGoal?.targetValue;
 
   function changeMetric(value: string) {
     const nextMetric = value as GrowthPartnerGoalMetric;
     setMetric(nextMetric);
-    setTargetText(String(goals.find((goal) => goal.metric === nextMetric && goal.cadence === cadence)?.targetValue ?? ""));
+    setEdit(null);
     setError(null);
     setNotice(null);
   }
@@ -46,14 +51,14 @@ export function GrowthPartnerGoalsPanel({
   function changeCadence(value: string) {
     const nextCadence = value as GrowthPartnerGoalCadence;
     setCadence(nextCadence);
-    setTargetText(String(goals.find((goal) => goal.metric === metric && goal.cadence === nextCadence)?.targetValue ?? ""));
+    setEdit(null);
     setError(null);
     setNotice(null);
   }
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (!canSave || !edit) return;
     setBusy("save");
     setError(null);
     setNotice(null);
@@ -62,12 +67,13 @@ export function GrowthPartnerGoalsPanel({
         metric,
         cadence,
         targetValue: Number(targetText),
-        baseRevision: selectedGoal?.revision ?? null,
+        baseRevision: edit.baseRevision,
       });
       if (!result.ok) {
         setError(result.error);
         return;
       }
+      setEdit(null);
       setNotice("Growth target saved. Results use recorded workspace activity.");
       router.refresh();
     } catch {
@@ -78,7 +84,7 @@ export function GrowthPartnerGoalsPanel({
   }
 
   async function toggle(goal: GrowthPartnerGoalProgress) {
-    if (busy) return;
+    if (busy || !canManage || !hasPartner) return;
     setBusy(goal.id);
     setError(null);
     setNotice(null);
@@ -100,7 +106,7 @@ export function GrowthPartnerGoalsPanel({
   return (
     <section aria-labelledby="growth-goals-title">
       <Card className="border border-line bg-surface shadow-soft">
-        <CardHeader className="items-center">
+        <CardHeader className="flex-wrap items-center">
           <div className="flex min-w-0 items-start gap-3">
             <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-violet-soft text-violet-ink"><Target className="size-5" aria-hidden /></div>
             <div className="min-w-0">
@@ -154,22 +160,40 @@ export function GrowthPartnerGoalsPanel({
           ) : <p className="text-[13px] text-muted">No measurable goals have been set for this workspace.</p>}
 
           {canManage && (
-            <form className="grid gap-3 rounded-xl border border-primary/15 bg-surface-2/45 p-3.5 sm:grid-cols-[minmax(0,1.2fr)_minmax(120px,.7fr)_minmax(110px,.55fr)_auto] sm:items-end" onSubmit={(event) => void save(event)}>
+            <form className="grid gap-3 rounded-xl border border-primary/15 bg-surface-2/45 p-3.5 sm:grid-cols-2 sm:items-end xl:grid-cols-[minmax(0,1.2fr)_minmax(120px,.7fr)_minmax(110px,.55fr)_auto]" onSubmit={(event) => void save(event)}>
               <label className="block space-y-1.5 text-[13px] font-medium text-ink-2">Metric
-                <Select value={metric} onChange={(event) => changeMetric(event.target.value)}>
+                <Select value={metric} disabled={busy !== null} onChange={(event) => changeMetric(event.target.value)}>
                   {GROWTH_PARTNER_GOAL_METRICS.map((key) => <option key={key} value={key}>{GROWTH_PARTNER_GOAL_DEFINITIONS[key].label}</option>)}
                 </Select>
               </label>
               <label className="block space-y-1.5 text-[13px] font-medium text-ink-2">Period
-                <Select value={cadence} onChange={(event) => changeCadence(event.target.value)}>
+                <Select value={cadence} disabled={busy !== null} onChange={(event) => changeCadence(event.target.value)}>
                   {GROWTH_PARTNER_GOAL_CADENCES.map((value) => <option key={value} value={value}>{cadenceLabels[value]}</option>)}
                 </Select>
               </label>
               <label className="block space-y-1.5 text-[13px] font-medium text-ink-2">Target count
-                <Input className="text-[16px] sm:text-[16px]" type="number" min={1} max={100_000} step={1} inputMode="numeric" required value={targetText} onChange={(event) => setTargetText(event.target.value)} aria-label="Target count" />
+                <Input className="text-[16px] sm:text-[16px]" type="number" min={1} max={100_000} step={1} inputMode="numeric" required
+                  value={targetText} disabled={busy !== null} aria-label="Target count" aria-describedby="target-count-help"
+                  onChange={(event) => {
+                    const text = event.target.value;
+                    setEdit((current) => ({ text, baseRevision: current ? current.baseRevision : selectedGoal?.revision ?? null }));
+                    setError(null);
+                    setNotice(null);
+                  }} />
               </label>
-              <Button type="submit" loading={busy === "save"} disabled={!hasPartner || busy !== null || !targetText}>{selectedGoal ? "Update target" : "Save target"}</Button>
-              <p className="text-[12px] leading-relaxed text-muted sm:col-span-4">Counts are capped at 100,000 and are stored for this workspace only. The result definitions are shown with each target.</p>
+              <Button type="submit" loading={busy === "save"} disabled={!canSave}>
+                {selectedGoal ? selectedGoal.enabled ? "Update target" : "Update and resume" : "Save target"}
+              </Button>
+              <p id="target-count-help" className="col-span-full text-[12px] leading-relaxed text-muted">
+                {GROWTH_PARTNER_GOAL_DEFINITIONS[metric].description} Enter a whole number from 1 to 100,000.
+                {selectedGoal && !selectedGoal.enabled && " Saving a new target restarts tracking."}
+              </p>
+              {changedElsewhere && (
+                <div role="alert" className="col-span-full flex flex-wrap items-center justify-between gap-2 text-[13px] text-warning-ink">
+                  This target changed while you were editing. Review the saved value before continuing.
+                  <Button type="button" size="sm" variant="secondary" onClick={() => setEdit(null)}>Use latest value</Button>
+                </div>
+              )}
             </form>
           )}
           {!canManage && <p className="border-t border-line pt-3 text-[12px] leading-relaxed text-muted">Only workspace owners and admins can set or pause goals.</p>}

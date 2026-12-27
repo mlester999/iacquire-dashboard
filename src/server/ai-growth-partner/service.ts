@@ -18,7 +18,8 @@ import { AppError } from "@/server/errors";
 import type { OrgContext } from "@/server/tenancy/context";
 import type { StoredAnswers } from "@/lib/onboarding/types";
 import type { ProfileKey, ProfileValues } from "@/lib/onboarding/business-profile";
-import { isRuntimeOnline } from "@/lib/employee-runtime";
+import { isRuntimeOnline, partnerRuntimeReadySql } from "@/lib/employee-runtime";
+import { recordedCredentialReady } from "@/server/workforce/credential-readiness";
 import { AGENT_ROLE_KEYS, workforceIdentityLabel, type AgentRoleKey, type AgentStatus } from "@/lib/agents";
 import { scanInstructionText } from "@/lib/instruction-risk";
 import { env } from "@/server/env";
@@ -455,6 +456,8 @@ export interface GrowthPartnerControlState {
   runtimeEnabled: boolean | null;
   runtimeStatus: AgentStatus | null;
   runtimeHealthOk: boolean | null;
+  /** Recorded prerequisites only. Dispatch always performs its own authorization. */
+  runtimeCheck?: "verified" | "sync_pending" | "unverified";
   behaviorProfile: (Pick<AgentSettings, "tone" | "replyLength" | "language" | "personality" | "communicationStyle" | "responseBehavior" | "proactiveResponsibilities" | "reportingBehavior"> & {
     configVersion: number;
     runtimeSyncStatus: "synced" | "pending" | "not_configured";
@@ -479,7 +482,7 @@ export interface GrowthPartnerControlState {
 export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<GrowthPartnerControlState | null> {
   if (!ctx.can("agents.use")) throw new AppError("forbidden", "You don't have access to the AI Growth Partner.");
 
-  return withUser(ctx.user.id, async (db) => {
+  const state = await withUser(ctx.user.id, async (db): Promise<GrowthPartnerControlState | null> => {
     const { rows } = await db.query<{
       id: string;
       status: GrowthPartnerControlState["status"];
@@ -487,6 +490,7 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       runtime_enabled: boolean | null;
       runtime_status: AgentStatus | null;
       runtime_health_ok: boolean | null;
+      runtime_ready: boolean;
       runtime_profile: string | null;
       runtime_active_config_version_id: string | null;
       runtime_profile_config_version_id: string | null;
@@ -505,6 +509,7 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
               case when runtime.mode = 'paused' and p.status <> 'migration_required' then 'paused' else p.status end as status,
               p.runtime_agent_instance_id, p.current_version,
               runtime.enabled as runtime_enabled, runtime.status as runtime_status, runtime.last_health_ok as runtime_health_ok,
+              ${partnerRuntimeReadySql("runtime")} as runtime_ready,
               runtime.hermes_profile as runtime_profile, runtime.active_config_version_id as runtime_active_config_version_id,
               runtime.hermes_profile_config_version_id as runtime_profile_config_version_id,
               runtime_config.version as runtime_config_version, runtime_config.settings as runtime_config_settings,
@@ -571,7 +576,7 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       name: AI_GROWTH_PARTNER_NAME,
       status: row.status === "paused" || row.status === "migration_required"
         ? row.status
-        : row.current_version !== null && row.runtime_enabled === true && isRuntimeOnline(row.runtime_status) && row.runtime_health_ok === true
+        : row.current_version !== null && row.runtime_ready
           ? "configured"
           : row.runtime_status === "provisioning" || row.status === "provisioning"
             ? "provisioning"
@@ -580,6 +585,9 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       runtimeEnabled: row.runtime_enabled,
       runtimeStatus: row.runtime_status,
       runtimeHealthOk: row.runtime_health_ok,
+      runtimeCheck: row.runtime_ready ? "verified"
+        : row.runtime_profile_config_version_id && row.runtime_active_config_version_id && row.runtime_profile_config_version_id !== row.runtime_active_config_version_id
+          ? "sync_pending" : "unverified",
       behaviorProfile,
       conversationId: row.conversation_id,
       conversationLastMessageAt: row.conversation_last_message_at,
@@ -600,6 +608,16 @@ export async function getGrowthPartnerControlState(ctx: OrgContext): Promise<Gro
       updatedAt: row.updated_at,
     };
   });
+  // Finish the viewer-scoped read before opening a privileged checkout. A failed
+  // credential check must not hide the saved Brain or imply the Partner can run.
+  if (state?.runtimeAgentInstanceId && state.runtimeCheck === "verified" &&
+      state.status !== "paused" && state.status !== "migration_required") {
+    if (!await recordedCredentialReady(state.runtimeAgentInstanceId)) {
+      state.runtimeCheck = "unverified";
+      if (state.status === "configured") state.status = "setup_required";
+    }
+  }
+  return state;
 }
 
 /** Saves one client-confirmed fact as a new draft version without changing the active snapshot. */
@@ -1261,6 +1279,10 @@ export interface GrowthPartnerConversationMessage {
   content: string;
   status: "streaming" | "complete" | "failed" | "cancelled" | "superseded";
   runId: string | null;
+  /** Only the member who started this run can stop or retry it. */
+  canControlRun?: boolean;
+  /** A failed or stopped reply needs exactly one saved question before it can be retried. */
+  retryable?: boolean;
   workJobId: string | null;
   errorCode: string | null;
   evidence: EvidenceMarker | null;
@@ -1273,22 +1295,39 @@ export interface GrowthPartnerConversationCursor {
   id: string;
 }
 
+// Use the same decision on history, message acceptance and the last check before
+// provider dispatch. Workspace automation pauses are separate from a Partner hold.
+// The caller joins the workspace's ai_growth_partners p and agent_instances a.
+export type PartnerChatHold = "partner_paused" | "partner_migration";
+export const PARTNER_CHAT_HOLD_SQL = `case
+  when p.status = 'migration_required' then 'partner_migration'
+  when p.status = 'paused' or a.mode = 'paused' then 'partner_paused'
+  else null end`;
+
 export interface GrowthPartnerConversationPage {
   conversation: {
     id: string;
     title: string;
     lastMessageAt: Date | null;
     createdAt: Date;
+    sendBlocker?: "setup" | "connection" | "sync" | PartnerChatHold | null;
   };
   messages: GrowthPartnerConversationMessage[];
   hasMore: boolean;
   nextCursor: GrowthPartnerConversationCursor | null;
 }
 
+function checkDisplayedConversation(actualId: string | undefined, expectedId?: string) {
+  if (expectedId !== undefined && expectedId !== actualId) {
+    throw new AppError("conflict", "The shared conversation changed. Reload this page before continuing.");
+  }
+}
+
 /** Loads history only from the single verified Growth Partner thread; role chats are never considered. */
 export async function getGrowthPartnerConversationPage(
   ctx: OrgContext,
   before?: Date | GrowthPartnerConversationCursor,
+  expectedConversationId?: string,
 ): Promise<GrowthPartnerConversationPage | null> {
   if (!ctx.can("agents.use")) throw new AppError("forbidden", "You don't have access to the AI Growth Partner conversation.");
 
@@ -1297,8 +1336,18 @@ export async function getGrowthPartnerConversationPage(
       title: string;
       last_message_at: Date | null;
       created_at: Date;
+      enabled: boolean;
+      runtime_status: AgentStatus;
+      runtime_id: string;
+      connected: boolean;
+      health_failed: boolean;
+      sync_pending: boolean;
+      chat_hold: PartnerChatHold | null;
     }>(
-      `select c.id, c.title, c.last_message_at, c.created_at
+      `select c.id, c.title, c.last_message_at, c.created_at, a.id as runtime_id, a.enabled, a.status as runtime_status,
+              (a.active_config_version_id is not null and a.credential_id is not null and a.hermes_profile is not null) as connected,
+              a.last_health_ok is false as health_failed, ${PARTNER_CHAT_HOLD_SQL} as chat_hold,
+              (a.hermes_profile_config_version_id is not null and a.hermes_profile_config_version_id <> a.active_config_version_id) as sync_pending
        from ai_growth_partners p
        join chat_conversations c on c.growth_partner_id = p.id and c.org_id = p.org_id
        join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id
@@ -1307,15 +1356,25 @@ export async function getGrowthPartnerConversationPage(
        limit 1`,
     [ctx.org.orgId],
   )).rows[0]);
+  checkDisplayedConversation(conversation?.id, expectedConversationId);
   if (!conversation) return null;
 
   const timeoutSeconds = Math.ceil(env().HERMES_RUN_TIMEOUT_MS / 1000) + 60;
   await withSystem((systemDb) => systemDb.query(
-    `update chat_messages m set status = 'failed', error_code = 'interrupted'
+    `with expired as (
+       update agent_runs r set status = 'interrupted', error_code = 'interrupted', finished_at = now()
+       where r.org_id = $1 and r.conversation_id = $2 and r.purpose = 'chat' and r.status in ('queued', 'running')
+         and r.started_at < now() - make_interval(secs => $3)
+         and exists (select 1 from chat_messages m where m.id = r.assistant_message_id and m.run_id = r.id
+           and m.org_id = $1 and m.conversation_id = $2 and m.status = 'streaming')
+       returning id
+     )
+     update chat_messages m set status = case when r.status = 'cancelled' then 'cancelled' else 'failed' end,
+       error_code = case when r.status = 'cancelled' then null else coalesce(r.error_code, 'interrupted') end
      from agent_runs r
      where m.org_id = $1 and m.conversation_id = $2 and m.status = 'streaming'
        and r.id = m.run_id and r.org_id = m.org_id
-       and (r.status in ('failed', 'timeout', 'interrupted', 'cancelled', 'completed')
+       and (r.status in ('failed', 'timeout', 'interrupted', 'cancelled', 'completed') or r.id in (select id from expired)
          or r.started_at < now() - make_interval(secs => $3))`,
     [ctx.org.orgId, conversation.id, timeoutSeconds],
   ));
@@ -1338,6 +1397,8 @@ export async function getGrowthPartnerConversationPage(
       content: string;
       status: GrowthPartnerConversationMessage["status"];
       run_id: string | null;
+      can_control_run: boolean;
+      retryable: boolean | null;
       work_job_id: string | null;
       error_code: string | null;
       evidence: unknown;
@@ -1346,9 +1407,19 @@ export async function getGrowthPartnerConversationPage(
     }>(
       `select page.id, page.role, page.author_user_id,
               coalesce(nullif(u.full_name, ''), case when page.author_user_id is null then null else 'Workspace member' end) as author_label,
-              page.content, page.status, page.run_id, page.work_job_id, page.error_code, page.evidence, page.work_job_running, page.created_at
+              page.content, page.status, page.run_id, page.work_job_id, page.error_code, page.evidence, page.work_job_running, page.created_at,
+              r.id is not null as can_control_run,
+              case when page.status in ('failed', 'cancelled') and page.run_id is not null then
+                r.id is not null and r.status not in ('queued', 'running') and page.run_id in (
+                  select q.run_id from chat_messages q
+                  where q.org_id = $1 and q.conversation_id = $2 and q.role = 'user' and q.status = 'complete'
+                    and q.run_id is not null and q.author_user_id = (select app.current_user_id())
+                  group by q.run_id having count(*) = 1 and bool_and(q.content ~ '[^[:space:]]')
+                )
+              end as retryable
        from (
-         select m.id, m.role, m.author_user_id, m.content, m.status, m.run_id, m.work_job_id, m.error_code, m.evidence,
+         select m.id, m.role, m.author_user_id, m.content, m.status, case when m.role = 'user' then null else m.run_id end as run_id,
+                m.work_job_id, m.error_code, m.evidence,
                 exists (select 1 from ai_work_jobs j where j.id = m.work_job_id and j.org_id = m.org_id and j.status = 'running') as work_job_running,
                 m.created_at
          from chat_messages m
@@ -1357,17 +1428,30 @@ export async function getGrowthPartnerConversationPage(
          order by m.created_at desc, m.id desc limit 61
        ) page
        left join users u on u.id = page.author_user_id
+       left join agent_runs r on r.id = page.run_id and r.org_id = $1 and r.conversation_id = $2
+         and r.assistant_message_id = page.id and r.purpose = 'chat' and r.user_id = (select app.current_user_id())
+         and coalesce(page.error_code, '') not in ('persistence_unconfirmed', 'tool_scope_violation')
        order by page.created_at asc, page.id asc`,
     [ctx.org.orgId, conversation.id, ...cursorParams],
   ));
   const hasMore = result.rows.length > 60;
   const pageRows = hasMore ? result.rows.slice(1) : result.rows;
+  // A thread can outlive its connection. Only expose a presentation hint, with no
+  // connection details. Inventory freshness is refreshable on send, and the run
+  // gate still rechecks the actual credentials, configuration and permissions.
+  const sendBlocker = conversation.chat_hold ?? (!conversation.enabled || !conversation.connected
+    ? "setup"
+    : conversation.health_failed || !isRuntimeOnline(conversation.runtime_status)
+      ? "connection"
+      : conversation.sync_pending ? "sync"
+        : await recordedCredentialReady(conversation.runtime_id) ? null : "connection");
   return {
     conversation: {
       id: conversation.id,
       title: conversation.title,
       lastMessageAt: conversation.last_message_at,
       createdAt: conversation.created_at,
+      sendBlocker,
     },
     messages: pageRows.map((row) => ({
       id: row.id,
@@ -1377,6 +1461,8 @@ export async function getGrowthPartnerConversationPage(
       content: row.content,
       status: row.status,
       runId: row.run_id,
+      ...(row.run_id ? { canControlRun: row.can_control_run } : {}),
+      ...(row.retryable != null ? { retryable: row.retryable } : {}),
       workJobId: row.work_job_id,
       errorCode: row.error_code,
       evidence: parseEvidenceMarker(row.evidence),
@@ -1399,7 +1485,7 @@ export interface GrowthPartnerConversationSearchResult {
 }
 
 /** Searches the shared Partner thread and the signed-in member's own retained role chats. */
-export async function searchGrowthPartnerConversation(ctx: OrgContext, rawQuery: string): Promise<GrowthPartnerConversationSearchResult[]> {
+export async function searchGrowthPartnerConversation(ctx: OrgContext, rawQuery: string, expectedConversationId?: string): Promise<GrowthPartnerConversationSearchResult[]> {
   if (!ctx.can("agents.use")) throw new AppError("forbidden", "You don't have access to the AI Growth Partner conversation.");
   const query = rawQuery.trim().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120);
   if (!query) return [];
@@ -1415,6 +1501,7 @@ export async function searchGrowthPartnerConversation(ctx: OrgContext, rawQuery:
        limit 1`,
       [ctx.org.orgId],
     )).rows[0];
+    checkDisplayedConversation(conversation?.id, expectedConversationId);
     if (!conversation) return [];
 
     const { rows } = await db.query<{

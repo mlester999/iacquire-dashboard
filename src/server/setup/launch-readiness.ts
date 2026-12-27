@@ -35,7 +35,7 @@ import { isSetupPaymentCleared } from "@/server/billing/clearance";
 import { activeHostsOfCalendar, hostConnectionStates, proposeCalendarHours, statedBusyAnswer, verifyCalendarInTx } from "@/server/calendars/activation";
 import { calendarConnectionSettings } from "@/server/calendars/connections";
 import { MAX_PROVISIONING_ATTEMPTS } from "@/lib/provisioning-failure";
-import { runtimeReadySql } from "@/lib/employee-runtime";
+import { partnerRuntimeReadySql } from "@/lib/employee-runtime";
 import { checkCoversInputs, verificationInputs } from "@/lib/launch-verification";
 import { employeeSyncState } from "@/server/onboarding/employee-sync";
 import { actualDataModel, blueprintEvidence, loadBlueprintState, manifestEvidence } from "@/server/setup/native-evidence";
@@ -565,9 +565,10 @@ async function readLaunchFacts(orgId: string, agents: AgentInstanceRow[], canOpe
       conversation_ready: boolean;
       provisioning: string | null;
     }>(
-      `select p.status, (p.runtime_agent_instance_id is not null) as runtime_bound,
+      `select case when a.mode = 'paused' and p.status <> 'migration_required' then 'paused' else p.status end as status,
+              (p.runtime_agent_instance_id is not null) as runtime_bound,
               a.enabled, a.status as runtime_status, (a.hermes_profile is not null) as profile_connected,
-              ${runtimeReadySql("a", { credentialRevocation: true })} as runtime_ready,
+              (p.status not in ('paused', 'migration_required') and ${partnerRuntimeReadySql("a", { credentialRevocation: true })}) as runtime_ready,
               coalesce(a.last_health_ok = false and a.last_health_check_at is not null, false) as health_failed,
               p.current_version,
               (select max(v.version)::int from ai_growth_partner_versions v where v.org_id = p.org_id and v.partner_id = p.id) as latest_brain_version,

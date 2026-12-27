@@ -11,6 +11,11 @@ import { cn } from "@/lib/utils";
 
 const ACCENT_TONE: Record<"primary" | "violet" | "success" | "warning", StatusTone> = { primary: "primary", violet: "violet", success: "success", warning: "warning" };
 
+function metricColumns(count: number) {
+  const wide = ["", "xl:grid-cols-1", "xl:grid-cols-2", "xl:grid-cols-3", "xl:grid-cols-4", "xl:grid-cols-5"];
+  return cn("grid grid-cols-2 gap-3 sm:gap-4", wide[count], count % 2 && "max-xl:[&>*:last-child]:col-span-2");
+}
+
 export function KpiGrid({
   tiles,
 }: {
@@ -25,15 +30,18 @@ export function KpiGrid({
     unavailableReason?: string;
   }>;
 }) {
+  if (!tiles.length) return null;
+  const top = tiles.slice(0, 5);
+  const detail = tiles.slice(5);
   return (
     <section aria-label="Key metrics" className="space-y-3">
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5 [&>*:last-child]:col-span-2 xl:[&>*:last-child]:col-span-1">
-        {tiles.slice(0, 5).map((t, i) => (
+      <div className={metricColumns(top.length)}>
+        {top.map((t, i) => (
           <StatTile key={t.key} index={i} targetId={i === 0 ? "overview.kpis" : undefined} label={t.label} icon={t.icon} definition={t.definition} href={t.href} accent={t.accent} value={t.value} unavailableReason={t.unavailableReason} />
         ))}
       </div>
-      <ul className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5 [&>*:last-child]:col-span-2 xl:[&>*:last-child]:col-span-1">
-        {tiles.slice(5).map((tile) => (
+      {detail.length > 0 && <ul className={metricColumns(detail.length)}>
+        {detail.map((tile) => (
           <li key={tile.key} className="min-w-0">
             <Link
               href={tile.href}
@@ -58,7 +66,7 @@ export function KpiGrid({
             </Link>
           </li>
         ))}
-      </ul>
+      </ul>}
     </section>
   );
 }
@@ -73,8 +81,8 @@ export function ActivityChart({ data }: { data: Array<{ x: string; y: number }> 
         compact
         className="min-h-[220px] rounded-xl bg-surface-2/60 ring-1 ring-inset ring-line"
         icon={<Activity className="size-5" />}
-        title="Your activity story starts here"
-        description="No AI activity has been recorded yet. Once your Growth Partner is verified and you start working together, real activity appears here."
+        title="No AI messages in the last 14 days"
+        description="This chart updates when your team exchanges messages with your AI Growth Partner."
         action={<StatusPill tone="neutral">0 recorded messages</StatusPill>}
       />
     );

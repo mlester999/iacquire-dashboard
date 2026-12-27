@@ -28,12 +28,15 @@ afterEach(cleanup);
 
 describe("Overview Growth Partner card", () => {
   it("keeps the AQi anchor and shows the partner actions without listing disabled legacy profiles", () => {
-    const { container } = render(<PartnerOverviewCard state={{ status: "configured", currentVersion: 3 }} hasEnabledLegacyProfile={false} canConfigure />);
+    const { container } = render(<PartnerOverviewCard state={{
+      status: "configured", currentVersion: 3, conversationId: "shared",
+      runtimeAgentInstanceId: "partner", runtimeEnabled: true, runtimeStatus: "online", runtimeHealthOk: true,
+    }} connectionVerified hasEnabledLegacyProfile={false} canConfigure />);
 
     expect(container.querySelector('[data-aqi-target="overview.ai-team"]')).not.toBeNull();
     expect(screen.getByText("Business Brain ready")).toBeTruthy();
     expect(screen.getByText("Active Business Brain v3")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Open AI Growth Partner" }).getAttribute("href")).toBe("/growth-partner");
+    expect(screen.getByRole("link", { name: "Control Center" }).getAttribute("href")).toBe("/growth-partner");
     expect(screen.getByRole("link", { name: "Permanent Conversation" }).getAttribute("href")).toBe("/growth-partner/conversation");
     expect(screen.queryByRole("link", { name: /Previous role profiles/ })).toBeNull();
     expect(container.textContent).not.toMatch(/Lead Hunter|Appointment Setter|Sales Assistant|CRM Manager|Operations Manager|Performance Analyst/);

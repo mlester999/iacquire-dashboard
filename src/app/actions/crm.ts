@@ -1,5 +1,6 @@
 "use server";
 
+import { createHash } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { guard } from "@/server/action-guard";
@@ -26,6 +27,7 @@ import { setPermissionOverride } from "@/server/crm/permissions";
 import { updateWorkspaceSettings } from "@/server/crm/workspace";
 import type { Permission } from "@/lib/permissions";
 import type { Channel } from "@/lib/messaging";
+import { contactViewIdentity, type ContactViewIdentity } from "@/lib/crm/contact-view";
 
 const uuid = z.string().uuid();
 const orgArg = z.string().uuid().nullable().optional();
@@ -36,9 +38,15 @@ function refresh(actor: CrmActor) {
   if (actor.kind === "agency") revalidatePath(`/admin/clients/${actor.orgId}/crm`, "layout");
 }
 
-async function act<T>(orgId: string | null | undefined, permission: Permission, fn: (actor: CrmActor) => Promise<T>, opts: { refresh?: boolean } = {}) {
+async function act<T>(orgId: string | null | undefined, permission: Permission, fn: (actor: CrmActor) => Promise<T>, opts: { refresh?: boolean; displayed?: ContactViewIdentity | null } = {}) {
   return guard(async () => {
     const actor = await resolveCrmActor(orgArg.parse(orgId) ?? null, permission);
+    if (opts.displayed !== undefined) {
+      const view = contactViewIdentity.parse(opts.displayed);
+      if (actor.orgId !== view.workspaceId || actor.userId !== view.viewerId || actor.kind !== (orgId ? "agency" : "member")) {
+        throw new AppError("conflict", "Your account or workspace changed. Reload the contact list before continuing.");
+      }
+    }
     const out = await fn(actor);
     if (opts.refresh !== false) refresh(actor);
     return out;
@@ -71,21 +79,53 @@ export async function endSupportSessionAction(orgId: string) {
 // Contacts
 // ---------------------------------------------------------------------------
 
-const selectionSchema = z.object({
-  ids: z.array(uuid).max(5000).optional(),
-  query: z.object({ smartListId: uuid.nullable().optional(), filter: z.unknown().optional(), search: z.string().max(120).optional(), archived: z.enum(["exclude", "only", "include"]).optional() }).optional(),
-});
+const contactQuery = z.object({ smartListId: uuid.nullable().optional(), filter: z.unknown().optional(), search: z.string().max(120).optional(), archived: z.enum(["exclude", "only", "include"]).optional() }).strict();
+const matchingSelection = z.object({
+  displayed: contactViewIdentity,
+  expectedCount: z.number().int().min(1).max(5000),
+  query: contactQuery,
+}).strict();
+const selectionPreview = matchingSelection.extend({ visibleIds: z.array(uuid).min(1).max(100) });
+const selectionSchema = z.union([
+  z.object({ ids: z.array(uuid).min(1).max(5000), displayed: contactViewIdentity.optional() }).strict(),
+  matchingSelection.extend({ fingerprint: z.string().regex(/^[0-9a-f]{64}$/) }),
+]);
 type Selection = z.infer<typeof selectionSchema>;
 
-async function selectedIds(actor: CrmActor, sel: Selection): Promise<string[]> {
-  const s = selectionSchema.parse(sel);
-  if (s.ids?.length) return s.ids;
-  if (s.query) return matchingContactIds(actor, s.query);
-  throw new AppError("invalid_input", "Select at least one contact.");
+const selectionChanged = () => new AppError("conflict", "The matching contacts changed. Review the list and select them again.");
+
+// The fingerprint detects a stale view, including a one-for-one substitution.
+// Authorization and the IDs passed to the write still come from the server.
+async function contactSnapshot(actor: CrmActor, selection: z.infer<typeof matchingSelection>) {
+  const matches = await matchingContactIds(actor, selection.query, selection.expectedCount, { requireExact: true });
+  if (matches.length !== selection.expectedCount) throw selectionChanged();
+  const ids = [...matches].sort();
+  const scope = [actor.orgId, actor.userId, actor.kind, actor.supportSessionId, selection.query];
+  const fingerprint = createHash("sha256").update(JSON.stringify([scope, ids])).digest("hex");
+  return { ids, fingerprint };
 }
 
-export async function createContactAction(orgId: string | null, input: ContactInput) {
-  return act(orgId, "contacts.create", (actor) => createContact(actor, input));
+export async function previewContactSelectionAction(orgId: string | null, input: z.infer<typeof selectionPreview>) {
+  return act(orgId, "contacts.bulk", async (actor) => {
+    const selection = selectionPreview.parse(input);
+    const { ids, fingerprint } = await contactSnapshot(actor, selection);
+    const members = new Set(ids);
+    if (!selection.visibleIds.every((id) => members.has(id))) throw selectionChanged();
+    return { fingerprint };
+  }, { displayed: input?.displayed ?? null, refresh: false });
+}
+
+async function selectedIds(actor: CrmActor, sel: Selection): Promise<string[]> {
+  const result = selectionSchema.safeParse(sel);
+  if (!result.success) throw new AppError("conflict", "Reload your contacts and select them again.");
+  if ("ids" in result.data) return result.data.ids;
+  const { ids, fingerprint } = await contactSnapshot(actor, result.data);
+  if (result.data.fingerprint !== fingerprint) throw selectionChanged();
+  return ids;
+}
+
+export async function createContactAction(orgId: string | null, input: ContactInput, displayed: ContactViewIdentity) {
+  return act(orgId, "contacts.create", (actor) => createContact(actor, input), { displayed: displayed ?? null });
 }
 
 export async function updateContactAction(orgId: string | null, id: string, patch: ContactPatch & { customFields?: Record<string, unknown> }, version?: number) {
@@ -101,15 +141,15 @@ export async function removeIdentityAction(orgId: string | null, contactId: stri
 }
 
 export async function assignContactsAction(orgId: string | null, sel: Selection, ownerId: string | null) {
-  return act(orgId, "contacts.edit", async (actor) => assignContacts(actor, await selectedIds(actor, sel), ownerId ? uuid.parse(ownerId) : null));
+  return act(orgId, "contacts.edit", async (actor) => assignContacts(actor, await selectedIds(actor, sel), ownerId ? uuid.parse(ownerId) : null), { displayed: sel?.displayed });
 }
 
 export async function archiveContactsAction(orgId: string | null, sel: Selection, archived: boolean) {
-  return act(orgId, "contacts.delete", async (actor) => setContactsArchived(actor, await selectedIds(actor, sel), archived));
+  return act(orgId, "contacts.delete", async (actor) => setContactsArchived(actor, await selectedIds(actor, sel), archived), { displayed: sel?.displayed });
 }
 
 export async function tagContactsAction(orgId: string | null, sel: Selection, add: string[], remove: string[]) {
-  return act(orgId, "contacts.edit", async (actor) => tagContacts(actor, { contactIds: await selectedIds(actor, sel), addTagIds: z.array(uuid).max(50).parse(add), removeTagIds: z.array(uuid).max(50).parse(remove) }));
+  return act(orgId, "contacts.edit", async (actor) => tagContacts(actor, { contactIds: await selectedIds(actor, sel), addTagIds: z.array(uuid).max(50).parse(add), removeTagIds: z.array(uuid).max(50).parse(remove) }), { displayed: sel?.displayed });
 }
 
 export async function linkCompanyAction(orgId: string | null, contactId: string, companyId: string, title?: string | null, primary?: boolean) {
@@ -136,8 +176,8 @@ export async function setFieldsAction(orgId: string | null, entity: "contact" | 
   return act(orgId, "crm.view", (actor) => setRecordFields(actor, z.enum(["contact", "company", "opportunity"]).parse(entity), uuid.parse(id), values));
 }
 
-export async function countContactsAction(orgId: string | null, query: Selection["query"]) {
-  return act(orgId, "contacts.view", (actor) => countContacts(actor, query ?? {}), { refresh: false });
+export async function countContactsAction(orgId: string | null, query: z.infer<typeof contactQuery>, displayed: ContactViewIdentity) {
+  return act(orgId, "contacts.view", (actor) => countContacts(actor, query ?? {}), { refresh: false, displayed: displayed ?? null });
 }
 
 export async function searchContactsAction(orgId: string | null, q: string) {
@@ -172,8 +212,8 @@ export async function tagCompanyAction(orgId: string | null, companyId: string, 
   return act(orgId, "companies.edit", (actor) => tagCompany(actor, { companyId: uuid.parse(companyId), addTagIds: add, removeTagIds: remove }));
 }
 
-export async function searchCompaniesAction(orgId: string | null, q: string) {
-  return act(orgId, "companies.view", (actor) => searchCompanies(actor, z.string().max(80).parse(q)), { refresh: false });
+export async function searchCompaniesAction(orgId: string | null, q: string, displayed?: ContactViewIdentity) {
+  return act(orgId, "companies.view", (actor) => searchCompanies(actor, z.string().max(80).parse(q)), { refresh: false, displayed });
 }
 
 // ---------------------------------------------------------------------------
@@ -218,11 +258,11 @@ export async function reorderFieldsAction(orgId: string | null, entity: "contact
 // Smart Lists
 // ---------------------------------------------------------------------------
 
-export async function createSmartListAction(orgId: string | null, input: SmartListInput) {
-  return act(orgId, "crm.view", (actor) => createSmartList(actor, input));
+export async function createSmartListAction(orgId: string | null, input: SmartListInput, displayed?: ContactViewIdentity) {
+  return act(orgId, "crm.view", (actor) => createSmartList(actor, input), { displayed });
 }
-export async function updateSmartListAction(orgId: string | null, id: string, input: Partial<SmartListInput>) {
-  return act(orgId, "crm.view", (actor) => updateSmartList(actor, uuid.parse(id), input));
+export async function updateSmartListAction(orgId: string | null, id: string, input: Partial<SmartListInput>, displayed?: ContactViewIdentity) {
+  return act(orgId, "crm.view", (actor) => updateSmartList(actor, uuid.parse(id), input), { displayed });
 }
 export async function duplicateSmartListAction(orgId: string | null, id: string) {
   return act(orgId, "crm.view", (actor) => duplicateSmartList(actor, uuid.parse(id)));
@@ -230,8 +270,8 @@ export async function duplicateSmartListAction(orgId: string | null, id: string)
 export async function deleteSmartListAction(orgId: string | null, id: string) {
   return act(orgId, "crm.view", (actor) => deleteSmartList(actor, uuid.parse(id)));
 }
-export async function pinSmartListAction(orgId: string | null, id: string, pinned: boolean) {
-  return act(orgId, "crm.view", (actor) => pinSmartList(actor, uuid.parse(id), pinned));
+export async function pinSmartListAction(orgId: string | null, id: string, pinned: boolean, displayed?: ContactViewIdentity) {
+  return act(orgId, "crm.view", (actor) => pinSmartList(actor, uuid.parse(id), pinned), { displayed });
 }
 export async function setDefaultSmartListAction(orgId: string | null, id: string | null, entity: "contact" | "company" | "opportunity" = "contact") {
   return act(orgId, "smartlists.share", (actor) => setDefaultSmartList(actor, id ? uuid.parse(id) : null, entity));

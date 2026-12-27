@@ -1,4 +1,5 @@
 import type { ComponentProps, ReactNode } from "react";
+import Link from "next/link";
 import {
   Activity,
   ArrowUpRight,
@@ -9,6 +10,7 @@ import {
   CircleCheck,
   CircleHelp,
   ClipboardList,
+  ChevronRight,
   Gauge,
   HeartHandshake,
   MessageSquareText,
@@ -26,7 +28,7 @@ import { Button, ButtonLink } from "@/components/ui/button";
 import { PageHero } from "@/components/ui/workspace";
 
 import { SETUP_REQUIRED_LABEL } from "@/lib/agents";
-import { isRuntimeOnline } from "@/lib/employee-runtime";
+import { runtimeConnectionInfo } from "@/lib/growth-partner-connection";
 import {
   GROWTH_PARTNER_CAPABILITY_GROUPS,
   type GrowthPartnerCapabilityAccess,
@@ -116,31 +118,6 @@ function growthPartnerStateInfo(state: GrowthPartnerControlState | null, legacyP
   if (state.behaviorProfile?.runtimeSyncStatus === "not_configured") return { label: "Runtime setup needed", tone: "warning" as const };
   if (!state.behaviorProfile) return { label: "Configuration check needed", tone: "neutral" as const };
   return stateLabels.configured;
-}
-
-function runtimeConnectionInfo(state: GrowthPartnerControlState | null): { label: string; detail: string; tone: "neutral" | "success" | "warning" } {
-  if (!state) return { label: "Not set up", detail: "Your AI Growth Partner has not been connected yet.", tone: "neutral" };
-  if (state.status === "migration_required") {
-    return { label: "Review migration", detail: "Previous profiles are preserved while the unified Partner migration is reviewed.", tone: "warning" };
-  }
-  if (state.status === "paused" || state.runtimeEnabled === false || state.runtimeStatus === "disabled") {
-    return { label: "Paused", detail: "The AI Growth Partner is paused and cannot start new work.", tone: "warning" };
-  }
-  if (state.runtimeAgentInstanceId && (state.runtimeStatus === "error" || state.runtimeStatus === "offline" || state.runtimeHealthOk === false)) {
-    return { label: "Needs attention", detail: "The runtime is unavailable or failed its latest health check.", tone: "warning" };
-  }
-  if (state.status === "provisioning" || state.runtimeStatus === "provisioning") {
-    return { label: "Setting up", detail: "The runtime is being prepared and has not passed its health check yet.", tone: "warning" };
-  }
-  if (!state.runtimeAgentInstanceId || state.runtimeEnabled !== true) {
-    return { label: "Not connected", detail: "Your AI Growth Partner needs a verified runtime connection before it can work.", tone: "neutral" };
-  }
-  if (isRuntimeOnline(state.runtimeStatus)) {
-    return state.runtimeHealthOk === true
-      ? { label: "Online", detail: "The runtime passed its latest health check.", tone: "success" }
-      : { label: "Connection not checked yet", detail: "The linked runtime has no recorded health check.", tone: "neutral" };
-  }
-  return { label: "Health check needed", detail: "A runtime profile is linked, but it has not passed the current health check.", tone: "neutral" };
 }
 
 const factStateLabels: Record<BusinessBrainFact["state"], string> = {
@@ -280,7 +257,7 @@ function BrainSnapshot({
                         <div key={key} className="grid gap-2 rounded-lg bg-surface px-3 py-2.5 sm:grid-cols-[minmax(135px,0.32fr)_minmax(0,1fr)]">
                           <dt className="text-[13px] font-medium text-ink-2">{humanizeKey(key)}</dt>
                           <dd className="min-w-0">
-                            <p className="break-words text-[13px] leading-relaxed text-ink">{displayValue(fact.value)}</p>
+                            <p className="text-[13px] leading-relaxed text-ink [overflow-wrap:anywhere]">{displayValue(fact.value)}</p>
                             <div className="mt-2 flex flex-wrap items-center gap-2">
                               <Badge tone={factStateTones[fact.state]}>{factStateLabels[fact.state]}</Badge>
                               {source && <span className="text-[12px] text-muted">From {provenanceLabels[source.source]}</span>}
@@ -317,13 +294,13 @@ function MetricCard({
 }) {
   return (
     <Card role="group" aria-label={label} className="h-full border border-line bg-surface shadow-soft">
-      <CardContent className="flex h-full gap-3 p-4 sm:p-5">
+      <CardContent className="flex h-full gap-3 p-3.5 sm:p-4">
         <div className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${tone === "success" ? "bg-success-soft text-success-ink" : tone === "warning" ? "bg-warning-soft text-warning-ink" : tone === "danger" ? "bg-danger-soft text-danger-ink" : "bg-surface-2 text-muted"}`}>
           {icon}
         </div>
         <div className="min-w-0">
-          <p className="text-[12px] font-medium uppercase tracking-[0.08em] text-muted">{label}</p>
-          <p className="mt-1 text-[15px] font-semibold text-ink">{value}</p>
+          <p className="text-[12px] font-medium text-muted">{label}</p>
+          <p className="mt-0.5 text-[15px] font-semibold text-ink">{value}</p>
           <p className="mt-1 text-[13px] leading-relaxed text-muted">{detail}</p>
         </div>
       </CardContent>
@@ -398,32 +375,66 @@ export function GrowthPartnerControlCenter({
   const latestVersion = state?.draftVersion ?? state?.currentVersion ?? null;
   const capabilityAccessByKey = new Map(capabilityAccess.map((item) => [item.key, item]));
   const runtimeConnection = runtimeConnectionInfo(state);
+  const needsConnection = runtimeConnection.tone !== "success" && state?.status !== "paused" && state?.status !== "migration_required";
+  const canReviewConnection = canOpenSetup && state?.conversationId && needsConnection && !draftBrain && !canPrepareBrain;
   const visibleWorkspaceControlItems = workspaceControlItems.filter((item) => controlPermissions[item.permission]);
   const workspaceItems = visibleWorkspaceControlItems.filter((item) => item.key !== "approvals" && item.key !== "activity");
   const activityItems = visibleWorkspaceControlItems.filter((item) => item.key === "approvals" || item.key === "activity");
+  const shortcuts = [
+    ...(visibleWorkspaceControlItems.length ? [{ section: "workspace-controls", label: "Tools", icon: Plug }] : []),
+    { section: "partner-profile", label: "Profile", icon: Settings2 },
+    { section: "memory", label: "Memory", icon: BookOpen },
+    { section: "goals", label: "Goals", icon: Target },
+    ...(canConfigureResearch ? [{ section: "research-sources", label: "Sources", icon: Target }] : []),
+    { section: "capability-access", label: "Capabilities", icon: ShieldCheck },
+  ];
+  const workNeedsReview = !unavailable.workSummary && workSummary.needsAttention > 0;
+  const guidance = (() => {
+    if (state?.status === "migration_required" || (!state && legacyProfilesPresent)) {
+      return "Ask your workspace owner to review the previous profiles before starting new work.";
+    }
+    if (state?.status === "paused" || state?.runtimeEnabled === false || state?.runtimeStatus === "disabled") {
+      return "New work is paused. Review your safety controls and saved work below.";
+    }
+    if (draftBrain) return activeBrain
+      ? "A new Business Brain draft is waiting for review. Your partner still uses the active version."
+      : "Review the draft of your business information before your partner uses it.";
+    if (canPrepareBrain) return "Your setup answers are saved. Prepare a Business Brain draft for review.";
+    if (!activeBrain && canOpenSetup && !hasSubmittedOnboarding && !unavailable.submittedOnboarding) {
+      return "Finish company setup so your partner can use your offers, audience and goals.";
+    }
+    if (runtimeConnection.tone !== "success") return state?.conversationId
+      ? canReviewConnection
+        ? "You can review saved messages. Open the Setup Center to see what’s needed before your Partner can reply."
+        : "You can review saved messages. Ask your workspace owner to check the connection before starting new work."
+      : "Check the partner connection below. Your shared conversation opens once setup is complete.";
+    if (state?.behaviorProfile?.runtimeSyncStatus === "pending") return "Your latest preferences are saved. Check profile sync before relying on the new settings.";
+    if (workNeedsReview) return "Some work needs a decision or a closer look. Review it on your AI Work Board.";
+    return "Review what your partner knows, set goals and choose which tasks it can help with.";
+  })();
+
   const renderWorkspaceControl = ({ key, label, description, href, icon: Icon }: (typeof workspaceControlItems)[number]) => (
-    <Card key={key} className="border border-line bg-surface shadow-soft transition-colors hover:border-primary/25">
-      <CardContent className="flex h-full flex-col items-start gap-3 p-4 sm:p-5">
-        <div className="flex size-10 items-center justify-center rounded-xl bg-violet-soft text-violet-ink"><Icon className="size-5" aria-hidden /></div>
-        <div className="min-w-0 flex-1">
-          <h3 className="text-[14px] font-semibold text-ink">{label}</h3>
-          <p className="mt-1 text-[13px] leading-relaxed text-muted">{description}</p>
-        </div>
-        <ButtonLink href={href} variant="secondary" size="sm">
-          Open {label} <ArrowUpRight className="size-4" aria-hidden />
-        </ButtonLink>
-      </CardContent>
-    </Card>
+    <div key={key} className="group relative flex min-w-0 items-center gap-3 rounded-2xl border border-line bg-surface p-4 shadow-soft transition hover:border-primary/30 hover:bg-primary-soft/30 focus-within:outline-2 focus-within:outline-primary">
+      <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary-soft text-primary-ink"><Icon className="size-[18px]" aria-hidden /></span>
+      <span className="min-w-0 flex-1">
+        <Link href={href} prefetch={false} aria-label={`Open ${label}`} aria-describedby={`partner-tool-${key}`}
+          className="block text-[14px] font-semibold text-ink after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-none">
+          {label}
+        </Link>
+        <span id={`partner-tool-${key}`} className="mt-0.5 block text-[12px] leading-relaxed text-muted">{description}</span>
+      </span>
+      <ChevronRight className="size-4 shrink-0 text-muted transition-transform group-hover:translate-x-0.5 group-hover:text-primary-ink" aria-hidden />
+    </div>
   );
 
   return (
-    <div className="mx-auto w-full max-w-[1440px] space-y-7 pb-10">
+    <div className="mx-auto w-full max-w-[1440px] space-y-5 pb-10 sm:space-y-6">
       <PageHero
         target="growth-partner.header"
         tone="dark"
         eyebrow="Control Center"
         title="AI Growth Partner"
-        description="See what your partner knows, what it can do, and which work needs your decision."
+        description={guidance}
         icon={<Sparkles className="size-4" />}
         action={<>
           {state?.conversationId ? (
@@ -433,15 +444,19 @@ export function GrowthPartnerControlCenter({
           ) : canOpenSetup ? (
             <ButtonLink href="/setup" variant="brand" size="md">Open Setup Center <ArrowUpRight className="size-4" aria-hidden /></ButtonLink>
           ) : null}
-          <ButtonLink href="#business-brain" variant="outline" size="md" className="!border-white/20 !bg-white/[0.08] !text-white hover:!bg-white/[0.15]">Review Business Brain</ButtonLink>
+          <ButtonLink href={canReviewConnection ? "/setup" : "#business-brain"} variant="outline" size="md" className="!border-white/20 !bg-white/[0.08] !text-white hover:!bg-white/[0.15]">
+            {canReviewConnection ? "Check setup" : draftBrain ? "Review draft" : "Review Business Brain"}
+          </ButtonLink>
         </>}
         aside={<div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-white/5 px-4 py-3">
-          <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-white/15 text-white">
-            <Activity className="size-5" aria-hidden />
+          <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-white/15">
+            {stateInfo.tone === "success" && runtimeConnection.tone === "success"
+              ? <CircleCheck className="size-5 text-emerald-300" aria-hidden />
+              : <Activity className="size-5 text-amber-200" aria-hidden />}
           </span>
           <div className="min-w-0">
             <p className="text-[12px] text-slate-300">Workspace readiness</p>
-            <p className="mt-0.5 text-[14px] font-semibold text-white">{stateInfo.label}</p>
+            <p className="mt-0.5 text-[14px] font-semibold text-white">{stateInfo.tone === "success" && runtimeConnection.tone !== "success" ? "Check connection" : stateInfo.label}</p>
           </div>
         </div>}
       />
@@ -449,6 +464,22 @@ export function GrowthPartnerControlCenter({
       {unavailable.controls
         ? <GrowthPartnerSectionUnavailable title="Safety controls" />
         : <WorkforceSafetyControls {...safetyControls} />}
+      {state?.status === "paused" && (
+        <div role="status" className="flex gap-3 rounded-2xl border border-warning/30 bg-warning-soft px-4 py-3 text-warning-ink">
+          <PauseCircle className="mt-0.5 size-5 shrink-0" aria-hidden />
+          <p className="text-[14px] leading-relaxed">This AI Growth Partner is paused. Safety controls above show whether workspace messaging is also paused.</p>
+        </div>
+      )}
+
+      <nav aria-label="Partner sections" className="grid grid-cols-3 gap-1 rounded-2xl border border-line bg-surface p-1.5 shadow-soft sm:flex sm:flex-wrap sm:items-center">
+        <span className="hidden px-2 text-[12px] font-medium text-muted lg:inline">Jump to</span>
+        {shortcuts.map(({ section, label, icon: Icon }) => (
+          <a key={section} href={`#${section}`} className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-2 focus-visible:outline-primary sm:min-h-9 sm:px-3 sm:text-[13px]">
+            <Icon className="hidden size-4 text-primary-ink sm:block" aria-hidden />{label}
+          </a>
+        ))}
+      </nav>
+
       {migrationReview}
       {unavailable.previousProfiles && <GrowthPartnerSectionUnavailable title="Previous role profile status" />}
       {legacyProfilesPresent && (
@@ -456,7 +487,7 @@ export function GrowthPartnerControlCenter({
           This workspace still has enabled profiles from its previous setup. Their settings, schedules and history remain in place while a Growth Partner migration is reviewed.
         </div>
       )}
-      <section aria-label="Partner status" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section aria-label="Partner status" className="grid gap-2 sm:grid-cols-2 sm:gap-3 xl:grid-cols-4">
         <MetricCard
           icon={<CircleCheck className="size-5" aria-hidden />}
           label="Partner"
@@ -468,8 +499,8 @@ export function GrowthPartnerControlCenter({
           icon={<Brain className="size-5" aria-hidden />}
           label="Business Brain"
           value={activeBrain ? `Active · v${state?.currentVersion ?? "?"}` : draftBrain ? `Draft · v${state?.draftVersion ?? "?"}` : "Not prepared"}
-          detail={activeBrain ? "A version is marked active." : draftBrain ? "A saved draft is available to inspect." : "Submitted business information has not been assembled here yet."}
-          tone={activeBrain ? "success" : draftBrain ? "warning" : "neutral"}
+          detail={draftBrain ? "A draft is ready to review." : activeBrain ? "Your partner can use the approved business details." : "No business details have been prepared for review yet."}
+          tone={draftBrain ? "warning" : activeBrain ? "success" : "neutral"}
         />
         <MetricCard
           icon={<ShieldCheck className="size-5" aria-hidden />}
@@ -481,29 +512,39 @@ export function GrowthPartnerControlCenter({
         <MetricCard
           icon={<MessageSquareText className="size-5" aria-hidden />}
           label="Permanent Conversation"
-          value={state?.conversationId ? "Connected" : "Not connected"}
-          detail={state?.conversationId ? "One shared history is available to workspace members with AI access." : "Your shared conversation will be ready when setup and connection checks are complete."}
-          tone={state?.conversationId ? "success" : "warning"}
+          value={state?.conversationId ? "History available" : "Not connected"}
+          detail={state?.conversationId ? "Members with AI access share this history." : "Your shared conversation opens after setup and connection checks."}
+          tone={state?.conversationId ? "neutral" : "warning"}
         />
       </section>
 
       <section aria-label="Work Board status">
         <SectionHeading
           title="AI Work Board"
-          description="See what is running, waiting, or finished in your workspace."
+          description="Work needing attention includes approvals, blocked tasks and interrupted or failed work."
           action={<ButtonLink href="/work" variant="secondary" size="sm">Open AI Work Board <ArrowUpRight className="size-4" aria-hidden /></ButtonLink>}
         />
         {unavailable.workSummary
           ? <GrowthPartnerSectionUnavailable title="AI Work Board" />
-          : <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <MetricCard label="Running now" value={String(workSummary.active)} detail="Jobs with an active worker lease." icon={<Activity className="size-5" />} tone="success" />
-              <MetricCard label="Waiting for approval" value={String(workSummary.waiting)} detail="A person must decide." icon={<ShieldCheck className="size-5" />} tone="warning" />
-              <MetricCard label="Needs attention" value={String(workSummary.needsAttention)} detail="Includes approvals, failures, blocked work and interrupted runs." icon={<ClipboardList className="size-5" />} tone="warning" />
-              <MetricCard label="Completed today" value={String(workSummary.completedToday)} detail="In this workspace's time zone." icon={<CircleCheck className="size-5" />} tone="success" />
-            </div>}
+          : <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line shadow-soft lg:grid-cols-4">
+              {[
+                { label: "Running now", count: workSummary.active, icon: Activity, accent: "text-primary-ink" },
+                { label: "Waiting for approval", count: workSummary.waiting, icon: ShieldCheck, accent: "text-warning-ink" },
+                { label: "Needs attention", count: workSummary.needsAttention, icon: ClipboardList, accent: "text-warning-ink" },
+                { label: "Completed today", count: workSummary.completedToday, icon: CircleCheck, accent: "text-success-ink" },
+              ].map(({ label, count, icon: Icon, accent }) => (
+                <div key={label} className="flex min-w-0 flex-col justify-between gap-2 bg-surface p-4">
+                  <dt className="text-[13px] font-medium text-muted">{label}</dt>
+                  <dd className="flex items-center justify-between gap-2 text-[25px] font-semibold leading-tight tracking-tight text-ink tabular-nums">
+                    {count}
+                    <Icon className={count ? `size-5 ${accent}` : "size-5 text-muted"} aria-hidden />
+                  </dd>
+                </div>
+              ))}
+            </dl>}
       </section>
 
-      <section aria-label="Growth Partner workspace controls">
+      {visibleWorkspaceControlItems.length > 0 && <section id="workspace-controls" className="scroll-mt-24" aria-label="Growth Partner workspace controls">
         <SectionHeading
           title="Workspace controls"
           description="Manage the tools, schedules, access and activity connected to your AI Growth Partner."
@@ -515,9 +556,9 @@ export function GrowthPartnerControlCenter({
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{activityItems.map(renderWorkspaceControl)}</div>
           </div>
         )}
-      </section>
+      </section>}
 
-      <section aria-label="Partner personality and behavior">
+      <section id="partner-profile" className="scroll-mt-24" aria-label="Partner personality and behavior">
         <SectionHeading
           title="Partner personality & behavior"
           description="Set the voice, communication style and behavior your Growth Partner uses across its capabilities."
@@ -529,7 +570,7 @@ export function GrowthPartnerControlCenter({
         />
         {state?.behaviorProfile ? (
           <Card className="border border-line bg-surface shadow-soft">
-            <CardHeader className="items-center">
+            <CardHeader className="flex-wrap items-center">
               <div className="min-w-0 flex-1">
                 <CardTitle>Shared conversation profile</CardTitle>
                 <p className="mt-1 text-[12px] leading-relaxed text-muted">Saved configuration version {state.behaviorProfile.configVersion}</p>
@@ -561,7 +602,7 @@ export function GrowthPartnerControlCenter({
                 ].filter(([, value]) => Boolean(value)).map(([label, value]) => (
                   <div key={label} className="rounded-xl border border-line bg-surface-2/40 px-3 py-2.5">
                     <p className="text-[12px] font-medium text-muted">{label}</p>
-                    <p className="mt-1 whitespace-pre-wrap text-[13px] leading-relaxed text-ink-2">{value}</p>
+                    <p className="mt-1 whitespace-pre-wrap text-[13px] leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{value}</p>
                   </div>
                 ))}
               </div>
@@ -577,31 +618,28 @@ export function GrowthPartnerControlCenter({
         )}
       </section>
 
-      <section aria-label="Memory and Knowledge">
+      <section id="memory" className="scroll-mt-24" aria-label="Memory and Knowledge">
         <SectionHeading
           title="Memory and Knowledge"
           description="Review the notes your AI Growth Partner remembers. Open the Knowledge Center to manage company documents and reference text."
-          action={<ButtonLink href="/knowledge" variant="secondary" size="sm">Open Knowledge Center <ArrowUpRight className="size-4" aria-hidden /></ButtonLink>}
+          action={controlPermissions["knowledge.view"] ? <ButtonLink href="/knowledge" variant="secondary" size="sm">Open Knowledge Center <ArrowUpRight className="size-4" aria-hidden /></ButtonLink> : undefined}
         />
         {unavailable.memories
           ? <GrowthPartnerSectionUnavailable title="Memory" />
           : <GrowthPartnerMemoryPanel memories={memories} canManage={canManageMemory} hasPartner={Boolean(state)} timezone={timezone} />}
       </section>
 
-      <section aria-label="Goals">
+      <section id="goals" className="scroll-mt-24" aria-label="Goals">
         {unavailable.goals
           ? <GrowthPartnerSectionUnavailable title="Goals" />
           : <GrowthPartnerGoalsPanel goals={goals} canManage={canManageGoals} hasPartner={Boolean(state)} />}
       </section>
 
-      {canConfigureResearch && (unavailable.researchSourcePolicies
-        ? <GrowthPartnerSectionUnavailable title="Research source settings" />
-        : <ResearchSourceSettings policies={researchSourcePolicies} timeZone={timezone} workspaceId={researchSourceWorkspaceId} />)}
-
-      {state?.status === "paused" && (
-        <div role="status" className="flex gap-3 rounded-2xl border border-warning/30 bg-warning-soft px-4 py-3 text-warning-ink">
-          <PauseCircle className="mt-0.5 size-5 shrink-0" aria-hidden />
-          <p className="text-[14px] leading-relaxed">This AI Growth Partner is paused. Safety controls above show whether workspace messaging is also paused.</p>
+      {canConfigureResearch && (
+        <div id="research-sources" className="scroll-mt-24">
+          {unavailable.researchSourcePolicies
+            ? <GrowthPartnerSectionUnavailable title="Research source settings" />
+            : <ResearchSourceSettings policies={researchSourcePolicies} timeZone={timezone} workspaceId={researchSourceWorkspaceId} />}
         </div>
       )}
 
@@ -668,7 +706,7 @@ export function GrowthPartnerControlCenter({
           {draftBrain && canConfigure && state?.draftVersion !== null && state?.draftVersion !== undefined && (
             <div className="flex flex-col gap-3 rounded-xl border border-primary/15 bg-primary-soft/30 p-4 sm:flex-row sm:items-center sm:justify-between">
               <p className="max-w-2xl text-[13px] leading-relaxed text-ink-2">Review the confirmed facts above, then apply the latest version when you are ready for the Partner to use them.</p>
-              <BusinessBrainDraftReview version={state.draftVersion} currentVersion={state.currentVersion} />
+              <BusinessBrainDraftReview key={`${state.currentVersion}-${state.draftVersion}`} version={state.draftVersion} currentVersion={state.currentVersion} />
             </div>
           )}
           {activeBrain && <BrainSnapshot brain={activeBrain} title="Active Business Brain" version={state?.currentVersion ?? null} active timezone={timezone} canEdit={canConfigure && !draftBrain} />}
@@ -701,7 +739,7 @@ export function GrowthPartnerControlCenter({
           {draftBrain && <p className="flex items-start gap-2 rounded-xl border border-violet/15 bg-violet-soft/50 px-4 py-3 text-[13px] leading-relaxed text-violet-ink"><CircleHelp className="mt-0.5 size-4 shrink-0" aria-hidden />This saved draft is separate from the active version. It does not change the live partner configuration.</p>}
           {state && state.versions.length > 0 && (
             <Card className="border border-line bg-surface shadow-soft">
-              <CardHeader>
+              <CardHeader className="flex-wrap">
                 <div>
                   <CardTitle>Business Brain history</CardTitle>
                   <p className="mt-1 text-[13px] leading-relaxed text-muted">Saved versions stay available as an audit trail. Editing always creates another version.</p>
@@ -734,12 +772,12 @@ export function GrowthPartnerControlCenter({
 
       <section className="grid gap-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(280px,0.8fr)]">
         <Card className="border border-line bg-surface shadow-soft">
-          <CardHeader>
+          <CardHeader className="flex-wrap">
             <div>
               <CardTitle>Permanent Conversation</CardTitle>
               <p className="mt-1 text-[13px] leading-relaxed text-muted">A single shared place for requests, decisions, approvals and progress updates.</p>
             </div>
-            <Badge tone={state?.conversationId ? "success" : "warning"}>{state?.conversationId ? "Connected" : "Not connected"}</Badge>
+            <Badge tone={state?.conversationId ? "neutral" : "warning"}>{state?.conversationId ? "History available" : "Not connected"}</Badge>
           </CardHeader>
           <CardContent>
             {state?.conversationId ? (
@@ -765,7 +803,7 @@ export function GrowthPartnerControlCenter({
         </Card>
 
         <Card className="border border-line bg-surface shadow-soft">
-          <CardHeader>
+          <CardHeader className="flex-wrap">
             <div>
               <CardTitle>Access and setup</CardTitle>
               <p className="mt-1 text-[13px] leading-relaxed text-muted">Partner access follows your workspace permissions.</p>

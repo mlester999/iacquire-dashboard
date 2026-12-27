@@ -16,6 +16,14 @@ const normalize = (value: string) => value
 
 const hasAction = (text: string, words: string) => new RegExp(`\\b(?:${words})\\b`, "i").test(text);
 
+/** “Review” alone is an action. A reputation job also needs a topic, in chat or on a schedule. */
+export function hasReputationTopic(text: string): boolean {
+  return /\b(?:reputation|reviews|ratings?)\b/i.test(text)
+    || /\b(?:customer|client|public|online|google|facebook|latest|recent|new|positive|negative|[1-5][ -]star)[ -]review\b/i.test(text)
+    || /\breview from (?:a )?(?:customer|client)\b/i.test(text)
+    || /\b(?:my|our|the|all|pending|sent|saved|review|check|show|list|audit) review (?:sites?|requests?|replies)\b/i.test(text);
+}
+
 /**
  * Whether a message about performance asks to be told what the numbers mean (a question, or an explicit request to explain) rather than to produce the KPI card. Works on normalized text.
  * Asking outright for the card, the snapshot or a report always wins.
@@ -72,7 +80,7 @@ export function parseWorkforceChatAssignment(role: WorkforceRoleKey, content: st
     if (reviewAction && /\b(?:receivables|invoices?|payments?|refunds?|overdue)\b/.test(text)) {
       return { capability: "receivables_review", title: "Receivables review", input: {}, acknowledgement: "I’ll review issued invoices and recorded payments for overdue balances or items needing attention. This review will not issue invoices, send reminders or contact customers." };
     }
-    if (reviewAction && /\b(?:reputation|reviews?|ratings?)\b/.test(text)) {
+    if (reviewAction && hasReputationTopic(text)) {
       return { capability: "reputation_review", title: "Reputation review", input: {}, acknowledgement: "I’ll review saved reputation and customer review records. This read-only review will not reply to reviews or contact anyone." };
     }
     if (reviewAction && /\b(?:performance|metrics|kpis|results|trends|report)\b/.test(text) && !asksForExplanation(text)) {

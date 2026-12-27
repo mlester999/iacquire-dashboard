@@ -26,7 +26,7 @@ import { listIncidentsForClient } from "@/server/ops/incidents";
 import { ServiceNotices } from "@/components/overview/service-notices";
 import { ClosingNotice } from "@/components/offboarding/closing-notice";
 import { getOffboardingForOwner } from "@/server/offboarding/service";
-import { listAgents } from "@/server/workforce/service";
+import { DailyBriefing } from "@/components/overview/daily-briefing";
 import { growthPartnerPrimaryAction } from "@/lib/ai-growth-partner-navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, ProgressBar } from "@/components/ui/primitives";
 import { ButtonLink } from "@/components/ui/button";
@@ -34,32 +34,23 @@ import { ActivityChart, KpiGrid, OverviewFunnel } from "@/components/overview/ov
 import { PartnerOverviewCard } from "@/components/overview/partner-overview-card";
 import { describeAction } from "@/lib/activity";
 import { SetupNudge } from "@/components/setup/setup-nudge";
-import { PageHero } from "@/components/ui/workspace";
-import { cn, formatDate, relativeTime } from "@/lib/utils";
+import { cn, relativeTime } from "@/lib/utils";
 
 export const metadata = { title: "Overview" };
 
-function greeting(timeZone: string) {
-  let hour = new Date().getUTCHours();
-  try {
-    hour = Number(new Intl.DateTimeFormat("en-US", { hour: "numeric", hourCycle: "h23", timeZone }).format(new Date()));
-  } catch {
-    /* default to UTC */
-  }
-  return hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
-}
-
 export default async function OverviewPage() {
   const ctx = await requireOrgContext();
-  const [data, agents, growthPartner, notices, closing] = await Promise.all([getDashboard(ctx), listAgents(ctx.user.id, ctx.org.orgId), getOverviewGrowthPartnerState(ctx), listIncidentsForClient(ctx), getOffboardingForOwner(ctx)]);
+  const [data, growthPartner, notices, closing] = await Promise.all([getDashboard(ctx), getOverviewGrowthPartnerState(ctx), listIncidentsForClient(ctx), getOffboardingForOwner(ctx)]);
   const canUseGrowthPartner = ctx.org.kind === "client" && ctx.can("agents.use");
-  const first = ctx.user.fullName.split(" ")[0] || "there";
   const setupDone = data.setup.filter((s) => s.done).length;
-  const setupPct = Math.round((setupDone / data.setup.length) * 100);
+  const setupPct = data.setup.length ? Math.round((setupDone / data.setup.length) * 100) : 100;
   const k = data.kpis;
   const metric = (m: (typeof k)[keyof typeof k]) => (m.available ? m.value : null);
   const reason = (m: (typeof k)[keyof typeof k]) => (m.available ? undefined : m.reason);
-  const growthPartnerAction = growthPartnerPrimaryAction(growthPartner);
+  const growthPartnerAction = growthPartner === undefined
+    ? { href: "/growth-partner", label: "Check Partner status" }
+    : growthPartnerPrimaryAction(growthPartner);
+  const remainingActions = data.nextActions.slice(1).filter((action) => !canUseGrowthPartner || action.href !== growthPartnerAction.href);
   // Workspaces on iAcquire's own CRM count native calendars and deals, managed under /crm; the others read their connected GoHighLevel copies.
   const nativeDeals = data.sources.native.opportunities;
   const nativeCalendar = data.sources.native.appointments;
@@ -70,6 +61,18 @@ export default async function OverviewPage() {
     { label: "Integration errors", value: data.work.integrationErrors, href: "/settings/integrations", icon: Plug, alert: true },
   ].filter((signal) => signal.value !== null);
 
+  const canOpenMetric = {
+    newLeads: ctx.can("leads.view"),
+    qualifiedLeads: ctx.can("leads.view"),
+    appointmentsBooked: ctx.can("appointments.view"),
+    upcomingMeetings: ctx.can("appointments.view"),
+    activeOpportunities: ctx.can("sales.view") && (!nativeDeals || ctx.can("crm.view")),
+    wonDeals: ctx.can("sales.view") && (!nativeDeals || ctx.can("crm.view")),
+    followUps: true,
+    customerIssues: ctx.can("retention.view"),
+    aiActivity: true,
+    pendingApprovals: ctx.can("approvals.view"),
+  } satisfies Record<keyof typeof k, boolean>;
   const tiles = [
     { key: "newLeads", label: "New leads", icon: <Radar className="size-[18px]" />, definition: "Businesses researched into your review queue in the last 30 days.", href: "/leads", accent: "primary" as const },
     { key: "qualifiedLeads", label: "Qualified leads", icon: <Target className="size-[18px]" />, definition: "Researched leads you approved as a good fit in the last 30 days.", href: "/leads", accent: "violet" as const },
@@ -85,37 +88,30 @@ export default async function OverviewPage() {
 
   return (
     <div className="space-y-6">
-      <PageHero target="overview.hero" tone="dark" eyebrow={`${ctx.org.name} · ${formatDate(new Date(),ctx.org.timezone)}`} title={`${greeting(ctx.org.timezone)}, ${first}.`} description="Your AI Growth Partner, pipeline and the decisions that move your business forward — in one workspace." action={<>
-          {ctx.can("approvals.view") && <ButtonLink href="/approvals" variant="outline" size="md" className="!border-white/20 !bg-white/[0.08] !text-white hover:!bg-white/[0.15]">
-            <ShieldCheck className="size-4" /> Approvals
-          </ButtonLink>}
-          {canUseGrowthPartner && <ButtonLink href={growthPartnerAction.href} variant="brand" size="md">
-            {growthPartnerAction.label} <ArrowRight className="size-4" />
-          </ButtonLink>}
-        </>}/>
+      <DailyBriefing data={data} name={ctx.user.fullName} timeZone={ctx.org.timezone} partner={canUseGrowthPartner ? growthPartnerAction : null} />
 
       <ClosingNotice view={closing} />
       <ServiceNotices incidents={notices} />
 
-      <section aria-label="Partner and workspace priorities" className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.55fr)]">
+      <section aria-label="Partner and workspace priorities" className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)]">
         {canUseGrowthPartner && <PartnerOverviewCard
           state={growthPartner}
-          hasEnabledLegacyProfile={agents.some((agent) => agent.enabled)}
+          hasEnabledLegacyProfile={data.hasEnabledLegacyProfile}
+          connectionVerified={data.partnerConnectionVerified}
           canConfigure={ctx.can("agents.configure")}
         />}
 
         <Card className={cn("min-w-0", !canUseGrowthPartner && "xl:col-span-2")} data-aqi-target="overview.next-actions">
           <CardHeader>
             <div>
-              <CardTitle id="workspace-priorities">Workspace priorities</CardTitle>
-              <CardDescription>See what is scheduled and where your team needs to act.</CardDescription>
+              <CardTitle id="workspace-priorities" className="scroll-mt-20 text-[17px]">Workspace priorities</CardTitle>
             </div>
           </CardHeader>
           <CardContent className="space-y-4">
             {workSignals.length > 0 && <ul className="grid gap-2 min-[375px]:grid-cols-2">
               {workSignals.map(({ label, value, href, icon: Icon, alert }) => (
                 <li key={label} className="min-w-0">
-                  <Link href={href} prefetch={false} className="group flex min-h-16 items-center gap-2.5 rounded-xl border border-line bg-surface-2/55 px-3 py-2.5 transition-colors hover:border-primary/35 hover:bg-surface-2">
+                  <Link href={href} prefetch={false} className="group flex min-h-12 items-center gap-2 rounded-xl border border-line bg-surface-2/55 px-3 py-2.5 transition-colors hover:border-primary/35 hover:bg-surface-2">
                     <Icon className={cn("size-4 shrink-0", alert && value ? "text-warning-ink" : "text-primary")} aria-hidden />
                     <span className="min-w-0 flex-1 text-[12px] font-medium leading-snug text-ink-2">{label}</span>
                     <strong className="text-[17px] font-semibold tabular-nums text-ink">{value}</strong>
@@ -124,9 +120,9 @@ export default async function OverviewPage() {
                 </li>
               ))}
             </ul>}
-            {data.nextActions.length > 0 ? (
+            {remainingActions.length > 0 ? (
               <ul className="divide-y divide-line">
-                {data.nextActions.map((action) => (
+                {remainingActions.map((action) => (
                   <li key={action.title}>
                     <Link href={action.href} prefetch={false} className="group flex min-h-11 items-center justify-between gap-3 rounded-lg px-1 py-2.5 hover:text-primary">
                       <span className="min-w-0">
@@ -139,14 +135,14 @@ export default async function OverviewPage() {
                 ))}
               </ul>
             ) : (
-              <p className="flex min-h-11 items-center gap-2 text-[13px] text-muted"><CheckCircle2 className="size-4 text-success-ink" aria-hidden /> No priority actions right now.</p>
+              <p className="flex min-h-11 items-center gap-2 text-[13px] text-muted"><CheckCircle2 className="size-4 text-success-ink" aria-hidden /> {data.nextActions.length ? "Your next step is in the briefing above." : "No additional steps on your checklist."}</p>
             )}
           </CardContent>
         </Card>
       </section>
 
       <KpiGrid
-        tiles={tiles.map((t) => ({
+        tiles={tiles.filter((t) => canOpenMetric[t.key]).map((t) => ({
           ...t,
           value: metric(k[t.key]),
           unavailableReason: reason(k[t.key]),
@@ -156,7 +152,7 @@ export default async function OverviewPage() {
       <SetupNudge />
 
       {setupPct < 100 && (
-        <Card className="overflow-hidden">
+        <Card id="getting-started" className="scroll-mt-20 overflow-hidden">
           <details className="group">
             <summary className="flex min-h-16 cursor-pointer list-none flex-wrap items-center gap-3 px-5 py-4 [&::-webkit-details-marker]:hidden">
               <span className="flex size-9 items-center justify-center rounded-xl bg-primary-soft text-primary-ink"><ClipboardList className="size-4" aria-hidden/></span>
@@ -167,7 +163,7 @@ export default async function OverviewPage() {
             <div>
               <p className="text-[13px] font-medium uppercase tracking-wider text-primary">Getting started</p>
               <h3 className="mt-1 text-[18px] font-semibold tracking-tight">Make the workspace yours</h3>
-              <p className="mt-1 text-[14px] text-muted">{setupDone} of {data.setup.length} getting-started steps complete. Your full system setup is tracked separately above.</p>
+              <p className="mt-1 text-[14px] text-muted">{setupDone} of {data.setup.length} getting-started steps complete. Choose a step to continue.</p>
               <ProgressBar value={setupPct} className="mt-4" label="Setup progress" />
             </div>
             <ul className="grid gap-2 sm:grid-cols-2">
@@ -182,7 +178,7 @@ export default async function OverviewPage() {
                     )}
                   >
                     {s.done ? <CheckCircle2 className="size-4 shrink-0" /> : <Circle className="size-4 shrink-0 text-faint" />}
-                    <span className={cn("truncate", !s.done && "text-ink-2")}>{s.label}</span>
+                    <span className={cn("min-w-0 text-pretty", !s.done && "text-ink-2")}>{s.label}</span>
                   </Link>
                 </li>
               ))}
@@ -192,14 +188,12 @@ export default async function OverviewPage() {
         </Card>
       )}
 
-
-
       <div className="grid gap-6 xl:grid-cols-3">
         <Card className="min-w-0 xl:col-span-2">
           <CardHeader>
             <div>
               <CardTitle>AI work activity</CardTitle>
-              <CardDescription>Messages handled by your AI runtime per day, last 14 days.</CardDescription>
+              <CardDescription>Messages your AI handled each day over the last 14 days.</CardDescription>
             </div>
           </CardHeader>
           <CardContent>
@@ -210,12 +204,12 @@ export default async function OverviewPage() {
           <CardHeader>
             <div>
               <CardTitle>Acquisition funnel</CardTitle>
-              <CardDescription>Last 30 days, from research to won deals.</CardDescription>
+              <CardDescription>Leads and wins from the last 30 days, alongside open opportunities.</CardDescription>
             </div>
           </CardHeader>
           <CardContent>
             <OverviewFunnel stages={data.funnel} />
-            {!data.sources.crm && (
+            {!data.sources.crm && ctx.can("integrations.view") && (
               <p className="mt-4 rounded-xl bg-surface-2 px-3 py-2 text-[13px] text-muted">
                 Opportunity stages appear once iAcquire connects your CRM. <Link href="/settings/integrations" prefetch={false} className="font-medium text-primary underline underline-offset-2">Integration status</Link>
               </p>
@@ -256,7 +250,7 @@ export default async function OverviewPage() {
           </CardContent>
         </Card>
       <div className="grid gap-6 lg:grid-cols-2">
-        <Card id="tasks">
+        <Card id="tasks" className="min-w-0 scroll-mt-20">
           <CardHeader>
             <div>
               <CardTitle>Follow-up queue</CardTitle>
@@ -272,7 +266,7 @@ export default async function OverviewPage() {
                   <li key={t.id} className="flex items-start gap-3 rounded-xl px-1 py-1.5">
                     <Circle className={cn("mt-0.5 size-4 shrink-0", t.overdue ? "text-danger" : "text-faint")} />
                     <div className="min-w-0">
-                      <p className="text-[14px] text-ink">{t.title}</p>
+                      <p className="text-[14px] text-ink [overflow-wrap:anywhere]">{t.title}</p>
                       <p className={cn("text-[12px]", t.overdue ? "text-danger-ink" : "text-muted")}>
                         {t.due_at ? `${t.overdue ? "Overdue · " : "Due "}${relativeTime(t.due_at)}` : "No due date"}
                       </p>

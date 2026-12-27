@@ -3,7 +3,7 @@ import { AI_GROWTH_PARTNER_CAPABILITIES, AI_GROWTH_PARTNER_NAME, BUSINESS_BRAIN_
 import type { StoredAnswers } from "@/lib/onboarding/types";
 import { withSystem, withUser, type Queryable } from "@/server/db";
 import { activateGrowthPartnerBusinessBrainVersion, draftGrowthPartnerBusinessBrainFromOnboarding, ensureGrowthPartnerIdentity, getGrowthPartnerControlState, saveGrowthPartnerBusinessBrainDraft, saveGrowthPartnerBusinessBrainFactDraft } from "@/server/ai-growth-partner/service";
-import { decideHeldKnowledge, saveKnowledgeSection } from "@/server/knowledge/service";
+import { decideHeldKnowledge, listHeldKnowledge, saveKnowledgeSection } from "@/server/knowledge/service";
 import { buildRunInstructions, createConfigVersion } from "@/server/workforce/service";
 import { defaultSettings } from "@/server/workforce/compiler";
 import { addMember, createOrg, createUser, ctxFor } from "./support/fixtures";
@@ -570,9 +570,11 @@ describe("AI Growth Partner foundation", () => {
     expect(audit).toMatchObject({ companyKnowledgeFactCount: 2, companyKnowledgeConflictCount: 1, activeVersionChanged: false });
 
     const agencyAdmin = await createUser({ platformRole: "agency_super_admin" });
+    const heldFaq = (await withSystem((db) => listHeldKnowledge(db, knowledgeOrg.id, agencyAdmin.id))).find((row) => row.section === "faq")!;
     await withSystem((db) => decideHeldKnowledge(db, {
       orgId: knowledgeOrg.id,
       section: "faq",
+      expectedReview: heldFaq.review_version,
       approve: true,
       agencyUserId: agencyAdmin.id,
     }));

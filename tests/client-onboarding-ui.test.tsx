@@ -6,6 +6,7 @@ import { SetupPaymentLine } from "@/components/setup/setup-payment-line";
 import { OnboardedBanner } from "@/components/setup/onboarded-banner";
 import SetupPage from "@/app/(portal)/setup/page";
 import { ReviewPanel } from "@/components/onboarding/review-panel";
+import { WelcomeHero } from "@/components/onboarding/welcome-hero";
 import { WorkforceGallery } from "@/components/workforce/gallery";
 import { AGENT_BY_KEY, AGENT_ROLE_KEYS, type AgentRoleKey } from "@/lib/agents";
 import { deriveLaunchReadiness, type EmployeeFact, type LaunchFacts } from "@/lib/launch-readiness";
@@ -43,7 +44,10 @@ vi.mock("@/server/workforce/schedules", () => ({ schedulesOperatorEnabled: () =>
 vi.mock("@/server/ai-growth-partner/service", () => ({ getGrowthPartnerControlState: async () => server.growthPartner }));
 vi.mock("@/server/billing/clearance", () => ({ isSetupPaymentClearedFor: async () => true }));
 vi.mock("@/server/setup/native-evidence", () => ({ crmOwners: async () => ({ mode: "native" }) }));
-vi.mock("@/server/onboarding/service", () => ({ latestOnboardingNotes: async () => [] }));
+vi.mock("@/server/onboarding/service", () => ({
+  latestOnboardingNotes: async () => [],
+  getOnboardingWorkforceModel: async () => server.growthPartner ? "growth_partner" : "legacy",
+}));
 vi.mock("@/server/onboarding/answers", async (original) => ({
   ...(await original<typeof import("@/server/onboarding/answers")>()),
   loadAnswerRows: async () => {
@@ -57,6 +61,25 @@ beforeAll(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} })) as unknown as typeof window.matchMedia;
 });
 afterEach(() => cleanup());
+
+describe("first-run guidance", () => {
+  it("shows six examples as local disclosures and starts at the questionnaire before submission", () => {
+    const { container } = render(<WelcomeHero firstName="Dana" orgName="Roofing Co" resumed={false} canViewSetup />);
+    expect(screen.getByRole("link", { name: "Set up my AI Growth Partner" }).getAttribute("href")).toBe("/onboarding");
+    expect(screen.queryByRole("link", { name: "Open Setup Center" })).toBeNull();
+    expect(container.querySelectorAll("details[name=welcome-example]")).toHaveLength(6);
+    expect(container.querySelector("form")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("prioritizes launch checks for returning clients without claiming the partner is online", () => {
+    const { rerender } = render(<WelcomeHero firstName="Dana" orgName="Roofing Co" resumed canViewSetup />);
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["/setup", "/onboarding", "/overview"]);
+    expect(screen.queryByText(/partner is online/i)).toBeNull();
+    rerender(<WelcomeHero firstName="Dana" orgName="Roofing Co" resumed canViewSetup={false} />);
+    expect(screen.queryByRole("link", { name: "Open Setup Center" })).toBeNull();
+  });
+});
 
 describe("the Setup payment line", () => {
   it("says confirmed or waiting from the database's yes or no, and nothing when it was not answered", () => {
@@ -318,10 +341,20 @@ describe("the existing AI profiles banner", () => {
   });
 
   it("opens the canonical conversation when the Growth Partner is ready and keeps setup in the Control Center", () => {
-    const ready = { conversationId: "conversation-1", currentVersion: 1 } as never;
-    const { unmount } = render(<OnboardedBanner nativeCrm crmGuide growthPartner={ready} />);
+    const ready = { conversationId: "conversation-1", currentVersion: 1, status: "configured" } as never;
+    const readiness = deriveLaunchReadiness(launchFacts({
+      growthPartner: { status: "configured", runtimeBound: true, enabled: true, runtimeStatus: "online", profileConnected: true, runtimeReady: true, healthFailed: false, brainActive: true, latestBrainVersion: 1, conversationReady: true, provisioning: "succeeded" },
+    }));
+    const { unmount, rerender } = render(<OnboardedBanner nativeCrm crmGuide growthPartner={ready} readiness={readiness} />);
     expect(screen.getByText("Ready")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open AI Growth Partner" }).getAttribute("href")).toBe("/growth-partner/conversation");
+    rerender(<OnboardedBanner nativeCrm crmGuide growthPartner={ready} readiness={null} />);
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(screen.getByText("History available")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "View conversation history" }).getAttribute("href")).toBe("/growth-partner/conversation");
+    rerender(<OnboardedBanner nativeCrm crmGuide growthPartner={ready} readiness={readiness} paymentCleared={false} />);
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(screen.getByRole("link", { name: "Review Partner setup" }).getAttribute("href")).toBe("/growth-partner");
     unmount();
 
     const settingUp = { conversationId: null, currentVersion: 1 } as never;
@@ -362,6 +395,16 @@ describe("the Setup page", () => {
     expect(screen.queryByText("Let's start with your company information")).toBeNull();
   });
 
+  it("shows the full questionnaire total for Growth Partner even with a legacy role enabled", async () => {
+    server.growthPartner = { conversationId: "conversation-1", status: "configured" };
+    server.answerRows = [answerRow("a.business_name", "Roofing Co")];
+    const stored = toStored(server.answerRows as never);
+    const full = computeProgress(stored);
+    expect(full.total).toBeGreaterThan(computeProgress(stored, planScope(["lead_hunter"])).total);
+    await page();
+    expect(screen.getByText(new RegExp(`^${full.done} of ${full.total} questions are saved\\.`))).toBeTruthy();
+  });
+
   it("does not call what the workspace already knew an answer the person gave", async () => {
     server.answerRows = [answerRow("a.business_name", "Roofing Co", { source: "prefill" }), answerRow("a.timezone", "America/Chicago", { source: "prefill" })];
     await page();
@@ -386,6 +429,19 @@ describe("the Setup page", () => {
 
   describe("after submitting", () => {
     const submitted = () => { server.ctx = { ...(server.ctx as object), org: { ...((server.ctx as { org: object }).org), onboardingCompletedAt: "2026-10-26T06:00:00Z" } }; };
+
+    it("keeps a read-only member on accessible pages even when opening a submission link", async () => {
+      submitted();
+      server.ctx = { ...(server.ctx as object), can: (permission: string) => permission === "setup.view" || permission === "knowledge.view" };
+      server.launch = deriveLaunchReadiness(launchFacts({ profile: companyNotSaved }));
+      await page({ onboarded: "1" });
+      expect(screen.queryByRole("status", { name: "Previous role profiles" })).toBeNull();
+      expect(screen.queryByRole("link", { name: /Finish company setup|View billing|Growth Partner/ })).toBeNull();
+      expect(screen.getByRole("heading", { level: 1, name: "Setup Center" })).toBeTruthy();
+      const nav = within(screen.getByRole("navigation", { name: "Setup Center sections" }));
+      expect(nav.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["#setup-launch", "#setup-team"]);
+      for (const link of nav.getAllByRole("link")) expect(document.querySelector(link.getAttribute("href")!)).toBeTruthy();
+    });
 
     it("shows the launch panel and the checklist when the launch status was read", async () => {
       submitted();

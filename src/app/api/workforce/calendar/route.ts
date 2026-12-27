@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireWorkforceContextOrThrow } from "@/server/workforce/workspace-access";
-import { toPublicError } from "@/server/errors";
+import { AppError, toPublicError } from "@/server/errors";
+import { matchesWorkViewHeaders, WORK_VIEW_CHANGED } from "@/lib/work-view-scope";
 import { getWorkforceCalendarData } from "@/server/workforce/calendar";
 
 export const dynamic = "force-dynamic";
@@ -28,6 +29,7 @@ export async function GET(req: Request) {
     }
 
     const ctx = await requireWorkforceContextOrThrow();
+    if (!matchesWorkViewHeaders(req.headers, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     const calendar = await getWorkforceCalendarData(ctx, { from, to });
     return NextResponse.json({ calendar }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (err) {

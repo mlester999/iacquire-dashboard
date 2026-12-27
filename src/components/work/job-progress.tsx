@@ -10,6 +10,10 @@ import { StatusPill } from "@/components/ui/status";
 import { EvidenceChip } from "@/components/chat/evidence-chip";
 import { formatChatTime, fullTimestamp } from "@/lib/conversation-time";
 import { createFindingTaskAction } from "@/app/actions/work";
+import { WorkViewContext, useWorkAction, workViewArgs } from "./use-work-action";
+import { WORK_VIEW_CHANGED, workViewHeaders } from "@/lib/work-view-scope";
+import { isPreparedOnlyWork } from "@/lib/work-board-status";
+import { parseEvidenceMarker } from "@/lib/evidence-class";
 import { cn } from "@/lib/utils";
 
 /** A day, a clock time, or a weekday and time for one instant in a named zone (the browser's own zone when none is named); the ISO instant when the zone is not one the browser knows. */
@@ -171,96 +175,118 @@ const PROGRESS_ITEMS: Array<[string, string]> = [
  * polls while the job is genuinely active. It never shows a synthetic percentage, ETA or activity
  * that the worker did not record.
  */
-export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZone }: {
+export function WorkJobPanel({ jobId, className, compact = false, onDone, onStatusChange, timeZone }: {
   jobId: string;
   className?: string;
   compact?: boolean;
   onDone?: () => void;
+  onStatusChange?: (status: WorkJob["status"], recoveryPending: boolean) => void;
   timeZone?: string;
 }) {
   const reduced = useReducedMotion();
-  const [job, setJob] = React.useState<WorkJob | null>(null);
+  const [record, setJob] = React.useState<WorkJob | null>(null);
+  const job = record?.id === jobId ? record : null;
   const [error, setError] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<string | null>(null);
+  const [refreshKey, refreshStatus] = React.useReducer((value: number) => value + 1, 0);
+  const submitting = React.useRef(false);
   const [busy, setBusy] = React.useState<"cancel" | "retry" | null>(null);
   const [showAllEvents, setShowAllEvents] = React.useState(false);
-  const [taskBusy, setTaskBusy] = React.useState<string | null>(null);
+  const [taskBusy, runTask] = useWorkAction();
+  const scope = React.useContext(WorkViewContext);
+  const scopeArgs = workViewArgs(scope);
+  const workspaceId = scope?.workspaceId;
+  const viewerId = scope?.viewerId;
   const [taskIds, setTaskIds] = React.useState<Record<string, string>>({});
   const zone = React.useMemo(() => timeZone ?? browserZone(), [timeZone]);
   const onDoneRef = React.useRef(onDone);
+  const onStatusRef = React.useRef(onStatusChange);
+  const reportedStatus = React.useRef("");
   React.useEffect(() => {
     onDoneRef.current = onDone;
-  }, [onDone]);
+    onStatusRef.current = onStatusChange;
+  }, [onDone, onStatusChange]);
 
-  const load = React.useCallback(async (signal?: AbortSignal) => {
-    try {
-      const res = await fetch(`/api/work/jobs/${jobId}`, { cache: "no-store", signal });
-      const body = (await res.json().catch(() => null)) as { job?: WorkJob; error?: string } | null;
-      if (!res.ok || !body?.job) {
-        setError(body?.error ?? "This work could not be loaded.");
-        return null;
-      }
-      setError(null);
-      setJob(body.job);
-      return body.job;
-    } catch (err) {
-      if ((err as { name?: string })?.name !== "AbortError") setError("This work could not be loaded. The connection may have dropped.");
-      return null;
-    }
-  }, [jobId]);
-
+  // There is only one read loop per panel. Cancel it during a write and start
+  // a fresh one afterwards, including when a terminal job has been retried.
   React.useEffect(() => {
+    if (busy) return;
     const controller = new AbortController();
+    const headers = workViewHeaders(workspaceId && viewerId ? { workspaceId, viewerId } : undefined);
     let timer: number | null = null;
-    let stopped = false;
+    let reading = false;
     const tick = async () => {
-      const next = await load(controller.signal);
-      if (!next) {
-        if (!stopped) timer = window.setTimeout(tick, 5000);
-        return;
-      }
-      if (ACTIVE.has(next.status)) {
-        timer = window.setTimeout(tick, next.status === "running" ? 2500 : 4000);
-      } else {
-        onDoneRef.current?.();
+      if (reading || submitting.current || controller.signal.aborted) return;
+      if (timer !== null) window.clearTimeout(timer);
+      reading = true;
+      try {
+        const res = await fetch(`/api/work/jobs/${jobId}`, { cache: "no-store", signal: controller.signal, headers });
+        const body = (await res.json().catch(() => null)) as { job?: WorkJob } | null;
+        if (controller.signal.aborted || submitting.current) return;
+        if (!res.ok || !body?.job || body.job.id !== jobId) {
+          if (res.status >= 500) throw new Error();
+          setJob(null);
+          setError(res.status === 409 ? WORK_VIEW_CHANGED : "This work is unavailable. Refresh the page to check access.");
+          return;
+        }
+        const next = body.job;
+        setError(null);
+        setJob(next);
+        const signature = [jobId, next.status, next.recoveryPending, next.attempts].join(":");
+        if (reportedStatus.current !== signature) {
+          reportedStatus.current = signature;
+          onStatusRef.current?.(next.status, next.recoveryPending);
+          if (!ACTIVE.has(next.status)) onDoneRef.current?.();
+        }
+        if (ACTIVE.has(next.status)) timer = window.setTimeout(tick, next.status === "running" ? 2500 : 4000);
+      } catch {
+        if (controller.signal.aborted || submitting.current) return;
+        setJob(null);
+        setError("Status unavailable. Checking again in a few seconds.");
+        timer = window.setTimeout(tick, 5000);
+      } finally {
+        reading = false;
       }
     };
     void tick();
     const onVisibility = () => {
-      if (document.visibilityState === "visible" && !stopped) void load(controller.signal);
+      if (document.visibilityState === "visible") void tick();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      stopped = true;
       controller.abort();
       if (timer !== null) window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [load]);
+  }, [jobId, busy, refreshKey, workspaceId, viewerId]);
 
   const act = async (action: "cancel" | "retry") => {
+    if (submitting.current || !job || !(action === "cancel" ? job.canCancel : job.canRetry)) return;
+    submitting.current = true;
     setBusy(action);
-    setError(null);
+    setActionError(null);
     try {
       const res = await fetch(`/api/work/jobs/${jobId}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...workViewHeaders(scope) },
         body: JSON.stringify({ action }),
       });
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      if (!res.ok) setError(body?.error ?? "That action couldn't be completed.");
-      else await load();
+      if (!res.ok) setActionError(body?.error ?? "That action couldn't be completed.");
     } catch {
-      setError("That action couldn't be completed. Check your connection and try again.");
+      setActionError("We couldn’t confirm this change. Check the current job status before repeating it.");
     } finally {
+      submitting.current = false;
+      setJob(null);
+      refreshStatus();
       setBusy(null);
     }
   };
 
   const createTask = async (findingKey: string) => {
     if (taskBusy) return;
-    setTaskBusy(findingKey);
-    const res = await createFindingTaskAction(jobId, findingKey);
-    setTaskBusy(null);
+    const res = await runTask(findingKey, () => createFindingTaskAction(jobId, findingKey, ...scopeArgs), "Task creation unconfirmed. Check CRM Tasks before trying again.");
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     setTaskIds((current) => ({ ...current, [findingKey]: res.data.taskId }));
     toast.success(res.data.created ? "Follow-up task created" : "That task already exists", {
@@ -272,7 +298,7 @@ export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZo
     return (
       <div className={cn("rounded-2xl border border-line bg-surface-2/40 px-4 py-3", className)} aria-busy={!error}>
         {error ? (
-          <p className="flex items-start gap-2 text-[12.5px] text-danger-ink"><AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>
+          <p role="alert" className="flex items-start gap-2 text-[12.5px] text-danger-ink"><AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />{error}</p>
         ) : (
           <p className="flex items-center gap-2 text-[12.5px] text-muted"><Clock3 className="size-4 shrink-0" aria-hidden />Loading the recorded work status…</p>
         )}
@@ -308,11 +334,18 @@ export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZo
   const availabilityZone = availability?.displayTimeZone || availability?.timeZone || zone;
   // What this kind of work does, so the footer never promises "research" or a lead list for a calendar, pipeline or CRM review.
   const leadResearch = job.capability === "lead_research";
+  const evidence = parseEvidenceMarker(job.evidence);
+  const prepared = isPreparedOnlyWork(job.status, evidence, job.capability);
+  const applied = evidence?.class === "completed_action" || (job.capability === "crm_lead_import" && evidence?.class === "approved_write");
   const drafts = liveDrafts(job.result);
   const examined = examinedItems(job.result);
   // Once a person has approved a draft the job's own "nothing was sent" is no longer something to promise; the list says where each draft stands.
   const draftsApproved = drafts.some((draft) => draft.status === "sent" || draft.status === "approved_queued");
-  const footerNote = leadResearch
+  const footerNote = job.capability === "crm_lead_import"
+    ? applied ? "The approved import was saved to the CRM." : "Importing these leads requires a separate approval."
+    : job.capability === "lead_list_upload"
+    ? "Uploaded leads stay in the review queue until an import is approved."
+    : leadResearch
     ? "Read-only research. CRM imports and outreach need your approval."
     : job.capability === "pipeline_followup_drafts"
       ? draftsApproved
@@ -326,23 +359,23 @@ export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZo
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line/70 px-4 py-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusPill tone={job.recoveryPending ? "warning" : TONE[job.status]} size="sm" dot={running}>
+            <StatusPill tone={job.recoveryPending ? "warning" : prepared ? "neutral" : TONE[job.status]} size="sm" dot={running}>
               {job.statusLabel}
             </StatusPill>
             <EvidenceChip evidence={job.evidence} timeZone={zone} />
-            {elapsed && job.startedAt && !job.recoveryPending && <span className="text-[12px] tabular-nums text-muted">{running ? `${elapsed} elapsed` : `Finished in ${elapsed}`}</span>}
+            {elapsed && job.startedAt && !job.recoveryPending && (running || job.finishedAt) && <span className="text-[12px] tabular-nums text-muted">{running ? `${elapsed} elapsed` : `Finished in ${elapsed}`}</span>}
             {job.cancelRequested && job.status === "running" && <span className="text-[12px] text-warning-ink">Stop requested</span>}
           </div>
           <p className="mt-1.5 truncate text-[14px] font-semibold text-ink" title={job.title}>{job.title}</p>
           <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
             {job.recoveryPending
-              ? "No active worker lease is recorded. This job is waiting for recovery; no completion has been recorded."
+              ? "Progress stopped updating. This job is waiting for recovery."
               : running
               ? job.stageLabel ?? "Working on the next recorded step…"
               : job.status === "queued"
-                ? "Queued. The worker has not started this work yet."
+                ? "Queued. This job is waiting to start."
                 : job.status === "completed"
-                  ? job.resultSummary ?? "Work completed."
+                  ? job.resultSummary ?? (prepared ? "Prepared work is awaiting a decision or delivery." : "Work completed.")
                   : job.status === "failed" || job.status === "blocked"
                     ? "The work did not complete. The recorded reason is shown below."
                     : job.resultSummary ?? "No further detail was recorded."}
@@ -554,7 +587,7 @@ export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZo
           </div>
         )}
 
-        {error && <p className="text-[12px] text-danger-ink" role="alert">{error}</p>}
+        {actionError && <p className="text-[12px] text-danger-ink" role="alert">{actionError}</p>}
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-line/70 pt-2.5 text-[12px] text-muted">
           <span className="inline-flex items-center gap-1"><ShieldCheck className="size-3.5 text-success-ink" aria-hidden /> {footerNote}</span>
@@ -570,7 +603,7 @@ export function WorkJobPanel({ jobId, className, compact = false, onDone, timeZo
           )}
           {job.status === "failed" && <span className="inline-flex items-center gap-1"><XCircle className="size-3.5" aria-hidden />Nothing was reported as successful.</span>}
           {job.status === "cancelled" && <span className="inline-flex items-center gap-1"><Ban className="size-3.5" aria-hidden />Work stopped. Partial evidence remains in the activity log.</span>}
-          {job.status === "completed" && <span className="inline-flex items-center gap-1"><CheckCircle2 className="size-3.5" aria-hidden />Saved with execution evidence.</span>}
+          {job.status === "completed" && applied && <span className="inline-flex items-center gap-1"><CheckCircle2 className="size-3.5" aria-hidden />Saved with execution evidence.</span>}
         </div>
       </div>
     </section>
@@ -600,7 +633,7 @@ export function WorkJobInlineActivity({ jobId }: { jobId: string }) {
   return (
     <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
       <Search className="size-3.5" aria-hidden />
-      {job.statusLabel}{job.recoveryPending ? " · waiting for worker recovery" : job.stageLabel ? ` · ${job.stageLabel}` : ""}
+      {job.statusLabel}{job.recoveryPending ? " · waiting for recovery" : job.stageLabel ? ` · ${job.stageLabel}` : ""}
     </span>
   );
 }

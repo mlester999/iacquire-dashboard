@@ -35,6 +35,37 @@ const goal: GrowthPartnerGoalProgress = {
 };
 
 describe("Growth Partner goals panel", () => {
+  it("prefills the current target and protects unsaved edits when a teammate changes it", () => {
+    const view = render(<GrowthPartnerGoalsPanel goals={[goal]} canManage hasPartner />);
+    const input = screen.getByLabelText("Target count");
+    expect(input).toHaveProperty("value", "5");
+    const update = screen.getByRole("button", { name: "Update target" });
+    expect(update).toHaveProperty("disabled", true);
+    fireEvent.change(input, { target: { value: "9" } });
+    expect(update).toHaveProperty("disabled", false);
+    view.rerender(<GrowthPartnerGoalsPanel goals={[{ ...goal, revision: 3, targetValue: 8 }]} canManage hasPartner />);
+    expect(screen.getByRole("alert").textContent).toContain("This target changed");
+    expect(input).toHaveProperty("value", "9");
+    expect(update).toHaveProperty("disabled", true);
+    fireEvent.click(update);
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Use latest value" }));
+    expect(input).toHaveProperty("value", "8");
+  });
+
+  it("explains that editing a paused target resumes tracking and rejects invalid counts", () => {
+    render(<GrowthPartnerGoalsPanel goals={[{ ...goal, enabled: false }]} canManage hasPartner />);
+    const update = screen.getByRole("button", { name: "Update and resume" });
+    expect(screen.getByText(/Saving a new target restarts tracking/)).toBeTruthy();
+    for (const value of ["0", "1.5", "100001"]) {
+      fireEvent.change(screen.getByLabelText("Target count"), { target: { value } });
+      expect(update).toHaveProperty("disabled", true);
+    }
+    fireEvent.change(screen.getByLabelText("Target count"), { target: { value: "8" } });
+    expect(update).toHaveProperty("disabled", false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("shows real progress and clearly labels targets as objectives", () => {
     render(<GrowthPartnerGoalsPanel goals={[goal]} canManage hasPartner />);
     expect(screen.getByRole("heading", { name: "Goals" })).toBeTruthy();

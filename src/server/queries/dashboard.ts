@@ -1,8 +1,10 @@
 import "server-only";
 import { withUser, type Queryable } from "@/server/db";
+import { recordedCredentialReady } from "@/server/workforce/credential-readiness";
 import type { OrgContext } from "@/server/tenancy/context";
 import { getGrowthPartnerControlState } from "@/server/ai-growth-partner/service";
-import { AI_GROWTH_PARTNER_ROLE_KEY, isWorkforceRoleKey, workforceRoleShortName, workforceRoleSlug } from "@/lib/agents";
+import { AI_GROWTH_PARTNER_ROLE_KEY, isAgentRoleKey, isWorkforceRoleKey, workforceRoleShortName, workforceRoleSlug } from "@/lib/agents";
+import { partnerRuntimeReadySql, runtimeReadySql } from "@/lib/employee-runtime";
 import { resolveCapabilities } from "@/server/crm/workspace";
 import type { CapabilityProvider, CrmMode } from "@/lib/crm/types";
 
@@ -58,8 +60,8 @@ interface SourceAvailabilityRow {
 const SOURCE_AVAILABILITY_COLUMNS = `
        coalesce((select json_agg(json_build_object('provider', provider, 'status', status, 'detail', detail))
                  from integration_status where org_id = $1 and provider in ('ghl', 'ghl_calendar')), '[]'::json) as sa_integrations,
-       (select count(*)::int from crm_opportunities where org_id = $1) as sa_opp,
-       (select count(*)::int from appointment_refs where org_id = $1) as sa_appt,
+       (select count(*)::int from crm_opportunities where org_id = $1 and provider = 'ghl') as sa_opp,
+       (select count(*)::int from appointment_refs where org_id = $1 and provider = 'ghl') as sa_appt,
        (select mode from crm_workspaces where org_id = $1) as sa_mode,
        coalesce((select json_agg(json_build_object('capability', capability, 'provider', provider))
                  from crm_capability_providers where org_id = $1 and capability in ('opportunities', 'appointments')), '[]'::json) as sa_capabilities`;
@@ -88,6 +90,9 @@ export async function sourceAvailability(db: Queryable, orgId: string, isDemo: b
 
 export interface DashboardData {
   sources: SourceAvailability;
+  partnerConnectionVerified: boolean;
+  hasEnabledLegacyProfile: boolean;
+  nextMeetingAt: string | null;
   kpis: Record<
     | "newLeads"
     | "qualifiedLeads"
@@ -128,6 +133,8 @@ interface DashboardRow {
   appointments_native_booked: number;
   upcoming_meetings: number;
   upcoming_native: number;
+  next_meeting: Date | null;
+  next_native_meeting: Date | null;
   opportunities_open: number;
   opportunities_native_open: number;
   deals_won: number;
@@ -143,7 +150,7 @@ interface DashboardRow {
   growth_partner_conversation: boolean;
   activity: Array<{ day: string; n: number }>;
   tasks: Array<{ id: string; title: string; due_at: string | null; category: string }>;
-  agents: Array<{ role_key: string; status: string; enabled: boolean }>;
+  agents: Array<{ id: string; role_key: string; status: string; enabled: boolean; verified: boolean }>;
   integration_errors: Array<{ provider: string; detail: string | null }>;
   recent: Array<{ id: string; action: string; created_at: string; actor: string | null; result: string; agent: string | null }>;
 }
@@ -156,33 +163,32 @@ interface DashboardRow {
  * shared with the reports and scheduling surfaces through `sourceAvailability`, but are folded into
  * this statement too: a second sequential round trip cost another ~150 ms for no extra data.
  */
-export async function getOverviewGrowthPartnerState(ctx: OrgContext) {
-  if (!ctx.can("agents.use")) return null;
-  return getGrowthPartnerControlState(ctx).catch(() => null);
-}
-
 export async function getDashboard(ctx: OrgContext): Promise<DashboardData> {
   const orgId = ctx.org.orgId;
   const includeRetention = ctx.can("retention.view");
   const includeActivity = ctx.can("activity.view");
   const includeIntegrations = ctx.can("integrations.view");
-  return withUser(ctx.user.id, async (db) => {
+  const canUsePartner = ctx.org.kind === "client" && ctx.can("agents.use");
+  const canManageProfiles = canUsePartner && ctx.can("agents.configure");
+  const data = await withUser(ctx.user.id, async (db) => {
     const { rows } = await db.query<DashboardRow & SourceAvailabilityRow>(
       `select
          ${SOURCE_AVAILABILITY_COLUMNS},
          (select count(*)::int from leads where org_id = $1 and created_at > now() - interval '30 days') as new_leads,
          (select count(*)::int from leads where org_id = $1 and review_status = 'approved' and created_at > now() - interval '30 days') as qualified_leads,
-         (select count(*)::int from tasks where org_id = $1 and status in ('open', 'in_progress') and (due_at is null or due_at < now() + interval '1 day')) as follow_ups,
+         (select count(*)::int from tasks where org_id = $1 and status in ('open', 'in_progress') and due_at < now() + interval '24 hours') as follow_ups,
          (select case when $2::boolean then coalesce(sum(open_issues), 0)::int else 0 end from retention_accounts where org_id = $1 and status <> 'churned') as open_issues,
          (select count(*)::int from agent_runs where org_id = $1 and status = 'completed' and started_at > now() - interval '30 days') as runs,
          (select count(*)::int from approval_requests where org_id = $1 and status = 'pending' and (expires_at is null or expires_at > now())) as approvals,
-         (select count(*)::int from appointment_refs where org_id = $1 and status in ('new', 'confirmed', 'showed') and start_at > now() - interval '30 days') as appointments_booked,
-         (select count(*)::int from appointment_refs where org_id = $1 and provider = 'native' and status in ('new', 'confirmed', 'showed') and start_at > now() - interval '30 days') as appointments_native_booked,
-         (select count(*)::int from appointment_refs where org_id = $1 and status in ('new', 'confirmed') and start_at > now()) as upcoming_meetings,
+         (select count(*)::int from appointment_refs where org_id = $1 and provider = 'ghl' and status in ('new', 'confirmed', 'showed', 'noshow') and start_at > now() - interval '30 days' and start_at <= now()) as appointments_booked,
+         (select count(*)::int from appointment_refs where org_id = $1 and provider = 'native' and status in ('new', 'confirmed', 'showed', 'noshow') and start_at > now() - interval '30 days' and start_at <= now()) as appointments_native_booked,
+         (select count(*)::int from appointment_refs where org_id = $1 and provider = 'ghl' and status in ('new', 'confirmed') and start_at > now()) as upcoming_meetings,
          (select count(*)::int from appointment_refs where org_id = $1 and provider = 'native' and status in ('new', 'confirmed') and start_at > now()) as upcoming_native,
-         (select count(*)::int from crm_opportunities where org_id = $1 and status = 'open') as opportunities_open,
+         (select min(start_at) from appointment_refs where org_id = $1 and provider = 'ghl' and status in ('new', 'confirmed') and start_at > now()) as next_meeting,
+         (select min(start_at) from appointment_refs where org_id = $1 and provider = 'native' and status in ('new', 'confirmed') and start_at > now()) as next_native_meeting,
+         (select count(*)::int from crm_opportunities where org_id = $1 and provider = 'ghl' and status = 'open') as opportunities_open,
          (select count(*)::int from crm_opportunities where org_id = $1 and provider = 'native' and archived_at is null and status = 'open') as opportunities_native_open,
-         (select count(*)::int from crm_opportunities where org_id = $1 and status = 'won' and coalesce(remote_updated_at, synced_at) > now() - interval '30 days') as deals_won,
+         (select count(*)::int from crm_opportunities where org_id = $1 and provider = 'ghl' and status = 'won' and coalesce(remote_updated_at, synced_at) > now() - interval '30 days') as deals_won,
          (select count(*)::int from crm_opportunities where org_id = $1 and provider = 'native' and archived_at is null and status = 'won' and closed_at > now() - interval '30 days') as deals_native_won,
          (select count(*)::int from approval_requests where org_id = $1 and status = 'pending' and expires_at between now() and now() + interval '24 hours') as expiring_approvals,
          (select count(*)::int from company_knowledge where org_id = $1 and (pending_content is not null or review_status = 'pending_agency_review')) as held_knowledge,
@@ -197,7 +203,9 @@ export async function getDashboard(ctx: OrgContext): Promise<DashboardData> {
          (select count(*)::int from organization_memberships where org_id = $1 and status = 'active') as members,
          (select count(*)::int from company_knowledge where org_id = $1 and content <> '') as knowledge_sections,
          (select count(*)::int from agent_runs where org_id = $1 and purpose = 'chat') as conversations,
-         (select exists(select 1 from chat_conversations c where c.org_id = $1 and c.growth_partner_id is not null and c.deleted_at is null)) as growth_partner_conversation,
+         (select exists(select 1 from chat_conversations c
+            join ai_growth_partners p on p.org_id = c.org_id and p.id = c.growth_partner_id and p.runtime_agent_instance_id = c.agent_instance_id
+            where c.org_id = $1 and c.deleted_at is null)) as growth_partner_conversation,
          (select coalesce(json_agg(json_build_object('day', day, 'n', n) order by day), '[]'::json) from (
             select to_char(d::date, 'YYYY-MM-DD') as day,
                    (select count(*)::int from usage_events u where u.org_id = $1 and u.kind = 'agent_message' and u.created_at >= d and u.created_at < d + interval '1 day') as n
@@ -207,8 +215,12 @@ export async function getDashboard(ctx: OrgContext): Promise<DashboardData> {
             select id, title, due_at, category, created_at from tasks where org_id = $1 and status in ('open', 'in_progress')
             order by due_at nulls last, created_at limit 6
          ) t) as tasks,
-         (select coalesce(json_agg(json_build_object('role_key', role_key, 'status', status, 'enabled', enabled)), '[]'::json)
-            from agent_instances where org_id = $1) as agents,
+         (select coalesce(json_agg(json_build_object('id', a.id, 'role_key', a.role_key, 'status', a.status, 'enabled', a.enabled,
+            'verified', case when a.role_key = 'growth_partner'
+              then ${partnerRuntimeReadySql("a")} and p.current_version is not null and p.status = 'configured'
+              else ${runtimeReadySql("a")} and a.mode <> 'paused' end)), '[]'::json)
+            from agent_instances a left join ai_growth_partners p on p.org_id = a.org_id and p.runtime_agent_instance_id = a.id
+            where a.org_id = $1) as agents,
          (select case when $3::boolean then
             (select coalesce(json_agg(json_build_object('provider', provider, 'detail', detail)), '[]'::json)
                from integration_status where org_id = $1 and status = 'error')
@@ -225,102 +237,125 @@ export async function getDashboard(ctx: OrgContext): Promise<DashboardData> {
           else '[]'::json end) as recent`,
       [orgId, includeRetention, includeIntegrations, includeActivity, ctx.can("agents.use") || includeActivity, ctx.user.id, ctx.can("agents.configure")],
     );
-    const data = rows[0];
-    const sources = interpretSourceAvailability(data, ctx.org.isDemo);
-    const agents = data.agents ?? [];
-    const growthPartner = agents.find((agent) => agent.role_key === "growth_partner");
-    const growthPartnerOnline = Boolean(growthPartner?.enabled && (growthPartner.status === "online" || growthPartner.status === "busy"));
-    const primaryProfileOnline = growthPartner ? growthPartnerOnline : agents.some((agent) => agent.enabled && (agent.status === "online" || agent.status === "busy"));
-    const primaryProfileHref = growthPartner || !agents.some((agent) => agent.enabled) ? "/growth-partner" : "/employees";
-    const primaryConversationReady = primaryProfileHref === "/growth-partner" ? data.growth_partner_conversation : data.conversations > 0;
-
-    let appointmentsBooked: Metric = unavailable("Calendar not connected");
-    let upcoming: Metric = unavailable("Calendar not connected");
-    if (sources.calendar) {
-      appointmentsBooked = avail(sources.native.appointments ? data.appointments_native_booked : data.appointments_booked);
-      upcoming = avail(sources.native.appointments ? data.upcoming_native : data.upcoming_meetings);
-    }
-    let activeOpps: Metric = unavailable("CRM not connected");
-    let won: Metric = unavailable("CRM not connected");
-    if (sources.crm) {
-      activeOpps = avail(sources.native.opportunities ? data.opportunities_native_open : data.opportunities_open);
-      won = avail(sources.native.opportunities ? data.deals_native_won : data.deals_won);
-    }
-
-    const funnel: DashboardData["funnel"] = [
-      // Lead stages come from iAcquire research; opportunity stages come from the CRM. Step
-      // conversion is only shown within one source, because CRM deals aren't all from research.
-      { label: "Researched leads", value: data.new_leads, source: "portal" },
-      { label: "Approved leads", value: data.qualified_leads, source: "portal" },
-      { label: "Active opportunities", value: activeOpps.available ? activeOpps.value : null, source: "crm" },
-      { label: "Won deals", value: won.available ? won.value : null, source: "crm" },
-    ];
-
-    const alerts: DashboardData["alerts"] = [];
-    for (const a of agents) {
-      if (!a.enabled || !isWorkforceRoleKey(a.role_key)) continue;
-      if (a.status === "offline" || a.status === "error") {
-        alerts.push({ tone: "critical", title: a.role_key === AI_GROWTH_PARTNER_ROLE_KEY ? "AI Growth Partner is unavailable" : `Previous profile unavailable · ${workforceRoleShortName(a.role_key)}`, body: "The last connection check failed. iAcquire has been notified.", href: a.role_key === AI_GROWTH_PARTNER_ROLE_KEY ? "/growth-partner" : `/employees/${workforceRoleSlug(a.role_key)}` });
-      }
-    }
-    for (const i of data.integration_errors ?? []) {
-      alerts.push({ tone: "warning", title: `${i.provider === "ghl" ? "CRM" : i.provider === "ghl_calendar" ? "Calendar" : "Integration"} connection problem`, body: i.detail ?? "Check integration status.", href: "/settings/integrations" });
-    }
-    if (data.expiring_approvals) alerts.push({ tone: "warning", title: `${data.expiring_approvals} approval${data.expiring_approvals === 1 ? "" : "s"} expiring within 24 hours`, body: "Expired requests never run.", href: "/approvals" });
-    if (data.held_knowledge) alerts.push({ tone: "info", title: "Knowledge update awaiting iAcquire review", body: "Some content was held because it could conflict with AI safety rules.", href: "/knowledge" });
-
-    const recent = (data.recent ?? []).map((r) => ({ id: r.id, action: r.action, at: new Date(r.created_at).toISOString(), actor: r.actor, result: r.result, agent: r.agent }));
-    const online = agents.filter((a) => a.enabled && (a.status === "online" || a.status === "busy")).length;
-    const setup = [
-      { key: "profile", label: "Company setup completed", done: Boolean(ctx.org.onboardingCompletedAt), href: "/onboarding" },
-      { key: "knowledge", label: "Knowledge Center has 3+ sections", done: data.knowledge_sections >= 3, href: "/knowledge" },
-      { key: "team", label: "Invite a teammate", done: data.members >= 2, href: "/settings/team" },
-      sources.native.opportunities
-        ? { key: "crm", label: "iAcquire CRM ready", done: true, href: "/crm" }
-        : { key: "crm", label: "CRM connected by iAcquire", done: sources.crm, href: "/settings/integrations" },
-      { key: "agent", label: primaryProfileHref === "/growth-partner" ? "AI Growth Partner online" : "Previous profile online", done: growthPartner ? growthPartnerOnline : online > 0, href: primaryProfileHref },
-      { key: "chat", label: primaryProfileHref === "/growth-partner" ? "Permanent Growth Partner conversation ready" : "Previous profile conversation started", done: primaryConversationReady, href: primaryProfileHref === "/growth-partner" ? "/growth-partner/conversation" : "/employees" },
-    ];
-
-    const nextActions: DashboardData["nextActions"] = [];
-    if (!ctx.org.onboardingCompletedAt) nextActions.push({ title: "Finish company setup", body: "Answer a few short questions so iAcquire can prepare your AI Growth Partner.", href: "/onboarding", cta: "Continue setup" });
-    if (data.approvals) nextActions.push({ title: `Review ${data.approvals} pending approval${data.approvals === 1 ? "" : "s"}`, body: "A pending AI action is waiting for your decision.", href: "/approvals", cta: "Open approvals" });
-    if (data.pending_leads) nextActions.push({ title: `${data.pending_leads} lead${data.pending_leads === 1 ? "" : "s"} to review`, body: "Approve the businesses that fit before anything goes to your CRM.", href: "/leads?tab=review", cta: "Review leads" });
-    if (primaryProfileOnline && !primaryConversationReady) nextActions.push(growthPartner
-      ? { title: "Open your permanent conversation", body: "Your AI Growth Partner is ready for a conversation in the shared workspace thread.", href: "/growth-partner/conversation", cta: "Open conversation" }
-      : { title: "Review your retained profiles", body: "Your existing profile history is available while the workspace migration is reviewed.", href: "/employees", cta: "View profiles" });
-    if (data.knowledge_sections < 3 && ctx.can("knowledge.edit")) nextActions.push({ title: "Add approved company knowledge", body: "Add your FAQs, hours and policies to the Knowledge Center.", href: "/knowledge", cta: "Add knowledge" });
-    if (!primaryProfileOnline && ctx.org.onboardingCompletedAt && ctx.can("agents.use")) nextActions.push(primaryProfileHref === "/growth-partner"
-      ? { title: "Your AI Growth Partner setup status", body: "Review the Business Brain, runtime connection and workspace permissions.", href: "/growth-partner", cta: "View status" }
-      : { title: "Previous profile setup needs review", body: "iAcquire is preparing the existing profile records while migration is reviewed.", href: "/employees", cta: "View status" });
-
-    return {
-      sources,
-      kpis: {
-        newLeads: avail(data.new_leads),
-        qualifiedLeads: avail(data.qualified_leads),
-        appointmentsBooked,
-        upcomingMeetings: upcoming,
-        activeOpportunities: activeOpps,
-        wonDeals: won,
-        followUps: avail(data.follow_ups),
-        customerIssues: includeRetention ? avail(data.open_issues) : unavailable("Not available for your role"),
-        aiActivity: avail(data.runs),
-        pendingApprovals: avail(data.approvals),
-      },
-      work: {
-        enabledSchedules: data.enabled_work_schedules,
-        failedJobs: data.failed_work_jobs,
-        leadReviews: ctx.can("leads.view") ? data.pending_leads : null,
-        integrationErrors: includeIntegrations ? (data.integration_errors ?? []).length : null,
-      },
-      activity: (data.activity ?? []).map((r) => ({ day: r.day, messages: Number(r.n) })),
-      funnel,
-      tasks: (data.tasks ?? []).map((t) => ({ id: t.id, title: t.title, category: t.category, due_at: t.due_at ? new Date(t.due_at).toISOString() : null, overdue: Boolean(t.due_at && new Date(t.due_at).getTime() < Date.now()) })),
-      alerts,
-      recent,
-      setup,
-      nextActions: nextActions.slice(0, 3),
-    };
+    return rows[0];
   });
+  const sources = interpretSourceAvailability(data, ctx.org.isDemo);
+  const agents = data.agents ?? [];
+  const growthPartner = agents.find((agent) => agent.role_key === "growth_partner");
+  const hasEnabledLegacyProfile = canManageProfiles && agents.some((a) => a.enabled && isAgentRoleKey(a.role_key));
+  const primaryProfileHref = growthPartner || !hasEnabledLegacyProfile ? "/growth-partner" : "/employees";
+  const partnerConnectionVerified = canUsePartner && growthPartner?.verified === true && await recordedCredentialReady(growthPartner.id);
+  const primaryProfileOnline = primaryProfileHref === "/growth-partner" ? partnerConnectionVerified : agents.some((a) => isAgentRoleKey(a.role_key) && a.verified);
+  const primaryConversationReady = primaryProfileHref === "/growth-partner" ? data.growth_partner_conversation : data.conversations > 0;
+
+  let appointmentsBooked: Metric = unavailable("Calendar not connected");
+  let upcoming: Metric = unavailable("Calendar not connected");
+  let nextMeetingAt: string | null = null;
+  if (!ctx.can("appointments.view")) {
+    appointmentsBooked = upcoming = unavailable("Not available for your role");
+  } else if (sources.calendar) {
+    appointmentsBooked = avail(sources.native.appointments ? data.appointments_native_booked : data.appointments_booked);
+    upcoming = avail(sources.native.appointments ? data.upcoming_native : data.upcoming_meetings);
+    const next = sources.native.appointments ? data.next_native_meeting : data.next_meeting;
+    if (next) nextMeetingAt = new Date(next).toISOString();
+  }
+  let activeOpps: Metric = unavailable("CRM not connected");
+  let won: Metric = unavailable("CRM not connected");
+  if (!ctx.can("sales.view")) {
+    activeOpps = won = unavailable("Not available for your role");
+  } else if (sources.crm) {
+    activeOpps = avail(sources.native.opportunities ? data.opportunities_native_open : data.opportunities_open);
+    won = avail(sources.native.opportunities ? data.deals_native_won : data.deals_won);
+  }
+
+  const funnel: DashboardData["funnel"] = [
+    // Lead stages come from iAcquire research; opportunity stages come from the CRM. Step
+    // conversion is only shown within one source, because CRM deals aren't all from research.
+    { label: "Researched leads", value: data.new_leads, source: "portal" },
+    { label: "Approved leads", value: data.qualified_leads, source: "portal" },
+    { label: "Active opportunities", value: activeOpps.available ? activeOpps.value : null, source: "crm" },
+    { label: "Won deals", value: won.available ? won.value : null, source: "crm" },
+  ];
+
+  const alerts: DashboardData["alerts"] = [];
+  for (const a of agents) {
+    if (!a.enabled || !isWorkforceRoleKey(a.role_key) || !canUsePartner || (isAgentRoleKey(a.role_key) && !canManageProfiles)) continue;
+    if (a.status === "offline" || a.status === "error") {
+      alerts.push({ tone: "critical", title: a.role_key === AI_GROWTH_PARTNER_ROLE_KEY ? "AI Growth Partner is unavailable" : `Previous profile unavailable · ${workforceRoleShortName(a.role_key)}`, body: "The last connection check failed. Review the connection before starting new work.", href: a.role_key === AI_GROWTH_PARTNER_ROLE_KEY ? "/growth-partner" : `/employees/${workforceRoleSlug(a.role_key)}` });
+    }
+  }
+  for (const i of data.integration_errors ?? []) {
+    alerts.push({ tone: "warning", title: `${i.provider === "ghl" ? "CRM" : i.provider === "ghl_calendar" ? "Calendar" : "Integration"} connection problem`, body: i.detail ?? "Check integration status.", href: "/settings/integrations" });
+  }
+  if (data.expiring_approvals && ctx.can("approvals.view")) alerts.push({ tone: "warning", title: `${data.expiring_approvals} approval${data.expiring_approvals === 1 ? "" : "s"} expiring within 24 hours`, body: "Expired requests never run.", href: "/approvals" });
+  if (data.held_knowledge && ctx.can("knowledge.view")) alerts.push({ tone: "info", title: "Knowledge update awaiting iAcquire review", body: "Some content was held because it could conflict with AI safety rules.", href: "/knowledge" });
+
+  const recent = (data.recent ?? []).map((r) => ({ id: r.id, action: r.action, at: new Date(r.created_at).toISOString(), actor: r.actor, result: r.result, agent: r.agent }));
+  const setup = [
+    { key: "profile", label: "Company setup completed", done: Boolean(ctx.org.onboardingCompletedAt), href: "/onboarding" },
+    { key: "knowledge", label: "Knowledge Center has 3+ sections", done: data.knowledge_sections >= 3, href: "/knowledge" },
+    { key: "team", label: "Invite a teammate", done: data.members >= 2, href: "/settings/team" },
+    sources.native.opportunities
+      ? { key: "crm", label: "iAcquire CRM ready", done: true, href: "/crm" }
+      : { key: "crm", label: "CRM connected by iAcquire", done: sources.crm, href: "/settings/integrations" },
+    { key: "agent", label: primaryProfileHref === "/growth-partner" ? "AI Growth Partner connection checked" : "Previous profile connection checked", done: primaryProfileOnline, href: primaryProfileHref },
+    { key: "chat", label: primaryProfileHref === "/growth-partner" ? "Permanent Growth Partner conversation ready" : "Previous profile conversation started", done: primaryConversationReady, href: primaryProfileHref === "/growth-partner" && primaryConversationReady ? "/growth-partner/conversation" : primaryProfileHref },
+  ].filter(({ key, href }) => {
+    if (key === "profile") return ctx.can("workspace.manage_profile");
+    if (key === "team") return ctx.can("team.manage");
+    if (key === "knowledge") return ctx.can("knowledge.edit");
+    if (key === "crm") return href === "/crm" ? ctx.can("crm.view") : includeIntegrations;
+    return canUsePartner;
+  });
+
+  const nextActions: DashboardData["nextActions"] = [];
+  if (data.approvals && ctx.can("approvals.decide")) nextActions.push({ title: `Review ${data.approvals} pending approval${data.approvals === 1 ? "" : "s"}`, body: "Check the proposed work before you approve or decline it.", href: "/approvals", cta: "Open approvals" });
+  if (data.follow_ups) nextActions.push({ title: `${data.follow_ups} follow-up${data.follow_ups === 1 ? "" : "s"} due`, body: "Start with overdue tasks, then check what’s due in the next 24 hours.", href: "/overview#tasks", cta: "View follow-ups" });
+  if (!ctx.org.onboardingCompletedAt && ctx.can("workspace.manage_profile")) nextActions.push({ title: "Finish company setup", body: "Describe your offer and ideal customer so your Partner can tailor its suggestions.", href: "/onboarding", cta: "Continue setup" });
+  if (data.pending_leads && ctx.can("leads.review")) nextActions.push({ title: `${data.pending_leads} lead${data.pending_leads === 1 ? "" : "s"} to review`, body: "Choose which businesses fit your offer before adding them to your CRM.", href: "/leads?tab=review", cta: "Review leads" });
+  if (canUsePartner && primaryProfileOnline && !primaryConversationReady) nextActions.push(growthPartner
+    ? { title: "Check conversation setup", body: "Your Partner is connected. The shared conversation still needs to be set up.", href: "/growth-partner", cta: "Check setup" }
+    : { title: "Review your retained profiles", body: "Your existing profile history is available while the workspace migration is reviewed.", href: "/employees", cta: "View profiles" });
+  if (data.knowledge_sections < 3 && ctx.can("knowledge.edit")) nextActions.push({ title: "Add approved company knowledge", body: "Add your FAQs, hours and policies to the Knowledge Center.", href: "/knowledge", cta: "Add knowledge" });
+  if (!primaryProfileOnline && ctx.org.onboardingCompletedAt && canManageProfiles) nextActions.push(primaryProfileHref === "/growth-partner"
+    ? { title: "Review Partner setup", body: "Check your Business Brain, connection and workspace permissions.", href: "/growth-partner", cta: "View status" }
+    : { title: "Previous profile setup needs review", body: "iAcquire is preparing the existing profile records while migration is reviewed.", href: "/employees", cta: "View status" });
+
+  return {
+    sources,
+    partnerConnectionVerified,
+    hasEnabledLegacyProfile,
+    nextMeetingAt,
+    kpis: {
+      newLeads: avail(data.new_leads),
+      qualifiedLeads: avail(data.qualified_leads),
+      appointmentsBooked,
+      upcomingMeetings: upcoming,
+      activeOpportunities: activeOpps,
+      wonDeals: won,
+      followUps: avail(data.follow_ups),
+      customerIssues: includeRetention ? avail(data.open_issues) : unavailable("Not available for your role"),
+      aiActivity: avail(data.runs),
+      pendingApprovals: avail(data.approvals),
+    },
+    work: {
+      enabledSchedules: data.enabled_work_schedules,
+      failedJobs: data.failed_work_jobs,
+      leadReviews: ctx.can("leads.view") ? data.pending_leads : null,
+      integrationErrors: includeIntegrations ? (data.integration_errors ?? []).length : null,
+    },
+    activity: (data.activity ?? []).map((r) => ({ day: r.day, messages: Number(r.n) })),
+    funnel,
+    tasks: (data.tasks ?? []).map((t) => ({ id: t.id, title: t.title, category: t.category, due_at: t.due_at ? new Date(t.due_at).toISOString() : null, overdue: Boolean(t.due_at && new Date(t.due_at).getTime() < Date.now()) })),
+    alerts,
+    recent,
+    setup,
+    nextActions: nextActions.slice(0, 4),
+  };
+}
+
+/** A failed status read must never look like a workspace with no Partner. */
+export async function getOverviewGrowthPartnerState(ctx: OrgContext) {
+  if (!ctx.can("agents.use") || ctx.org.kind !== "client") return null;
+  return getGrowthPartnerControlState(ctx).catch(() => undefined);
 }

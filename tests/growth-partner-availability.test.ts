@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { createResearchAction, retryResearchAction } from "@/app/actions/leads";
 import { TOOL_INVENTORY_CONTRACT } from "@/lib/hermes-tool-inventory";
-import { getGrowthPartnerControlState } from "@/server/ai-growth-partner/service";
+import { getGrowthPartnerControlState, getGrowthPartnerConversationPage } from "@/server/ai-growth-partner/service";
+import { getDashboard } from "@/server/queries/dashboard";
+import { boardAbilities } from "@/server/workforce/board-abilities";
+import { loadLaunchFactsForOrg } from "@/server/setup/launch-readiness";
 import { withSystem } from "@/server/db";
 import { createResearchRequest, listResearchRequests } from "@/server/leads/service";
 import { cancelWorkJob, getWorkJobView, retryWorkJobForUser } from "@/server/workforce/jobs";
@@ -40,6 +43,23 @@ async function recordHealthyRuntime(tenant: GrowthPartnerOnlyTenant) {
 }
 
 describe("Partner availability on Leads and Appointments", () => {
+  it("evaluates only the active profile's allowed actions for the current Work Board", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    const ctx = tenant.ownerCtx;
+    const read = async () => (await boardAbilities(ctx)).get("growth_partner");
+    expect((await read())?.has("crm_quality_review")).toBe(true);
+    await withSystem((db) => db.query(
+      `update agent_config_versions v set settings = jsonb_set(v.settings, '{disabledTools}', '["crm.read"]'::jsonb)
+       from agent_instances a where a.id = $1 and v.id = a.active_config_version_id`, [tenant.runtimeAgentId],
+    ));
+    const allowed = await read();
+    expect(allowed?.has("crm_quality_review")).toBe(false);
+    expect(allowed?.has("lead_generation_review")).toBe(true);
+    expect((await boardAbilities({ ...ctx, can: () => false })).size).toBe(0);
+    const other = await createGrowthPartnerOnlyTenant();
+    expect((await boardAbilities({ ...ctx, user: other.ownerCtx.user })).size).toBe(0);
+  });
+
   it("never auto-starts a saved request and rechecks both start and retry on the server", async () => {
     const tenant = await createGrowthPartnerOnlyTenant();
     const ctx = tenant.ownerCtx;
@@ -47,13 +67,14 @@ describe("Partner availability on Leads and Appointments", () => {
     const prompt = "Find independent dental clinics in Singapore";
     expect((await getGrowthPartnerAvailability(ctx, "lead_research")).ready).toBe(false);
     await recordHealthyRuntime(tenant);
-    const saved = await createResearchAction(prompt, "business", "save");
+    const scope = { workspaceId: ctx.org.orgId, viewerId: ctx.user.id };
+    const saved = await createResearchAction(scope, prompt, "business", "save");
     if (!saved.ok) throw new Error(saved.error);
     expect(saved.data).toMatchObject({ status: "waiting_for_agent", jobId: null });
     await withSystem((db) => db.query("update ai_growth_partners set status = 'paused' where org_id = $1", [tenant.org.id]));
-    const stale = await createResearchAction(prompt, "business", "run");
+    const stale = await createResearchAction(scope, prompt, "business", "run");
     expect(stale).toMatchObject({ ok: true, data: { status: "waiting_for_agent", jobId: null } });
-    expect((await retryResearchAction(saved.data.requestId)).ok).toBe(false);
+    expect((await retryResearchAction(scope, saved.data.requestId)).ok).toBe(false);
     const held = await withSystem((db) => db.query(
       "select count(*)::int as jobs from ai_work_jobs where org_id = $1", [tenant.org.id],
     ));
@@ -61,12 +82,12 @@ describe("Partner availability on Leads and Appointments", () => {
     expect(kick).not.toHaveBeenCalled();
     await withSystem((db) => db.query("update ai_growth_partners set status = 'configured' where org_id = $1", [tenant.org.id]));
     requireContext.mockResolvedValue({ ...ctx, can: (permission: Parameters<typeof ctx.can>[0]) => permission !== "agents.use" && ctx.can(permission) });
-    expect((await createResearchAction(prompt, "business", "run")).ok).toBe(false);
-    expect((await retryResearchAction(saved.data.requestId)).ok).toBe(false);
+    expect((await createResearchAction(scope, prompt, "business", "run")).ok).toBe(false);
+    expect((await retryResearchAction(scope, saved.data.requestId)).ok).toBe(false);
     expect(kick).not.toHaveBeenCalled();
     requireContext.mockResolvedValue(ctx);
-    expect((await retryResearchAction(saved.data.requestId)).ok).toBe(true);
-    expect(await createResearchAction(prompt, "business", "run")).toMatchObject({ ok: true, data: { status: "queued", jobId: expect.any(String) } });
+    expect((await retryResearchAction(scope, saved.data.requestId)).ok).toBe(true);
+    expect(await createResearchAction(scope, prompt, "business", "run")).toMatchObject({ ok: true, data: { status: "queued", jobId: expect.any(String) } });
     expect(kick).toHaveBeenCalledTimes(2);
   });
 
@@ -158,15 +179,73 @@ describe("Partner availability on Leads and Appointments", () => {
     const ctx = tenant.ownerCtx;
     expect(await getGrowthPartnerAvailability(ctx, "lead_research")).toEqual({ ready: false, status: "setup_required" });
     const credentialId = await recordHealthyRuntime(tenant);
+    expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "configured", runtimeCheck: "verified" });
+    expect((await getGrowthPartnerConversationPage(ctx))?.conversation.sendBlocker).toBeNull();
+    expect((await getDashboard(ctx)).partnerConnectionVerified).toBe(true);
     expect(await getGrowthPartnerAvailability(ctx, "lead_research")).toEqual({ ready: true, status: "online" });
     expect(await getGrowthPartnerAvailability(ctx, "chat")).toEqual({ ready: true, status: "online" });
     const other = await createLegacySixRoleTenant();
     expect((await getGrowthPartnerAvailability({ ...ctx, user: other.ownerCtx.user }, "chat")).ready).toBe(false);
     expect((await getGrowthPartnerAvailability({ ...ctx, can: () => false }, "lead_research")).ready).toBe(false);
     await withSystem((db) => db.query("update integration_credentials set revoked_at = now() where id = $1", [credentialId]));
+    expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "setup_required", runtimeCheck: "unverified" });
+    expect((await getGrowthPartnerConversationPage(ctx))?.conversation.sendBlocker).toBe("connection");
+    const dashboard = await getDashboard(ctx);
+    expect(dashboard.partnerConnectionVerified).toBe(false);
+    expect(dashboard.setup.find((entry) => entry.key === "agent")?.done).toBe(false);
     expect(await integrationRuntimeSummary(ctx)).toMatchObject({ value: "Needs attention" });
     expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(false);
     expect(await tenant.legacyAgentRowCount()).toBe(0);
+  });
+
+  it("recognizes a revoked credential reference even if the profile still reports a healthy check", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    await recordHealthyRuntime(tenant);
+    const referenceId = await withSystem(async (db) => {
+      const ref = await db.query<{ id: string }>(
+        `insert into credential_references (org_id, provider, store, vault_secret_id, label, fingerprint)
+         values ($1, 'hermes', 'test_memory', gen_random_uuid(), 'fixture', 'aabbccdd11223344') returning id`, [tenant.org.id],
+      );
+      const cred = await db.query<{ id: string }>(
+        `insert into integration_credentials (org_id, provider, label, ciphertext, fingerprint, credential_reference_id)
+         values ($1, 'hermes', 'referenced fixture', $2, 'aabbccdd11223344', $3) returning id`,
+        [tenant.org.id, `vault-ref:${ref.rows[0].id}`, ref.rows[0].id],
+      );
+      await db.query("update agent_instances set credential_id = $2 where id = $1", [tenant.runtimeAgentId, cred.rows[0].id]);
+      return ref.rows[0].id;
+    });
+    const setup = async () => (await loadLaunchFactsForOrg(tenant.org.id))?.growthPartner?.runtimeReady;
+    expect(await setup()).toBe(true);
+    await withSystem((db) => db.query("update credential_references set revoked_at = now() where id = $1", [referenceId]));
+    expect(await setup()).toBe(false);
+    expect(await getGrowthPartnerControlState(tenant.ownerCtx)).toMatchObject({ runtimeCheck: "unverified", status: "setup_required" });
+    expect((await getGrowthPartnerConversationPage(tenant.ownerCtx))?.conversation.sendBlocker).toBe("connection");
+    expect(await integrationRuntimeSummary(tenant.ownerCtx)).toMatchObject({ value: "Needs attention" });
+  });
+
+  it("keeps Setup, Integrations and the Control Center aligned while a new profile is syncing", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant();
+    await recordHealthyRuntime(tenant);
+    const ctx = tenant.ownerCtx;
+    const setup = async () => (await loadLaunchFactsForOrg(tenant.org.id))?.growthPartner?.runtimeReady;
+    expect(await setup()).toBe(true);
+    await withSystem(async (db) => {
+      const next = await db.query<{ id: string }>(
+        `insert into agent_config_versions (org_id, agent_instance_id, version, settings, summary, compiled_instructions, policy_version, source, status)
+         values ($1, $2, (select coalesce(max(version), 0) + 1 from agent_config_versions where agent_instance_id = $2),
+           '{}', 'fixture version', '# fixture', 'fixture', 'onboarding', 'applied') returning id`,
+        [tenant.org.id, tenant.runtimeAgentId],
+      );
+      await db.query("update agent_instances set hermes_profile_config_version_id = active_config_version_id, active_config_version_id = $2 where id = $1",
+        [tenant.runtimeAgentId, next.rows[0].id]);
+    });
+    expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "setup_required", runtimeCheck: "sync_pending" });
+    expect(await integrationRuntimeSummary(ctx)).toMatchObject({ value: "Needs attention" });
+    expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(false);
+    expect(await setup()).toBe(false);
+    await withSystem((db) => db.query("update agent_instances set hermes_profile_config_version_id = active_config_version_id where id = $1", [tenant.runtimeAgentId]));
+    expect(await setup()).toBe(true);
+    expect(await getGrowthPartnerControlState(ctx)).toMatchObject({ status: "configured", runtimeCheck: "verified" });
   });
 
   it("does not treat an absent conversation or a missing active Business Brain as ready", async () => {
@@ -199,7 +278,7 @@ describe("Partner availability on Leads and Appointments", () => {
     expect((await getGrowthPartnerAvailability(ctx, "chat")).ready).toBe(true);
     await withSystem((db) => db.query("delete from automation_pauses where org_id = $1", [tenant.org.id]));
     requireContext.mockResolvedValue(ctx);
-    expect(await retryResearchAction(retained.requestId)).toMatchObject({ ok: false, error: expect.stringMatching(/previous profile/) });
+    expect(await retryResearchAction({ workspaceId: ctx.org.orgId, viewerId: ctx.user.id }, retained.requestId)).toMatchObject({ ok: false, error: expect.stringMatching(/previous profile/) });
     expect(await listResearchRequests(ctx)).toContainEqual(expect.objectContaining({
       id: retained.requestId, retained_profile: true, status: "waiting_for_agent", work_job_id: null,
     }));

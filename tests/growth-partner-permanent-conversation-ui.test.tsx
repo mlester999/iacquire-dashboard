@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { PermanentGrowthPartnerConversation } from "@/components/growth-partner/permanent-conversation";
+import { CHAT_IDLE_MS } from "@/components/growth-partner/conversation-stream";
 import { loadOlderGrowthPartnerMessagesAction, refreshGrowthPartnerConversationAction, searchGrowthPartnerConversationAction } from "@/app/actions/ai-growth-partner-conversation";
 
 vi.mock("@/app/actions/ai-growth-partner-conversation", () => ({
@@ -11,13 +12,47 @@ vi.mock("@/app/actions/ai-growth-partner-conversation", () => ({
   searchGrowthPartnerConversationAction: vi.fn(),
 }));
 
+const viewer = {
+  workspaceId: "20000000-0000-4000-8000-000000000001",
+  viewerId: "20000000-0000-4000-8000-000000000002",
+  access: { followUps: true, appointments: true, approvals: true, activity: true },
+};
+const scope = { workspaceId: viewer.workspaceId, viewerId: viewer.viewerId, conversationId: "shared-thread-id" };
+
 afterEach(() => {
   cleanup();
+  if (vi.isFakeTimers()) vi.useRealTimers();
+  vi.mocked(refreshGrowthPartnerConversationAction).mockReset();
+  vi.mocked(loadOlderGrowthPartnerMessagesAction).mockReset();
+  vi.mocked(searchGrowthPartnerConversationAction).mockReset();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
 describe("permanent Growth Partner conversation UI", () => {
+  it("permits a draft and rechecks the connection without submitting anything", async () => {
+    const conversation = { id: scope.conversationId, title: "AI Growth Partner", createdAt: "2026-11-07T00:00:00.000Z", lastMessageAt: null };
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValueOnce({
+      ok: true, data: { conversation: { ...conversation, sendBlocker: null }, messages: [], hasMore: false, nextCursor: null },
+    });
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
+      conversation: { ...conversation, sendBlocker: "setup" }, messages: [], hasMore: false,
+    }} timeZone="UTC" nowIso="2026-11-07T01:00:00.000Z" />);
+    const input = screen.getByLabelText("Message the AI Growth Partner") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Prepare a follow-up" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.submit(input.form!);
+    expect(screen.getByText("Draft only.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(screen.queryByText("Draft only.")).toBeNull());
+    expect(input.value).toBe("Prepare a follow-up");
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("offers no create-conversation control and always sends into the shared thread", async () => {
     vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({
       ok: true,
@@ -40,7 +75,7 @@ describe("permanent Growth Partner conversation UI", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-11-07T00:00:00.000Z" },
       messages: [],
       hasMore: false,
@@ -64,8 +99,10 @@ describe("permanent Growth Partner conversation UI", () => {
       role: "growth_partner",
       conversationId: "shared-thread-id",
       content: "Keep using the shared thread.",
+      expectedViewerId: viewer.viewerId,
     });
     expect(refreshGrowthPartnerConversationAction).toHaveBeenCalledOnce();
+    expect(refreshGrowthPartnerConversationAction).toHaveBeenCalledWith(scope);
   });
 
   it("unlocks the composer when the save succeeds but refreshing history fails", async () => {
@@ -98,7 +135,7 @@ describe("permanent Growth Partner conversation UI", () => {
       headers: { "Content-Type": "application/json" },
     }));
     vi.stubGlobal("fetch", fetchMock);
-    render(<PermanentGrowthPartnerConversation initial={{ conversation, messages: [], hasMore: false }}
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{ conversation, messages: [], hasMore: false }}
       initialInput="My saved question" timeZone="UTC" nowIso="2026-11-07T01:00:00.000Z" />);
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -111,7 +148,7 @@ describe("permanent Growth Partner conversation UI", () => {
   });
 
   it("explains setup status without exposing runtime terminology", () => {
-    render(<PermanentGrowthPartnerConversation initial={null} timeZone="America/New_York" nowIso="2026-11-07T01:00:00.000Z" />);
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={null} timeZone="America/New_York" nowIso="2026-11-07T01:00:00.000Z" />);
 
     expect(screen.getByRole("heading", { level: 1, name: "AI Growth Partner" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Your AI Growth Partner is still being set up" })).toBeTruthy();
@@ -134,7 +171,7 @@ describe("permanent Growth Partner conversation UI", () => {
       }],
     });
 
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-11-07T00:00:00.000Z" },
       messages: [],
       hasMore: false,
@@ -145,6 +182,7 @@ describe("permanent Growth Partner conversation UI", () => {
 
     expect(await screen.findByText("Previous profile · AI Sales Assistant")).toBeTruthy();
     expect(screen.getByText("Previous profile history")).toBeTruthy();
+    expect(searchGrowthPartnerConversationAction).toHaveBeenCalledWith("roofing campaign", scope);
     expect(screen.getByText(/Only you can see that earlier history/)).toBeTruthy();
   });
 
@@ -168,7 +206,7 @@ describe("permanent Growth Partner conversation UI", () => {
       ok: true,
       data: { messages: [older], hasMore: false, nextCursor: null },
     });
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-06-01T00:00:00.000Z" },
       messages: [newest],
       hasMore: true,
@@ -178,7 +216,7 @@ describe("permanent Growth Partner conversation UI", () => {
 
     expect(await screen.findByText("Older saved message")).toBeTruthy();
     expect(screen.getByText("Newest saved message")).toBeTruthy();
-    expect(loadOlderGrowthPartnerMessagesAction).toHaveBeenCalledWith({ createdAt: newest.createdAt, id: newest.id });
+    expect(loadOlderGrowthPartnerMessagesAction).toHaveBeenCalledWith({ createdAt: newest.createdAt, id: newest.id }, scope);
   });
 
   it("links running work and ledger evidence to their review pages", async () => {
@@ -205,7 +243,7 @@ describe("permanent Growth Partner conversation UI", () => {
         nextCursor: null,
       },
     });
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-06-01T00:00:00.000Z" },
       messages: [message],
       hasMore: false,
@@ -234,7 +272,7 @@ describe("permanent Growth Partner conversation UI", () => {
         headers: { "Content-Type": "application/json" },
       }));
     vi.stubGlobal("fetch", fetchMock);
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-06-01T00:00:00.000Z" },
       messages: [],
       hasMore: false,
@@ -275,6 +313,7 @@ describe("permanent Growth Partner conversation UI", () => {
       authorLabel: "AI Growth Partner",
       content: "Partial response",
       status: "failed" as const,
+      canControlRun: true,
       errorCode: "interrupted",
       runId: "40000000-0000-4000-8000-000000000004",
     };
@@ -316,7 +355,7 @@ describe("permanent Growth Partner conversation UI", () => {
       }));
     vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(globalThis.crypto, "randomUUID").mockReturnValue("20000000-0000-4000-8000-000000000002");
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-06-01T00:00:00.000Z" },
       messages: [],
       hasMore: false,
@@ -347,14 +386,317 @@ describe("permanent Growth Partner conversation UI", () => {
   it("populates the composer when clicking a starter prompt on an empty thread without auto-sending", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    render(<PermanentGrowthPartnerConversation initial={{
+    render(<PermanentGrowthPartnerConversation {...viewer} initial={{
       conversation: { id: "shared-thread-id", title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-06-01T00:00:00.000Z" },
       messages: [],
       hasMore: false,
     }} timeZone="UTC" nowIso="2026-06-02T11:00:00.000Z" />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Review my active Business Brain and goals" }));
+    fireEvent.click(screen.getByRole("button", { name: /Review my active Business Brain and goals/ }));
     expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("value", "Review my active Business Brain and goals");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("Growth Partner live progress and recovery", () => {
+  const conversation = { id: scope.conversationId, title: "AI Growth Partner", lastMessageAt: null, createdAt: "2026-11-07T00:00:00.000Z" };
+  const empty = { conversation, messages: [], hasMore: false };
+  const props = { ...viewer, initial: empty, timeZone: "UTC", nowIso: "2026-11-07T01:00:00.000Z" };
+  const ready = {
+    type: "ready", conversationId: scope.conversationId, userMessageId: "user-message",
+    assistantMessageId: "assistant-message", runId: "current-run", evidence: { v: 1, class: "model_response" },
+  };
+  function startStream() {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(next) { controller = next; } });
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(stream, {
+      status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(refreshGrowthPartnerConversationAction).mockRejectedValue(new Error("offline"));
+    const sendFrame = (data: unknown) => {
+      const bytes = new TextEncoder().encode("data: " + JSON.stringify(data) + "\r\n\r\n");
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+    };
+    const keepalive = () => controller.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+    return { fetchMock, sendFrame, keepalive };
+  }
+
+  const reply = {
+    id: ready.assistantMessageId, role: "assistant" as const, authorLabel: "AI Growth Partner", authorUserId: null,
+    createdAt: "2026-11-07T00:01:00.000Z", runId: ready.runId, canControlRun: true, errorCode: null,
+    status: "complete" as const, content: "Saved final reply", workJobRunning: false, workJobId: null, evidence: null,
+  };
+
+  it("restores an unacknowledged draft after a silent POST and reuses its ID only on explicit retry", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(new Promise<Response>(() => undefined))
+      .mockResolvedValueOnce(Response.json({ conversationId: scope.conversationId }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({ ok: true, data: { ...empty, nextCursor: null } });
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="Unconfirmed draft" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_IDLE_MS + 1); });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(refreshGrowthPartnerConversationAction).toHaveBeenCalledOnce();
+    expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("value", "Unconfirmed draft");
+    expect(screen.getByText(/Check the saved conversation before sending again/)).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).clientMessageId).toBe(JSON.parse(fetchMock.mock.calls[0][1].body).clientMessageId);
+  });
+
+  it("resolves a lost acknowledgment on manual retry and retires its ID for the next intentional question", async () => {
+    const question = "How is the pipeline looking?";
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError("connection dropped"))
+      .mockImplementationOnce((_url, init) => Response.json({
+        code: "conflict", reason: "message_already_saved", conversationId: scope.conversationId,
+        clientMessageId: JSON.parse(init.body).clientMessageId, userMessageId: ready.userMessageId,
+      }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ conversationId: scope.conversationId }));
+    vi.stubGlobal("fetch", fetchMock);
+    const saved = {
+      ...reply, id: ready.userMessageId, role: "user" as const, authorUserId: viewer.viewerId,
+      authorLabel: "You", runId: null, canControlRun: false, content: question,
+    };
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({
+      ok: true, data: { ...empty, messages: [saved, reply], nextCursor: null },
+    });
+    render(<PermanentGrowthPartnerConversation {...props} initialInput={question} />);
+    const input = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    send();
+    expect(await screen.findByText(/Connection lost/)).toBeTruthy();
+    expect(input).toHaveProperty("value", question);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    send();
+    expect(await screen.findByText("Saved final reply")).toBeTruthy();
+    expect(screen.getAllByText(question)).toHaveLength(1);
+    expect(input).toHaveProperty("value", "");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const id = (index: number) => JSON.parse(fetchMock.mock.calls[index][1].body).clientMessageId;
+    expect(id(1)).toBe(id(0));
+    fireEvent.change(input, { target: { value: question } });
+    await act(async () => { send(); });
+    expect(id(2)).not.toBe(id(0));
+  });
+
+  it("keeps a later draft intact when a collision does not match this request", async () => {
+    let finish!: (response: Response) => void;
+    const fetchMock = vi.fn().mockReturnValue(new Promise<Response>((resolve) => { finish = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({ ok: true, data: { ...empty, nextCursor: null } });
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="Earlier draft" />);
+    const input = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.change(input, { target: { value: "Later edit" } });
+    await act(async () => {
+      finish(Response.json({
+        code: "conflict", reason: "message_already_saved", error: "Question conflict",
+        conversationId: scope.conversationId, userMessageId: ready.userMessageId, clientMessageId: "another-request",
+      }, { status: 409 }));
+    });
+    expect(screen.getByText("Question conflict")).toBeTruthy();
+    expect(input).toHaveProperty("value", "Later edit");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("honors keepalives and recovers a stalled accepted stream from history without a second POST", async () => {
+    vi.useFakeTimers();
+    const { fetchMock, sendFrame, keepalive } = startStream();
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({
+      ok: true, data: { ...empty, nextCursor: null, messages: [reply] },
+    });
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="Please check" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await act(async () => {
+      sendFrame(ready);
+      await vi.advanceTimersByTimeAsync(30_000);
+      keepalive();
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(screen.getByRole("button", { name: "Stop response" })).toBeTruthy();
+    expect(refreshGrowthPartnerConversationAction).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_IDLE_MS - 30_000 + 1); });
+    expect(screen.getByText("Saved final reply")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop response" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("disabled", false);
+    expect(refreshGrowthPartnerConversationAction).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("detaches the matching stream when another instance acknowledges Stop without sending an SSE event", async () => {
+    const { fetchMock, sendFrame } = startStream();
+    fetchMock.mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({
+      ok: true, data: { ...empty, nextCursor: null, messages: [{ ...reply, status: "cancelled", content: "", retryable: true }] },
+    });
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="Please stop" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sendFrame(ready);
+    fireEvent.click(await screen.findByRole("button", { name: "Stop response" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Try again" })).toHaveProperty("disabled", false));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/chat/runs/current-run/stop");
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("disabled", false);
+    expect(screen.queryByText(/Connection lost/)).toBeNull();
+  });
+
+  it.each(["partner_paused", "partner_migration"] as const)("keeps the draft, history and Stop available during a %s hold", (sendBlocker) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const initial = {
+      ...empty,
+      conversation: { ...conversation, sendBlocker },
+      messages: [
+        reply,
+        { ...reply, id: "old-failure", runId: "prior", content: "", status: "failed" as const, retryable: true },
+        { ...reply, id: "active", runId: "active-run", content: "", status: "streaming" as const },
+      ],
+    };
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValue({ ok: true, data: { ...initial, nextCursor: null } });
+    render(<PermanentGrowthPartnerConversation {...props} initial={initial} initialInput="Draft to keep" />);
+    expect(screen.getByText("Saved final reply")).toBeTruthy();
+    expect(screen.getByText("Draft only.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop response" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("button", { name: "Try again" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
+    const input = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveProperty("value", "Draft to keep");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["failed", "cancelled"] as const)("offers a new question for a historical %s reply missing a unique question", (status) => {
+    const historic = { ...reply, status, retryable: false, content: "Earlier reply" };
+    render(<PermanentGrowthPartnerConversation {...props} initial={{ ...empty, messages: [historic] }} />);
+    expect(screen.getByText(/Send your question as a new message/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("disabled", false);
+  });
+
+  it("keeps progress, approval, Unicode and evidence intact across split stream frames", async () => {
+    const { fetchMock, sendFrame } = startStream();
+    const { container } = render(<PermanentGrowthPartnerConversation {...props} initialInput="Give me an update" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sendFrame(ready);
+    sendFrame({ type: "activity", label: "Checking your pipeline…" });
+    expect(await screen.findByText("Checking your pipeline…")).toBeTruthy();
+    expect(container.querySelector('[data-evidence-class="model_response"]')).toBeTruthy();
+    sendFrame({ type: "approval", approvalId: "proposal", title: "Decision needed" });
+    sendFrame({ type: "activity", label: "Waiting for your approval…" });
+    expect((await screen.findByRole("link", { name: "Review approval" })).getAttribute("href")).toBe("/approvals");
+    sendFrame({ type: "future-event" });
+    sendFrame(null);
+    sendFrame({ type: "delta", text: { malformed: true } });
+    sendFrame({ type: "snapshot", content: "Partial" });
+    sendFrame({ type: "delta", text: " answer" });
+    expect(await screen.findByText("Partial answer")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Review approval" })).toBeNull();
+    sendFrame({ type: "done", content: "Final answer", evidence: { v: 1, class: "system_notice" } });
+    expect(await screen.findByText("Final answer")).toBeTruthy();
+    expect(container.querySelector('[data-evidence-class="system_notice"]')).toBeTruthy();
+    expect(await screen.findByText(/Saved history is temporarily unavailable/)).toBeTruthy();
+    expect(screen.queryByText("Partial answer")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not expose approval links to restricted members or retry an unconfirmed write", async () => {
+    const { fetchMock, sendFrame } = startStream();
+    render(<PermanentGrowthPartnerConversation {...props} access={{ ...viewer.access, approvals: false }} initialInput="Check" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sendFrame(ready);
+    sendFrame({ type: "approval", approvalId: "proposal", title: "Decision needed" });
+    expect(await screen.findByText(/An owner or admin can review this request/)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Review approval" })).toBeNull();
+    sendFrame({ type: "error", code: "persistence_unconfirmed", message: "Couldn't confirm the saved result.", retryable: false });
+    expect(await screen.findByText(/We couldn't confirm the saved response/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("never displays stream frames belonging to a replacement conversation", async () => {
+    const { fetchMock, sendFrame } = startStream();
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="Check" />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sendFrame({ ...ready, conversationId: "other" });
+    sendFrame({ type: "done", content: "Different workspace" });
+    const reload = await screen.findByRole("button", { name: "Reload conversation" });
+    expect(reload.closest("form")?.getAttribute("method")).toBe("get");
+    expect(reload.closest("form")?.getAttribute("action")).toBe("/growth-partner/conversation");
+    expect(screen.queryByText("Different workspace")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message the AI Growth Partner" })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("fails closed if the workspace changes during a history refresh", async () => {
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValueOnce({
+      ok: true, data: { ...empty, conversation: { ...conversation, id: "other" }, nextCursor: null },
+    });
+    render(<PermanentGrowthPartnerConversation {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh conversation" }));
+    expect(await screen.findByRole("button", { name: "Reload conversation" })).toBeTruthy();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+  });
+
+  it("keeps a teammate’s run visible without offering stop or retry", async () => {
+    const teammate = {
+      id: "other-run", role: "assistant" as const, authorUserId: null, authorLabel: null, content: "Still working",
+      status: "streaming" as const, runId: "other", canControlRun: false, workJobId: null, errorCode: null,
+      evidence: null, workJobRunning: false, createdAt: "2026-11-07T00:01:00.000Z",
+    };
+    const interrupted = { ...teammate, id: "prior", runId: "prior-run", status: "failed" as const, content: "Interrupted work" };
+    const initial = { ...empty, messages: [interrupted, teammate] };
+    vi.mocked(refreshGrowthPartnerConversationAction).mockResolvedValueOnce({ ok: true, data: { ...initial, nextCursor: null } });
+    render(<PermanentGrowthPartnerConversation {...props} initial={initial} />);
+    expect(await screen.findByText("Still working")).toBeTruthy();
+    expect(screen.getByText(/member who started it/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop response" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("does not let a delayed search replace the visible conversation after clearing", async () => {
+    let resolve!: (value: { ok: true; data: [] }) => void;
+    vi.mocked(searchGrowthPartnerConversationAction).mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    render(<PermanentGrowthPartnerConversation {...props} />);
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "earlier" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    fireEvent.change(search, { target: { value: "" } });
+    await act(async () => resolve({ ok: true, data: [] }));
+    expect(screen.queryByText(/No messages matched/)).toBeNull();
+  });
+
+  it("offers supported prompts by permission and focuses the draft without overwriting it", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<PermanentGrowthPartnerConversation {...props} access={{ ...viewer.access, appointments: false }} />);
+    expect(screen.queryByRole("button", { name: /Show appointments today/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Which leads should we follow up on\?/ }));
+    const composer = screen.getByRole("textbox", { name: "Message the AI Growth Partner" });
+    expect(composer).toBe(document.activeElement);
+    expect(composer).toHaveProperty("value", "Which leads should we follow up on?");
+    fireEvent.change(composer, { target: { value: "Unfinished question…" } });
+    expect(screen.queryByRole("group", { name: "Suggested questions" })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves the draft offline and does not submit when connectivity returns", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    render(<PermanentGrowthPartnerConversation {...props} initialInput="An offline draft" />);
+    const send = screen.getByRole("button", { name: "Send" });
+    expect(send).toHaveProperty("disabled", true);
+    expect(screen.getByText(/You’re offline/)).toBeTruthy();
+    online.mockReturnValue(true);
+    fireEvent(window, new Event("online"));
+    expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("value", "An offline draft");
+    expect(send).toHaveProperty("disabled", false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

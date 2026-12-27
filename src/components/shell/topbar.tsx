@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ButtonLink } from "@/components/ui/button";
+import { PartnerMark } from "@/components/growth-partner/partner-mark";
 import { Input } from "@/components/ui/primitives";
 import { Dialog, Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger, Tooltip } from "@/components/ui/overlays";
 import { CLIENT_NAV, isNavItemVisible } from "@/components/shell/sidebar";
@@ -63,6 +64,7 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
   const shell = useShell();
   const partnerChatHref = shell.org.kind === "client" ? "/growth-partner/conversation" : "/chat/operations-manager";
   const partnerChatLabel = shell.org.kind === "client" ? "My AI Growth Partner" : "Ask iAcquire Operations";
+  const showPartnerShortcut = pathname !== partnerChatHref && (shell.org.kind !== "client" || shell.permissions.includes("agents.use"));
   const { requestLogout } = useLogoutConfirmation();
   const [navigationOpen, setNavigationOpen] = React.useState(false);
   const [search, setSearch] = React.useState("");
@@ -97,14 +99,17 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
         <button type="button" onClick={() => { setSearch(""); setNavigationOpen(true); }} aria-label="Search workspace navigation" className="flex size-9 items-center justify-center rounded-xl border border-line bg-surface text-muted hover:text-ink"><Search className="size-4" /></button>
         <button type="button" onClick={() => setTheme(resolved === "light" ? "dark" : "light")} aria-label={`Switch to ${resolved === "light" ? "dark" : "light"} theme`} className="hidden size-9 items-center justify-center rounded-xl text-muted hover:bg-surface-2 sm:flex">{resolved === "light" ? <Moon className="size-4" /> : <Sun className="size-4" />}</button>
 
-        <ButtonLink href={partnerChatHref} variant="secondary" size="sm" className="hidden gap-1.5 sm:inline-flex">
-          <Sparkles className="size-3.5 text-primary" /> {partnerChatLabel}
-        </ButtonLink>
-        <Tooltip content={partnerChatLabel}>
-          <Link href={partnerChatHref} prefetch={false} className="flex size-10 items-center justify-center rounded-xl text-ink-2 hover:bg-surface-2 sm:hidden" aria-label={partnerChatLabel}>
-            <Sparkles className="size-[18px] text-primary" />
-          </Link>
-        </Tooltip>
+        {showPartnerShortcut && <>
+          <ButtonLink href={partnerChatHref} variant="secondary" size="sm" className="hidden gap-1.5 sm:inline-flex">
+            {shell.org.kind === "client" ? <PartnerMark className="size-5" /> : <Sparkles aria-hidden className="size-3.5 text-primary" />}
+            {partnerChatLabel}
+          </ButtonLink>
+          <Tooltip content={partnerChatLabel}>
+            <Link href={partnerChatHref} prefetch={false} className="flex size-10 items-center justify-center rounded-xl text-ink-2 hover:bg-surface-2 sm:hidden" aria-label={partnerChatLabel}>
+              {shell.org.kind === "client" ? <PartnerMark className="size-6" /> : <Sparkles aria-hidden className="size-[18px] text-primary" />}
+            </Link>
+          </Tooltip>
+        </>}
         <NotificationCenter
           initialUnread={shell.unreadNotifications}
           initialNow={currentTime()}
@@ -174,9 +179,14 @@ export function DemoBanner() {
 export function SetupBanner() {
   return (
     <div className="mx-auto mt-4 max-w-[1440px] px-4 sm:px-6 lg:px-8">
-      <div className="flex flex-col items-start justify-between gap-3 rounded-2xl border border-primary/20 bg-primary-soft px-4 py-3 sm:flex-row sm:items-center">
+      <Link href="/onboarding" prefetch={false} className="flex min-h-12 items-center gap-2 rounded-xl border border-primary/20 bg-primary-soft px-3 py-2 text-[13px] font-semibold text-primary-ink focus-visible:outline-2 focus-visible:outline-primary sm:hidden">
+        <Building2 className="size-4 shrink-0" aria-hidden />
+        Continue company setup
+        <ChevronRight className="ml-auto size-4 shrink-0" aria-hidden />
+      </Link>
+      <div className="hidden items-center justify-between gap-3 rounded-2xl border border-primary/20 bg-primary-soft px-4 py-3 sm:flex">
         <p className="text-[14px] text-primary-ink">
-          <span className="font-semibold">Finish your company setup</span> so we can prepare your AI Growth Partner. It takes about 3–5 minutes and saves as you go.
+          <span className="font-semibold">Finish company setup</span> so your AI Growth Partner knows your offers, audience and goals.
         </p>
         <ButtonLink href="/onboarding" size="sm" variant="brand">
           Continue setup

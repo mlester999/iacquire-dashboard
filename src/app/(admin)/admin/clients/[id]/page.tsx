@@ -38,7 +38,15 @@ export default async function ClientDetailPage({ params, searchParams }: { param
     const on = (feature: string) => tiers.rows.some((row) => row.feature === feature && row.enabled);
     runtime = {
       orgId: id,
-      flags: { provisioner: config.HERMES_PROVISIONER_ENABLED, deprovision: config.HERMES_PROVISIONER_DEPROVISION_ENABLED, clientTools: config.HERMES_CLIENT_BUSINESS_MCP_ENABLED },
+      // Only pass availability flags. Gateway IDs and authentication material stay on the server.
+      flags: {
+        provisioner: config.HERMES_PROVISIONER_ENABLED,
+        workerConfigured: Boolean(config.HERMES_PROVISIONER_GATEWAY_ID && config.HERMES_PROVISIONER_TOKEN),
+        deprovision: config.HERMES_PROVISIONER_DEPROVISION_ENABLED,
+        clientTools: config.HERMES_CLIENT_BUSINESS_MCP_ENABLED,
+        clientProposals: config.HERMES_CLIENT_BUSINESS_MCP_PROPOSALS_ENABLED,
+        signingConfigured: Boolean(config.HERMES_BUSINESS_MCP_SECRET),
+      },
       tiers: { tools: on("client_business_tools"), proposals: on("client_business_proposals") },
       profiles: [
         ...data.agents.map((agent) => ({ id: agent.id, name: workforceIdentityLabel(agent.role_key, agent.display_name), enabled: agent.enabled, hasProfile: Boolean(agent.hermes_profile) })),

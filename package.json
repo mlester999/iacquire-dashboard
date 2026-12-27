@@ -14,6 +14,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "onboarding:qa": "node scripts/onboarding-browser-qa.mjs",
+    "growth-partner:qa": "node scripts/growth-partner-browser-qa.mjs",
     "demo:e2e:staging": "node scripts/staging-demo-e2e.mjs",
     "db:migrate": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/migrate.ts",
     "db:seed": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/seed.ts",

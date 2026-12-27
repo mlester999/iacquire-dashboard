@@ -63,6 +63,19 @@ describe("the overall state", () => {
     expect(deriveLaunchReadiness(ready()).total).toBeGreaterThan(0);
   });
 
+  it.each(["paused", "migration_required"] as const)("keeps %s blocking launch even with a prior runtime pass", (status) => {
+    const result = deriveLaunchReadiness(ready({
+      employees: [], verification: [],
+      growthPartner: {
+        status, runtimeBound: true, enabled: true, runtimeStatus: "online",
+        profileConnected: true, runtimeReady: true, healthFailed: false,
+        brainActive: true, latestBrainVersion: 1, conversationReady: true, provisioning: "succeeded",
+      },
+    }));
+    expect(itemOf(result, "growth_partner.runtime")).toMatchObject({ state: "action_required", owner: "iacquire" });
+    expect(result.blocking.map((item) => item.key)).toContain("growth_partner.runtime");
+  });
+
   it("judges the unified partner instead of inventing six missing employee profiles", () => {
     const r = deriveLaunchReadiness(ready({
       employees: [],

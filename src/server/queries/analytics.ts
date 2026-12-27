@@ -103,8 +103,8 @@ export async function getAnalytics(ctx: OrgContext, range: Range) {
                     count(*) filter (where status = 'showed')::int as showed,
                     count(*) filter (where status = 'noshow')::int as noshow,
                     count(*) filter (where status = 'cancelled')::int as cancelled
-             from appointment_refs where org_id = $1 and start_at between $2 and $3${sources.native.appointments ? " and provider = 'native'" : ""}`,
-            p,
+             from appointment_refs where org_id = $1 and start_at between $2 and $3 and provider = $4`,
+            [...p, sources.native.appointments ? "native" : "ghl"],
           )
         ).rows[0]
       : null;
@@ -117,13 +117,13 @@ export async function getAnalytics(ctx: OrgContext, range: Range) {
           stages: (
             await db.query<{ stage: string; n: number; value: string | null }>(
               `select coalesce(stage_name, 'Unknown stage') as stage, count(*)::int as n, sum(monetary_value)::text as value
-               from crm_opportunities where org_id = $1 and status = 'open' group by 1 order by 2 desc`,
+               from crm_opportunities where org_id = $1 and provider = 'ghl' and status = 'open' group by 1 order by 2 desc`,
               [org],
             )
           ).rows,
-          won: await one("select count(*)::int as n from crm_opportunities where org_id = $1 and status = 'won' and coalesce(remote_updated_at, synced_at) between $2 and $3"),
-          lost: await one("select count(*)::int as n from crm_opportunities where org_id = $1 and status = 'lost' and coalesce(remote_updated_at, synced_at) between $2 and $3"),
-          wonValue: await one("select coalesce(sum(monetary_value), 0)::text as n from crm_opportunities where org_id = $1 and status = 'won' and coalesce(remote_updated_at, synced_at) between $2 and $3"),
+          won: await one("select count(*)::int as n from crm_opportunities where org_id = $1 and provider = 'ghl' and status = 'won' and coalesce(remote_updated_at, synced_at) between $2 and $3"),
+          lost: await one("select count(*)::int as n from crm_opportunities where org_id = $1 and provider = 'ghl' and status = 'lost' and coalesce(remote_updated_at, synced_at) between $2 and $3"),
+          wonValue: await one("select coalesce(sum(monetary_value), 0)::text as n from crm_opportunities where org_id = $1 and provider = 'ghl' and status = 'won' and coalesce(remote_updated_at, synced_at) between $2 and $3"),
         }
       : null;
 

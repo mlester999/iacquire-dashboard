@@ -33,6 +33,23 @@ const note: GrowthPartnerMemory = {
 };
 
 describe("Growth Partner memory controls", () => {
+  it("keeps an unsaved edit from overwriting a newer memory and closes editing when access is lost", () => {
+    const view = render(<GrowthPartnerMemoryPanel memories={[note]} canManage hasPartner timezone="UTC" />);
+    fireEvent.click(screen.getByRole("button", { name: "Correct" }));
+    fireEvent.change(screen.getByLabelText("Saved note"), { target: { value: "Draft wording" } });
+    const newer = { ...note, revision: 3, content: "A teammate's new instruction" };
+    view.rerender(<GrowthPartnerMemoryPanel memories={[newer]} canManage hasPartner timezone="UTC" />);
+    expect(screen.getByRole("alert").textContent).toContain("changed while you were editing");
+    expect(screen.getByLabelText("Saved note")).toHaveProperty("value", "Draft wording");
+    const save = screen.getByRole("button", { name: "Save note" });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.click(save);
+    expect(updateGrowthPartnerMemoryAction).not.toHaveBeenCalled();
+    view.rerender(<GrowthPartnerMemoryPanel memories={[newer]} canManage={false} hasPartner timezone="UTC" />);
+    expect(screen.queryByRole("button", { name: "Save note" })).toBeNull();
+    expect(screen.queryByLabelText("Saved note")).toBeNull();
+  });
+
   it("shows the app-memory distinction and lets workspace admins save a note", async () => {
     vi.mocked(saveGrowthPartnerMemoryAction).mockResolvedValue({
       ok: true,

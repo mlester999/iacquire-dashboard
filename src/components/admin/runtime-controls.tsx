@@ -22,7 +22,14 @@ import { revokeClientBusinessAccess, setClientBusinessToolsAction } from "@/app/
 export interface RuntimeControlsData {
   orgId: string;
   /** The deployment's own switches, read on the server. */
-  flags: { provisioner: boolean; deprovision: boolean; clientTools: boolean };
+  flags: {
+    provisioner: boolean;
+    workerConfigured: boolean;
+    deprovision: boolean;
+    clientTools: boolean;
+    clientProposals: boolean;
+    signingConfigured: boolean;
+  };
   /** The workspace's own business-tool tiers. */
   tiers: { tools: boolean; proposals: boolean };
   profiles: Array<{ id: string; name: string; enabled: boolean; hasProfile: boolean }>;
@@ -39,7 +46,7 @@ const RESTART_NOTE_ON = " On the current runtime the gateway connects a profile'
 const NO_RESTART_NOTE_OFF = " The running gateway drops the tools when it next rescans each profile, about a minute at most, so no restart is needed.";
 const MIN_REASON = 5;
 
-type Outcome = { ok: true; message: string } | { ok: false; message: string };
+type Outcome = { ok: true; message: string } | { ok: false; message: string; unconfirmed?: boolean };
 type ServerResult = { ok: true; data?: unknown } | { ok: false; error: string };
 
 interface Control {
@@ -63,13 +70,14 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 function buildControls(data: RuntimeControlsData): { setup: Control[]; contain: Control[]; fleet: Control; access: Control[]; tiers: Control[] } {
   const { orgId, flags, tiers } = data;
-  const provisionerOff = flags.provisioner ? null : SWITCHED_OFF_REASON;
+  const provisionerOff = !flags.provisioner ? SWITCHED_OFF_REASON : !flags.workerConfigured ? "Worker setup incomplete" : null;
   const setup = data.profiles.filter((e) => e.enabled).map<Control>((e) => ({
     key: `setup-${e.id}`,
     label: e.name,
     buttonLabel: "Retry setup",
     title: `Retry ${e.name}'s setup?`,
-    confirm: "Opens one new setup request for this runtime profile, in place of one that failed or was cancelled. Nothing happens to a request that is still running or will retry by itself, and the client's owners are told.",
+    confirm: "Replaces a failed or cancelled request and notifies the workspace owners. Running requests and scheduled retries are unchanged."
+      + (provisionerOff ? " This deployment cannot process the new request until automatic setup is configured and enabled." : ""),
     tone: "brand",
     // A retry only opens a request that waits for the worker, so it does not depend on any deployment switch.
     disabled: null,
@@ -126,7 +134,7 @@ function buildControls(data: RuntimeControlsData): { setup: Control[]; contain: 
     title: `Turn ${label.toLowerCase()} ${on ? "off" : "on"} for this workspace?`,
     confirm: on
       ? `The workspace's client runtime profiles stop being able to ${what}. Their configurations are synchronized to match, and each reports offline until that has been done and checked.${NO_RESTART_NOTE_OFF}`
-      : `The workspace's client runtime profiles will be able to ${what}. Their configurations are synchronized to match, and each reports offline until that has been done and checked.${RESTART_NOTE_ON}`,
+      : `Allows the workspace's client profiles to ${what} once the required deployment and workspace settings are enabled. Profiles report offline until synchronization is complete and checked.${RESTART_NOTE_ON}`,
     tone: on ? "danger" : "brand",
     disabled: toolsOff,
     run: (reason) => setClientBusinessToolsAction({ orgId, [name]: !on, reason }),
@@ -135,24 +143,57 @@ function buildControls(data: RuntimeControlsData): { setup: Control[]; contain: 
   return { setup, contain, fleet, access, tiers: tierControls };
 }
 
+function RuntimeAvailability({ flags, tiers }: Pick<RuntimeControlsData, "flags" | "tiers">) {
+  const setup = !flags.provisioner ? "Deployment off" : flags.workerConfigured ? "Configured" : "Worker setup incomplete";
+  const reads = !flags.clientTools ? "Deployment off" : !flags.signingConfigured ? "Signing setup incomplete" : tiers.tools ? "Configured" : "Workspace off";
+  const proposals = !flags.clientProposals ? "Deployment off" : reads !== "Configured" ? "Requires business tools" : tiers.proposals ? "Configured" : "Workspace off";
+  return (
+    <section aria-label="Runtime configuration" className="space-y-3">
+      <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        {[["Automatic setup", setup], ["Read client records", reads], ["Propose changes", proposals]].map(([label, value]) => (
+          <div key={label} className="min-w-0 rounded-xl border border-line bg-surface-2/60 px-3.5 py-3">
+            <dt className="text-[12px] text-muted">{label}</dt>
+            <dd className="mt-1 text-[14px] font-semibold text-ink">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="text-[13px] leading-relaxed text-muted">
+        {setup === "Configured"
+          ? "These settings show what’s configured. Check the latest connection result before relying on a profile."
+          : "Setup retries can be queued, but this deployment cannot process them yet. Check the worker configuration before retrying."}
+      </p>
+    </section>
+  );
+}
+
 export function RuntimeControls({ data }: { data: RuntimeControlsData | null }) {
+  return data ? <WorkspaceRuntimeControls key={data.orgId} data={data} /> : null;
+}
+
+function WorkspaceRuntimeControls({ data }: { data: RuntimeControlsData }) {
   const router = useRouter();
   const [open, setOpen] = React.useState<Control | null>(null);
   const [reason, setReason] = React.useState("");
   const [pending, setPending] = React.useState(false);
   const [last, setLast] = React.useState<Outcome | null>(null);
-  if (!data) return null;
   const controls = buildControls(data);
 
   const press = async () => {
-    if (!open || reason.trim().length < MIN_REASON) return;
+    if (!open || pending || reason.trim().length < MIN_REASON) return;
+    const current = [...controls.setup, ...controls.contain, ...controls.tiers, ...controls.access, controls.fleet].find((item) => item.key === open.key);
+    if (!current || current.disabled || current.confirm !== open.confirm || current.title !== open.title) {
+      setOpen(null);
+      setReason("");
+      setLast({ ok: false, message: "The workspace settings changed. Review them before confirming again." });
+      return;
+    }
     setPending(true);
     let outcome: Outcome;
     try {
-      const result = await open.run(reason.trim());
-      outcome = result.ok ? { ok: true, message: open.done(result.data) } : { ok: false, message: result.error };
+      const result = await current.run(reason.trim());
+      outcome = result.ok ? { ok: true, message: current.done(result.data) } : { ok: false, message: result.error };
     } catch {
-      outcome = { ok: false, message: "The request could not be sent. Nothing was changed; try again." };
+      outcome = { ok: false, unconfirmed: true, message: "We couldn’t confirm the result. Check the latest requests and activity before trying again." };
     }
     setPending(false);
     setLast(outcome);
@@ -163,6 +204,11 @@ export function RuntimeControls({ data }: { data: RuntimeControlsData | null }) 
       router.refresh();
     } else {
       toast.error(outcome.message);
+      if (outcome.unconfirmed) {
+        setOpen(null);
+        setReason("");
+        router.refresh();
+      }
     }
   };
 
@@ -190,16 +236,17 @@ export function RuntimeControls({ data }: { data: RuntimeControlsData | null }) 
       <CardHeader>
         <div>
           <CardTitle className="flex flex-wrap items-center gap-2">Runtime controls <Badge tone="neutral">Super Admin</Badge></CardTitle>
-          <CardDescription>Each press asks the server and shows what it said. Nothing is done by this page itself, and each action is recorded.</CardDescription>
+          <CardDescription>Review the current deployment and workspace settings. Each change requires a reason and confirmation.</CardDescription>
         </div>
       </CardHeader>
       <CardContent className="space-y-6">
+        <RuntimeAvailability flags={data.flags} tiers={data.tiers} />
         {group("Setup", "Retry setup for a runtime profile after it failed or was cancelled.", controls.setup, "No runtime profile of this workspace is in its plan.")}
         {group("Containment", "Replace a runtime profile's key and switch its tools off. Nothing is deleted.", controls.contain, "No client runtime profile has a connected profile key.")}
         {group("Client runtime", "Bring every provisioned profile in line again.", [controls.fleet], "")}
         {group("Business tools", "Switch the workspace's tiers on or off, or end its access.", [...controls.tiers, ...controls.access], "")}
         <div aria-live="polite" role="status" className="min-h-5 text-[13px]">
-          {last ? <span className={last.ok ? "text-success" : "text-danger"}>{last.ok ? "Done: " : "Not done: "}{last.message}</span> : null}
+          {last ? <span className={last.ok ? "text-success-ink" : "text-danger-ink"}>{last.ok ? "Done: " : last.unconfirmed ? "" : "Not done: "}{last.message}</span> : null}
         </div>
       </CardContent>
       <Dialog

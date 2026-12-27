@@ -110,6 +110,7 @@ export default async function GrowthPartnerPage() {
     : null;
   return (
     <GrowthPartnerControlCenter
+      key={`${ctx.org.orgId}:${ctx.user.id}:${state?.id ?? "setup"}`}
       state={state}
       capabilityAccess={capabilityAccess}
       abilityControls={abilityControls}

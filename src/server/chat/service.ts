@@ -1,7 +1,10 @@
 import "server-only";
 import crypto from "node:crypto";
-import { withSystem, withUser, type Queryable } from "@/server/db";
+import { after } from "next/server";
+import { readSystem, withSystem, withUser, type Queryable } from "@/server/db";
+import { logSafeServerDiagnostic } from "@/server/diagnostics";
 import { AppError } from "@/server/errors";
+import { SavedQuestionConflict } from "@/server/chat/saved-question-conflict";
 import { env } from "@/server/env";
 import { redactSecrets } from "@/server/aqi/ops/redact";
 import { recordAudit } from "@/server/audit";
@@ -27,7 +30,7 @@ import { prepareInternalEmployeeContext } from "@/server/workforce/internal-capa
 import { prepareEmployeeEvidence } from "@/server/workforce/employee-evidence";
 import { insertEvidenceBlock } from "@/lib/employee-evidence";
 import { fitClientChatInstructions, fitRecord, type ClientPromptFitRecord } from "@/server/workforce/client-prompt";
-import { findUnbackedActionClaims, withActionClaimCorrection } from "@/lib/action-claims";
+import { ACTION_CLAIM_CORRECTION, findUnbackedActionClaims, withActionClaimCorrection } from "@/lib/action-claims";
 import { classifyBookingResult, classifyModelTurn, parseEvidenceMarker, serverMarker, systemNoticeMarker, type EvidenceMarker, type ServerEvidenceMarker } from "@/lib/evidence-class";
 import { parseGrowthPartnerMemoryCommand } from "@/lib/ai-growth-partner-memory";
 import { forgetGrowthPartnerMemoryFromChat, rememberGrowthPartnerMemoryFromChat } from "@/server/ai-growth-partner/memory";
@@ -82,7 +85,7 @@ import type { BookedAppointmentStatus } from "@/server/appointments/confirmation
 import { createApproval } from "@/server/approvals/service";
 import { createWorkforceChatHandoff } from "@/server/chat/workforce-handoff";
 import { toolInventoryReady } from "@/lib/hermes-tool-inventory";
-import { abortChannel, openChannel, publish } from "@/server/chat/hub";
+import { abortChannel, forgetConversationChannels, openChannel, publish } from "@/server/chat/hub";
 import type { OrgContext } from "@/server/tenancy/context";
 import { enforceAgentAction, recordActionDenied } from "@/server/workforce/action-policy";
 import { abilityRefusal, capabilityNeed, type AbilityNeed } from "@/server/workforce/abilities";
@@ -94,11 +97,12 @@ import { getProfile, updateAiPreferences } from "@/server/settings/service";
 import { parseWorkforceChatOutboundControlIntent } from "@/lib/workforce-chat-outbound-control-intent";
 import { setClientPause } from "@/server/automation/controls";
 import { listGrowthPartnerGoalProgress, saveGrowthPartnerGoal } from "@/server/ai-growth-partner/goals";
-import { getGrowthPartnerControlState, saveGrowthPartnerBusinessBrainFactDraft } from "@/server/ai-growth-partner/service";
+import { getGrowthPartnerControlState, PARTNER_CHAT_HOLD_SQL, saveGrowthPartnerBusinessBrainFactDraft, type PartnerChatHold } from "@/server/ai-growth-partner/service";
 import { getMessagingSettings, updateMessagingSettings } from "@/server/messaging/inbox";
 import { isValidTimeZone, zonedDate } from "@/lib/calendars/slots";
 
 const MAX_MESSAGE = 8000;
+const MAX_REPLY = 64000;
 const HISTORY_TURNS = 20;
 const HEALTH_MAX_AGE_MS = 10 * 60 * 1000;
 const SCHEDULE_PREVIEW_TTL_MS = 15 * 60 * 1000;
@@ -1032,7 +1036,7 @@ async function handleChatTargetingIntent(
   try {
     const current = await getTargeting(ctx);
     const next = targetingSchema.parse({ ...current, industries: [input.intent.industry], regions: [input.intent.region] });
-    await saveTargeting(ctx, next);
+    await saveTargeting(ctx, next, current);
     const saved = await getTargeting(ctx);
     if (JSON.stringify(saved.industries) !== JSON.stringify(next.industries) || JSON.stringify(saved.regions) !== JSON.stringify(next.regions)) {
       return reply("I couldn't verify the saved targeting rules after the update, so I can't confirm the change. Please check Growth Partner Settings before starting research.");
@@ -2737,7 +2741,8 @@ export async function getConversation(ctx: OrgContext, conversationId: string, b
     if (!conv[0]) return null;
     const { rows } = await db.query<Omit<ChatMessageRow, "evidence"> & { evidence: unknown }>(
       `select * from (
-         select id, role, author_user_id, content, status, run_id, work_job_id, error_code, evidence, created_at from chat_messages
+         select id, role, author_user_id, content, status, case when role = 'user' then null else run_id end as run_id,
+                work_job_id, error_code, evidence, created_at from chat_messages
          where conversation_id = $1 and status <> 'superseded' and ($2::timestamptz is null or created_at < $2::timestamptz)
          order by created_at desc limit 60
        ) t order by created_at asc`,
@@ -2753,19 +2758,23 @@ export async function renameConversation(ctx: OrgContext, conversationId: string
   const clean = title.trim().replace(/\s+/g, " ").slice(0, 120);
   if (!clean) throw new AppError("invalid_input", "Give the conversation a name.");
   const res = await withUser(ctx.user.id, (db) =>
-    db.query("update chat_conversations set title = $2 where id = $1 and growth_partner_id is null and deleted_at is null", [conversationId, clean]),
+    db.query("update chat_conversations set title = $2 where id = $1 and org_id = $3 and growth_partner_id is null and deleted_at is null", [conversationId, clean, ctx.org.orgId]),
   );
   if (!res.rowCount) throw new AppError("not_found", "Conversation not found.");
 }
 
 export async function deleteConversation(ctx: OrgContext, conversationId: string) {
   const res = await withUser(ctx.user.id, (db) =>
-    db.query("update chat_conversations set deleted_at = now() where id = $1 and growth_partner_id is null and deleted_at is null", [conversationId]),
+    db.query("update chat_conversations set deleted_at = now() where id = $1 and org_id = $2 and growth_partner_id is null and deleted_at is null", [conversationId, ctx.org.orgId]),
   );
   if (!res.rowCount) throw new AppError("not_found", "Conversation not found.");
   // Message bodies are removed now; the conversation shell is kept only for referential integrity.
+  forgetConversationChannels(conversationId, ctx);
   await withSystem(async (db) => {
-    await db.query("update chat_messages set content = '' where conversation_id = $1", [conversationId]);
+    await db.query(
+      "update chat_messages set content = '', status = case when status = 'streaming' then 'cancelled' else status end where conversation_id = $1 and org_id = $2",
+      [conversationId, ctx.org.orgId],
+    );
     await recordAudit(
       { orgId: ctx.org.orgId, actorUserId: ctx.user.id, actorKind: "user", action: "chat.conversation_deleted", targetType: "chat_conversation", targetId: conversationId, result: "success" },
       db,
@@ -2818,6 +2827,12 @@ export interface SendResult {
   jobId?: string | null;
 }
 
+class PartnerChatUnavailable extends AppError {
+  constructor(readonly reason: PartnerChatHold | "partner_changed") {
+    super("agent_unavailable", friendlyChatFailure(reason, "growth_partner"));
+  }
+}
+
 async function ensureAgentReady(ctx: OrgContext, role: WorkforceRoleKey) {
   if (role === "growth_partner" && ctx.org.kind !== "client") {
     throw new AppError("forbidden", "The AI Growth Partner is available in client workspaces.");
@@ -2827,16 +2842,20 @@ async function ensureAgentReady(ctx: OrgContext, role: WorkforceRoleKey) {
       id: string; org_id: string; display_name: string; status: AgentStatus; enabled: boolean; active_config_version_id: string | null;
       last_health_check_at: Date | null; last_health_ok: boolean | null; tool_inventory_contract: string | null;
       tool_inventory_digest: string | null; tool_inventory_verified_at: Date | null; tool_inventory_expires_at: Date | null;
-      tool_inventory_tool_count: number | null;
+      tool_inventory_tool_count: number | null; chat_hold: PartnerChatHold | null;
     }>(
-      `select id,org_id,display_name,status,enabled,active_config_version_id,last_health_check_at,last_health_ok,
-              tool_inventory_contract,tool_inventory_digest,tool_inventory_verified_at,tool_inventory_expires_at,tool_inventory_tool_count
-         from agent_instances where org_id=$1 and role_key=$2`,
+      `select a.id, a.org_id, a.display_name, a.status, a.enabled, a.active_config_version_id, a.last_health_check_at, a.last_health_ok,
+              a.tool_inventory_contract, a.tool_inventory_digest, a.tool_inventory_verified_at, a.tool_inventory_expires_at,
+              a.tool_inventory_tool_count, ${PARTNER_CHAT_HOLD_SQL} as chat_hold
+         from agent_instances a
+         left join ai_growth_partners p on p.org_id = a.org_id and p.runtime_agent_instance_id = a.id
+        where a.org_id = $1 and a.role_key = $2`,
       [ctx.org.orgId, role],
     );
     return rows[0];
   });
   if (!agent || agent.org_id !== ctx.org.orgId) throw new AppError("not_found", role === "growth_partner" ? "AI Growth Partner not found." : "Previous role profile not found.");
+  if (role === "growth_partner" && agent.chat_hold) throw new PartnerChatUnavailable(agent.chat_hold);
   const roleName = workforceRoleShortName(role);
   if (!agent.enabled) throw new AppError("agent_unavailable", `${roleName} isn't enabled for your workspace.`);
   try {
@@ -2867,12 +2886,8 @@ async function ensureAgentReady(ctx: OrgContext, role: WorkforceRoleKey) {
         : `${roleName} is offline right now. Please try again shortly.`;
     throw new AppError("agent_unavailable", msg);
   }
-  try {
-    await assertAgentRunPreflight(agent.id, ctx.org.orgId, { requireFreshInventory: true });
-  } catch (err) {
-    if (err instanceof AgentRunNotReadyError) throw new AppError("agent_unavailable", err.message);
-    throw err;
-  }
+  // The caller verifies fresh inventory immediately after this refresh. Avoid repeating
+  // the same transaction twice in succession for every turn.
   return agent;
 }
 
@@ -2912,8 +2927,9 @@ async function createInferenceOnlyChatRun(
     );
     await db.query("update chat_messages set run_id = $2 where id = $1", [msg[0].id, run[0].id]);
     await db.query("update chat_conversations set last_message_at = now() where id = $1", [prepared.conversationId]);
-    await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: agent.id, kind: "agent_message" });
+    const usageEventId = await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: agent.id, kind: "agent_message" });
     return {
+      usageEventId,
       assistantMessageId: msg[0].id,
       runId: run[0].id,
       instructions: runInstructions.instructions,
@@ -2963,6 +2979,8 @@ const REGENERATE_REVIEWED_STEP_NOTICE = "That request is handled by a reviewed s
 function isReviewedStepRequest(role: WorkforceRoleKey, content: string, displayName: string): boolean {
   return Boolean(
     isAutomationBuilderRequest(content)
+      || (role === "growth_partner" && parseGrowthPartnerMemoryCommand(content).kind !== "none")
+      || parseWorkforceChatOutboundControlIntent(role, content).kind !== "none"
       || workforceChatRefusal(role, content, displayName)
       || explicitlyAddressedWorkforceRole(role, content)
       || parseWorkforceChatCrmIntent(role, content).kind !== "none"
@@ -3039,8 +3057,8 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
   // Unified chat may use only the one verified tenant thread. It never falls through to the
   // legacy path that creates role-private conversations.
   const growthPartnerThread = input.agentRole === "growth_partner"
-    ? await withUser(ctx.user.id, async (db) => (await db.query<{ partnerId: string; conversationId: string }>(
-      `select p.id as "partnerId", c.id as "conversationId"
+    ? await withUser(ctx.user.id, async (db) => (await db.query<{ partnerId: string; conversationId: string; chat_hold: PartnerChatHold | null }>(
+      `select p.id as "partnerId", c.id as "conversationId", ${PARTNER_CHAT_HOLD_SQL} as chat_hold
        from ai_growth_partners p
        join chat_conversations c on c.growth_partner_id = p.id and c.org_id = p.org_id
        join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id
@@ -3056,32 +3074,46 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
   if (growthPartnerThread && input.conversationId && input.conversationId !== growthPartnerThread.conversationId) {
     throw new AppError("not_found", "Conversation not found.");
   }
+  if (growthPartnerThread?.chat_hold) throw new PartnerChatUnavailable(growthPartnerThread.chat_hold);
 
   // 1. Persist the user's turn under row-level security.
   const prepared = await withUser(ctx.user.id, async (db) => {
     let conversationId = input.conversationId ?? growthPartnerThread?.conversationId ?? null;
     let userContent: string;
     let userMessageId: string | null = null;
+    let questionId: string;
+    let previousRunId: string | null = null;
     let anchorTime: Date | null = null;
 
     if (input.regenerateMessageId) {
       // Only a reply a model wrote (it has a run) can be asked again. A refusal, a preview, a saved schedule or a job acknowledgement was written by the server and has no run:
       // asking the model to answer that question again would skip the reviewed step that handled it the first time.
-      const { rows } = await db.query<{ conversation_id: string; created_at: Date }>(
-        `select m.conversation_id, m.created_at from chat_messages m
+      const { rows } = await db.query<{ conversation_id: string; run_id: string }>(
+        `select m.conversation_id, m.run_id from chat_messages m
          join chat_conversations c on c.id = m.conversation_id
+         join agent_runs r on r.id = m.run_id and r.org_id = m.org_id and r.assistant_message_id = m.id
          where m.id = $1 and m.role = 'assistant' and m.run_id is not null and m.status in ('complete', 'failed', 'cancelled')
+           and r.user_id = $5 and r.purpose = 'chat' and r.conversation_id = m.conversation_id
+           and r.status not in ('queued', 'running')
+           and coalesce(m.error_code, '') not in ('persistence_unconfirmed', 'tool_scope_violation')
            and m.org_id = $3 and c.agent_instance_id = $2 and c.growth_partner_id is not distinct from $4 and c.deleted_at is null`,
-        [input.regenerateMessageId, agent.id, ctx.org.orgId, growthPartnerThread?.partnerId ?? null],
+        [input.regenerateMessageId, agent.id, ctx.org.orgId, growthPartnerThread?.partnerId ?? null, ctx.user.id],
       );
-      if (!rows[0]) throw new AppError("not_found", "That response can't be regenerated.");
+      if (!rows[0] || (conversationId && rows[0].conversation_id !== conversationId)) {
+        throw new AppError("not_found", "That response can't be regenerated. Refresh the conversation before trying again.");
+      }
       conversationId = rows[0].conversation_id;
+      previousRunId = rows[0].run_id;
+      // Concurrent turns can be interleaved, even for one sender. Never infer a question from timestamps.
       const { rows: prev } = await db.query<{ id: string; content: string; created_at: Date }>(
-        `select id, content, created_at from chat_messages where conversation_id = $1 and role = 'user' and created_at <= $2
-         order by created_at desc limit 1`,
-        [conversationId, rows[0].created_at],
+        `select id, content, created_at from chat_messages where conversation_id = $1 and role = 'user'
+         and run_id = $2 and author_user_id = $3 and org_id = $4 and status = 'complete' limit 2`,
+        [conversationId, previousRunId, ctx.user.id, ctx.org.orgId],
       );
-      if (!prev[0]) throw new AppError("not_found", "There's no question to answer again.");
+      if (prev.length !== 1 || !prev[0].content.trim()) {
+        throw new AppError("conflict", "We couldn't verify the original question for this reply. Send your question as a new message.");
+      }
+      questionId = prev[0].id;
       userContent = prev[0].content;
       anchorTime = new Date(prev[0].created_at);
     } else {
@@ -3108,17 +3140,41 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
         conversationId = rows[0].id;
       }
       const clientMessageId = input.clientMessageId?.slice(0, 64) || crypto.randomUUID();
-      const { rows: existing } = await db.query<{ id: string }>(
-        "select id from chat_messages where conversation_id = $1 and client_message_id = $2",
-        [conversationId, clientMessageId],
+      // Recheck the binding and hold in the same statement as the insert. A hold
+      // produces no eligible row. A repeated client ID produces a row with no ID.
+      const { rows } = await db.query<{ id: string | null; created_at: Date }>(
+        `with eligible as (
+           select $1::uuid as conversation_id where $6::uuid is null or exists (
+             select 1 from ai_growth_partners p
+             join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id
+             join chat_conversations c on c.growth_partner_id = p.id and c.org_id = p.org_id and c.agent_instance_id = a.id
+             where p.id = $6 and p.org_id = $2 and c.id = $1 and c.deleted_at is null
+               and a.id = $7 and a.role_key = 'growth_partner' and (${PARTNER_CHAT_HOLD_SQL}) is null
+           )
+         ), inserted as (
+           insert into chat_messages (conversation_id, org_id, role, content, client_message_id, author_user_id)
+           select conversation_id, $2, 'user', $3, $4, $5 from eligible where true
+           on conflict (conversation_id, client_message_id) do nothing returning id, created_at
+         ) select inserted.id, inserted.created_at from eligible left join inserted on true`,
+        [conversationId, ctx.org.orgId, content, clientMessageId, ctx.user.id, growthPartnerThread?.partnerId ?? null, agent.id],
       );
-      if (existing[0]) throw new AppError("conflict", "This message was already sent.");
-      const { rows } = await db.query<{ id: string; created_at: Date }>(
-        `insert into chat_messages (conversation_id, org_id, role, content, client_message_id, author_user_id)
-         values ($1, $2, 'user', $3, $4, $5) returning id, created_at`,
-        [conversationId, ctx.org.orgId, content, clientMessageId, ctx.user.id],
-      );
-      userMessageId = rows[0].id;
+      if (!rows[0]) throw new PartnerChatUnavailable("partner_changed");
+      if (!rows[0].id) {
+        // The insert can have committed even if the browser never saw headers.
+        // A collision alone does not prove that this member's exact draft was saved.
+        if (growthPartnerThread && input.conversationId === conversationId && input.clientMessageId === clientMessageId) {
+          const saved = await db.query<{ id: string }>(
+            `select id from chat_messages where org_id = $1 and conversation_id = $2 and author_user_id = $3
+               and client_message_id = $4 and role = 'user' and status = 'complete' and content = $5`,
+            [ctx.org.orgId, conversationId, ctx.user.id, clientMessageId, content],
+          );
+          if (saved.rows[0]) throw new SavedQuestionConflict(conversationId, clientMessageId, saved.rows[0].id);
+          throw new AppError("conflict", "This message ID is already in use. Check the saved conversation before trying again.");
+        }
+        throw new AppError("conflict", "This message was already sent.");
+      }
+      questionId = rows[0].id;
+      userMessageId = questionId;
       anchorTime = new Date(rows[0].created_at);
     }
 
@@ -3134,6 +3190,8 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
     return {
       conversationId: conversationId as string,
       userMessageId,
+      questionId,
+      previousRunId,
       userContent,
       // The commands stay in the visible transcript, but must not re-enter future model context.
       history: hist
@@ -3146,7 +3204,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
   if (inferenceOnly) {
     const setup = await createInferenceOnlyChatRun(ctx, agent, input.agentRole, prepared);
     const abort = new AbortController();
-    openChannel(setup.runId, ctx.user.id, abort);
+    openChannel(setup.runId, ctx, abort);
     publish(setup.runId, {
       type: "ready",
       conversationId: prepared.conversationId,
@@ -3155,8 +3213,9 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
       runId: setup.runId,
       evidence: classifyModelTurn([], new Date().toISOString()),
     });
-    void executeRun({
+    launchChatRun({
       runId: setup.runId,
+      usageEventId: setup.usageEventId,
       orgId: ctx.org.orgId,
       agentId: agent.id,
       configVersionId: setup.versionId,
@@ -3700,6 +3759,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
         blockedReason: null;
         assistantMessageId: string;
         runId: string;
+        usageEventId: string;
         instructions: string;
         conn: HermesConnection;
         idempotencyKey: string;
@@ -3716,12 +3776,6 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
   const modelEvidence = classifyModelTurn(workspaceEvidence.evidence.sections, workspaceEvidence.evidence.generatedAt);
 
   const setup: ChatSetupResult = await withSystem(async (db) => {
-    if (input.regenerateMessageId) {
-      await db.query("update chat_messages set status = 'superseded' where id = $1 and conversation_id = $2", [
-        input.regenerateMessageId,
-        prepared.conversationId,
-      ]);
-    }
     const runInstructions = await buildRunInstructions(db, ctx.org.orgId, agent.id, input.agentRole === "growth_partner" ? prepared.userContent : "");
     let instructions: string;
     let knowledgeEntryIds = runInstructions.knowledgeEntryIds;
@@ -3752,6 +3806,14 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
     }
     const conn = await loadConnection(db, agent.id);
     if (!conn) throw new AppError("agent_unavailable", input.agentRole === "growth_partner" ? "Your AI Growth Partner isn't connected yet." : "This employee isn't connected yet.");
+    if (input.regenerateMessageId) {
+      const original = await db.query(
+        `update chat_messages set status = 'superseded'
+         where id = $1 and conversation_id = $2 and run_id = $3 and status in ('complete', 'failed', 'cancelled')`,
+        [input.regenerateMessageId, prepared.conversationId, prepared.previousRunId],
+      );
+      if (!original.rowCount) throw new AppError("conflict", "This response was already retried. Refresh the conversation.");
+    }
     const { rows: msg } = await db.query<{ id: string }>(
       "insert into chat_messages (conversation_id, org_id, role, content, status, evidence) values ($1, $2, 'assistant', '', 'streaming', $3::jsonb) returning id",
       [prepared.conversationId, ctx.org.orgId, JSON.stringify(modelEvidence)],
@@ -3763,11 +3825,19 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
        values ($1, $2, $3, $4, $5, 'chat', $6, 'queued', $7) returning id`,
       [ctx.org.orgId, agent.id, prepared.conversationId, msg[0].id, ctx.user.id, idempotencyKey, runInstructions.versionId],
     );
-    await db.query("update chat_messages set run_id = $2 where id = $1", [msg[0].id, run[0].id]);
+    // Keep the question and its current model reply on the same run. A retry transfers that
+    // link atomically, while every superseded assistant row retains its own historical run.
+    const linked = await db.query(
+      `update chat_messages set run_id = $2 where conversation_id = $3 and org_id = $4
+       and (id = $1 or (id = $5 and role = 'user' and author_user_id = $6 and run_id is not distinct from $7))`,
+      [msg[0].id, run[0].id, prepared.conversationId, ctx.org.orgId, prepared.questionId, ctx.user.id, prepared.previousRunId],
+    );
+    if (linked.rowCount !== 2) throw new AppError("conflict", "The conversation changed. Refresh before sending again.");
     await db.query("update chat_conversations set last_message_at = now() where id = $1", [prepared.conversationId]);
-    await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: agent.id, kind: "agent_message" });
+    const usageEventId = await recordUsage(db, { orgId: ctx.org.orgId, userId: ctx.user.id, agentId: agent.id, kind: "agent_message" });
     return {
       blockedReason: null,
+      usageEventId,
       assistantMessageId: msg[0].id,
       runId: run[0].id,
       instructions,
@@ -3823,7 +3893,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
   });
 
   const abort = new AbortController();
-  openChannel(setup.runId, ctx.user.id, abort);
+  openChannel(setup.runId, ctx, abort);
   publish(setup.runId, {
     type: "ready",
     conversationId: prepared.conversationId,
@@ -3834,8 +3904,9 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
   });
 
   // 3. Start the Hermes run and consume it in the background.
-  void executeRun({
+  launchChatRun({
     runId: setup.runId,
+    usageEventId: setup.usageEventId,
     orgId: ctx.org.orgId,
     agentId: agent.id,
     configVersionId: setup.versionId,
@@ -3867,6 +3938,7 @@ export async function sendChatMessage(ctx: OrgContext, input: SendInput): Promis
 
 interface ExecuteRunInput {
   runId: string;
+  usageEventId: string;
   orgId: string;
   agentId: string;
   configVersionId: string | null;
@@ -3891,11 +3963,17 @@ const FRIENDLY_FAILURE: Record<string, string> = {
   run_failed: "The previous role profile couldn't finish this request.",
   interrupted: "The AI service restarted while answering. Please try again.",
   stream_ended: "The response ended unexpectedly.",
+  empty_response: "The response ended without an answer. Please try again.",
+  persistence_unconfirmed: "We couldn't confirm the saved reply. Refresh the conversation before trying again.",
+  tool_scope_violation: "The response stopped because it requested an unavailable tool. Contact support to check the connection.",
 };
 
 export function friendlyChatFailure(errorCode: string, agentRole: WorkforceRoleKey): string {
   if (agentRole === "growth_partner") {
     const partnerFailure: Record<string, string> = {
+      partner_paused: "Your AI Growth Partner is paused. You can still review saved messages.",
+      partner_migration: "Review previous profiles in the Control Center before asking your Partner a new question.",
+      partner_changed: "Your Partner connection changed. Review setup before trying again.",
       start_failed: "Your AI Growth Partner couldn't start working on this. Please try again.",
       connection_lost: "The connection to your AI Growth Partner dropped before it finished.",
       run_failed: "Your AI Growth Partner couldn't finish this request.",
@@ -3909,11 +3987,39 @@ export function approvalRequestedBody(agentRole: WorkforceRoleKey): string {
   return agentRole === "growth_partner" ? "Your AI Growth Partner is waiting for your approval." : "A previous role profile is waiting for approval.";
 }
 
-async function safeDb(fn: (db: Queryable) => Promise<unknown>) {
+async function safeDb<T>(fn: (db: Queryable) => Promise<T>): Promise<T | undefined> {
   try {
-    await withSystem(fn);
+    return await withSystem(fn);
   } catch (err) {
-    if (process.env.NODE_ENV !== "test") console.error("[iacquire] chat persistence error", err);
+    if (process.env.NODE_ENV !== "test") logSafeServerDiagnostic("chat persistence error", err, "chat.persist");
+  }
+}
+
+/** Start now for streaming. Keep that same promise alive if the browser leaves before the reply is saved. */
+function launchChatRun(r: ExecuteRunInput) {
+  const completion = executeRun(r).catch((error) => {
+    logSafeServerDiagnostic("chat run failed", error, "chat.run");
+    publish(r.runId, { type: "error", code: "persistence_unconfirmed", message: FRIENDLY_FAILURE.persistence_unconfirmed, retryable: false });
+  });
+  try {
+    after(() => completion);
+  } catch (error) {
+    // Tests and standalone scripts have no Next request lifecycle. Never dispatch a second run.
+    if (process.env.NODE_ENV === "production") logSafeServerDiagnostic("chat lifetime registration failed", error, "chat.after");
+  }
+}
+
+function transientReadFailure(error: unknown) {
+  return error instanceof HermesError && ["unreachable", "timeout", "upstream"].includes(error.kind);
+}
+
+async function* chatEvents(r: ExecuteRunInput, runId: string, canPoll: boolean) {
+  try {
+    yield* streamRunEvents(r.conn, runId, r.abort.signal);
+  } catch (error) {
+    // An interrupted transport may fall back to the authenticated status endpoint for this run.
+    // Credential, identity and contract failures must never be treated as a dropped connection.
+    if (!canPoll || r.abort.signal.aborted || !transientReadFailure(error)) throw error;
   }
 }
 
@@ -3928,20 +4034,40 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
     status: "completed" | "failed" | "cancelled" | "timeout" | "interrupted",
     opts: { content?: string; errorCode?: string; usage?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null },
   ) => {
-    const modelText = opts.content ?? content;
+    const modelText = (opts.content ?? content).slice(0, MAX_REPLY);
+    if (status === "completed" && !modelText.trim()) {
+      status = "failed";
+      opts = { ...opts, errorCode: "empty_response" };
+    }
     // A client's employee cannot book, send or change anything, so a finished reply that says it did is wrong. Its words are kept; a plain line says nothing was done, and the
     // kinds of action it claimed (never the sentence) are recorded. The agency's own employees are left to their real tools and approvals.
     let correctedMarker = undefined as EvidenceMarker | undefined;
     const claimed = status === "completed" && !r.inferenceOnly && r.conn.orgKind === "client" ? findUnbackedActionClaims(modelText) : [];
-    const finalContent = claimed.length ? withActionClaimCorrection(modelText) : modelText;
+    const finalContent = claimed.length ? withActionClaimCorrection(modelText.slice(0, MAX_REPLY - ACTION_CLAIM_CORRECTION.length - 2)) : modelText;
     const messageStatus = status === "completed" ? "complete" : status === "cancelled" ? "cancelled" : "failed";
-    await safeDb(async (db) => {
-      await db.query("update chat_messages set content = $2, status = $3, error_code = $4 where id = $1", [
-        r.assistantMessageId,
-        finalContent.slice(0, 64000),
-        messageStatus,
-        opts.errorCode ?? null,
-      ]);
+    const saved = await safeDb(async (db) => {
+      // A Stop request may have landed on a different server while the provider was answering.
+      // Claim the terminal transition first so a late response cannot undo that decision.
+      const updated = await db.query(
+        `update agent_runs set status = $2, finished_at = now(), error_code = $3, error_message = $4,
+           input_tokens = $5, output_tokens = $6, total_tokens = $7
+         where id = $1 and org_id = $8 and assistant_message_id = $9 and status in ('queued', 'running')`,
+        [
+          r.runId, status, opts.errorCode ?? null, opts.errorCode ? friendlyChatFailure(opts.errorCode, r.agentRole) : null,
+          opts.usage?.inputTokens ?? null, opts.usage?.outputTokens ?? null, opts.usage?.totalTokens ?? null, r.orgId, r.assistantMessageId,
+        ],
+      );
+      if (!updated.rowCount) {
+        const { rows } = await db.query<{ status: string }>("select status from agent_runs where id = $1 and org_id = $2", [r.runId, r.orgId]);
+        return rows[0]?.status === "cancelled" ? "cancelled" : "interrupted";
+      }
+      const message = await db.query(
+        `update chat_messages m set content = $2, status = $3, error_code = $4
+         where m.id = $1 and m.org_id = $5 and m.run_id = $6 and m.status = 'streaming'
+           and exists (select 1 from chat_conversations c where c.id = m.conversation_id and c.deleted_at is null)`,
+        [r.assistantMessageId, finalContent, messageStatus, opts.errorCode ?? null, r.orgId, r.runId],
+      );
+      if (!message.rowCount) return "interrupted";
       if (claimed.length) {
         // The marker was stored with the placeholder row and the application role cannot change it; this is the server's own connection.
         const { rows: stored } = await db.query<{ evidence: unknown }>("select evidence from chat_messages where id = $1 and org_id = $2", [r.assistantMessageId, r.orgId]);
@@ -3965,33 +4091,30 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
           metadata: { role: r.agentRole, messageId: r.assistantMessageId, categories: claimed },
         }, db);
       }
-      await db.query(
-        `update agent_runs set status = $2, finished_at = now(), error_code = $3, error_message = $4,
-           input_tokens = $5, output_tokens = $6, total_tokens = $7 where id = $1`,
-        [
-          r.runId,
-          status,
-          opts.errorCode ?? null,
-          opts.errorCode ? friendlyChatFailure(opts.errorCode, r.agentRole) : null,
-          opts.usage?.inputTokens ?? null,
-          opts.usage?.outputTokens ?? null,
-          opts.usage?.totalTokens ?? null,
-        ],
-      );
       await db.query("update tool_executions set status = 'failed', finished_at = now() where run_id = $1 and status = 'started'", [r.runId]);
       await db.query("update chat_conversations set last_message_at = now() where id = $1", [r.conversationId]);
       if (opts.usage && (opts.usage.inputTokens || opts.usage.outputTokens)) {
+        // Concurrent turns can finish in any order. Update only the usage event created with this run.
         await db.query(
-          `update usage_events set input_tokens = $2, output_tokens = $3 where id = (
-             select id from usage_events where org_id = $1 and agent_instance_id = $4 and kind = 'agent_message'
-             and input_tokens is null order by created_at desc limit 1)`,
-          [r.orgId, opts.usage.inputTokens, opts.usage.outputTokens, r.agentId],
+          `update usage_events set input_tokens = $2, output_tokens = $3
+           where id = $1 and org_id = $4 and agent_instance_id = $5 and user_id = $6 and kind = 'agent_message'`,
+          [r.usageEventId, opts.usage.inputTokens, opts.usage.outputTokens, r.orgId, r.agentId, r.userId],
         );
       }
       if (status !== "completed" && status !== "cancelled") {
         await recordUsage(db, { orgId: r.orgId, userId: r.userId, agentId: r.agentId, kind: "agent_run_failed" });
       }
+      return "saved";
     });
+    if (saved === "cancelled") {
+      publish(r.runId, { type: "cancelled", content: "" });
+      return;
+    }
+    if (saved !== "saved") {
+      const code = saved === "interrupted" ? "interrupted" : "persistence_unconfirmed";
+      publish(r.runId, { type: "error", code, message: FRIENDLY_FAILURE[code], retryable: false });
+      return;
+    }
     if (status === "completed") publish(r.runId, { type: "done", content: finalContent, ...(correctedMarker ? { evidence: correctedMarker } : {}) });
     else if (status === "cancelled") publish(r.runId, { type: "cancelled", content: finalContent });
     else
@@ -3999,12 +4122,13 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
         type: "error",
         code: opts.errorCode ?? "run_failed",
         message: friendlyChatFailure(opts.errorCode ?? "run_failed", r.agentRole),
-        retryable: true,
+        retryable: opts.errorCode !== "tool_scope_violation" && opts.errorCode !== "persistence_unconfirmed",
       });
   };
 
   const wait = (ms: number) =>
     new Promise<void>((resolve) => {
+      if (r.abort.signal.aborted) return resolve();
       const done = () => {
         clearTimeout(timer);
         r.abort.signal.removeEventListener("abort", done);
@@ -4016,7 +4140,15 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
 
   if (r.inferenceOnly) {
     try {
-      await safeDb((db) => db.query("update agent_runs set status = 'running' where id = $1", [r.runId]));
+      const running = await withSystem((db) => db.query(
+        "update agent_runs set status = 'running' where id = $1 and org_id = $2 and status = 'queued'",
+        [r.runId, r.orgId],
+      ));
+      if (!running.rowCount) {
+        await finish("cancelled", {});
+        return;
+      }
+      r.abort.signal.throwIfAborted();
       if (!isAgentRoleKey(r.agentRole)) throw new Error("Restricted inference requires a legacy internal employee role.");
       if (typeof r.request.instructions !== "string" || !r.request.instructions.trim()) {
         throw new Error("Restricted inference instructions are unavailable.");
@@ -4086,21 +4218,27 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
       }).catch(() => undefined);
       await finish("failed", { errorCode: "inference_only_unavailable" });
       return;
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
-  // Providers that do not advertise SSE still expose GET /v1/runs/{id}. In that case show an honest processing
-  // state and render the completed output once; the browser UI already handles a response with no deltas.
+  // Read the accepted run only. A dropped connection never triggers a second paid submission.
   const pollUntilComplete = async (runId: string) => {
     publish(r.runId, { type: "activity", label: "Waiting for the complete response…" });
+    let transientFailures = 0;
     for (;;) {
-      if (r.abort.signal.aborted) {
-        await stopRun(r.conn, runId).catch(() => undefined);
-        const reason = String((r.abort.signal.reason as Error | undefined)?.message ?? "");
-        await finish(reason === "timeout" ? "timeout" : "cancelled", reason === "timeout" ? { errorCode: "timeout" } : {});
-        return;
+      r.abort.signal.throwIfAborted();
+      let status;
+      try {
+        status = await getRunStatus(r.conn, runId, r.abort.signal);
+        transientFailures = 0;
+      } catch (error) {
+        if (r.abort.signal.aborted || !transientReadFailure(error) || ++transientFailures > 2) throw error;
+        await wait(500 * transientFailures);
+        continue;
       }
-      const status = await getRunStatus(r.conn, runId);
+      r.abort.signal.throwIfAborted();
       if (status.status === "completed") {
         await finish("completed", { content: status.output ?? "", usage: status.usage });
         return;
@@ -4113,7 +4251,7 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
         await finish("cancelled", {});
         return;
       }
-      if (status.status === "interrupted") {
+      if (status.status === "interrupted" || status.status === "unknown") {
         await finish("interrupted", { errorCode: "interrupted" });
         return;
       }
@@ -4122,9 +4260,10 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
   };
 
   try {
+    const growthPartnerRun = r.agentRole === "growth_partner" && r.conn.orgKind === "client";
     let startedRunId = "";
     try {
-      const growthPartnerRun = r.agentRole === "growth_partner" && r.conn.orgKind === "client";
+      r.abort.signal.throwIfAborted();
       const request: StartRunInput = growthPartnerRun ? {
         input: redactSecrets(r.request.input),
         instructions: r.request.instructions,
@@ -4134,39 +4273,89 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
       const started = await startAgentRun(r.agentId, r.orgId, r.conn, request, {
         expectedConfigVersionId: r.configVersionId,
         ...(growthPartnerRun ? { toolScope: "no_tools" as const } : {}),
+        assertStillQueued: async () => {
+          r.abort.signal.throwIfAborted();
+          // A different instance may have handled Stop while this instance was verifying the profile.
+          const queued = await readSystem((db) => db.query<{ linked: boolean; chat_hold: PartnerChatHold | null }>(
+            `select a.id is not null as linked, ${PARTNER_CHAT_HOLD_SQL} as chat_hold
+             from agent_runs r join chat_conversations c on c.id = r.conversation_id and c.org_id = r.org_id
+             left join ai_growth_partners p on p.id = c.growth_partner_id and p.org_id = r.org_id and p.runtime_agent_instance_id = r.agent_instance_id
+             left join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = r.org_id
+               and a.id = c.agent_instance_id and a.role_key = 'growth_partner'
+             where r.id = $1 and r.org_id = $2 and r.status = 'queued' and c.deleted_at is null`,
+            [r.runId, r.orgId],
+          ));
+          if (!queued.rows.length) r.abort.abort(new Error("stopped_by_user"));
+          r.abort.signal.throwIfAborted();
+          if (growthPartnerRun && !queued.rows[0].linked) throw new PartnerChatUnavailable("partner_changed");
+          if (growthPartnerRun && queued.rows[0].chat_hold) throw new PartnerChatUnavailable(queued.rows[0].chat_hold);
+        },
       });
       startedRunId = started.runId;
       hermesRunId = startedRunId;
     } catch (err) {
+      if (r.abort.signal.aborted) throw err;
+      if (err instanceof PartnerChatUnavailable) {
+        await finish("failed", { errorCode: err.reason });
+        return;
+      }
       if (err instanceof HermesError && ["unreachable", "auth_failed", "not_found", "timeout"].includes(err.kind)) {
         await markAgentDegraded(r.agentId, err.message);
       }
       await finish("failed", { errorCode: "start_failed" });
       return;
     }
-    await safeDb(async (db) => {
-      await db.query("update agent_runs set status = 'running', hermes_run_id = $2 where id = $1", [r.runId, hermesRunId]);
+    r.abort.signal.throwIfAborted();
+    const running = await safeDb(async (db) => {
+      const started = await db.query(
+        "update agent_runs set status = 'running', hermes_run_id = $2 where id = $1 and org_id = $3 and status = 'queued'",
+        [r.runId, hermesRunId, r.orgId],
+      );
+      if (!started.rowCount) return false;
       if (r.knowledgeEntryIds?.length || r.knowledgeDocumentIds?.length) {
         await markEmployeeKnowledgeUsed(db, r.orgId, r.agentId, r.knowledgeEntryIds ?? [], r.knowledgeDocumentIds ?? []);
       }
+      return true;
     });
-
-    let supportsEvents = true;
-    try {
-      supportsEvents = (await getCapabilities(r.conn)).supportsEvents;
-    } catch {
-      // If capability discovery fails now, try the event stream; it has its own error handling.
-    }
-    if (!supportsEvents) {
-      await pollUntilComplete(startedRunId);
+    if (!running) {
+      // A cancellation won the race with dispatch, or we could not persist the provider's ID.
+      await stopRun(r.conn, startedRunId).catch(() => undefined);
+      if (running === false) await finish("cancelled", {});
+      else await finish("failed", { errorCode: "persistence_unconfirmed" });
       return;
     }
 
-    for await (const ev of streamRunEvents(r.conn, startedRunId, r.abort.signal)) {
+    let supportsEvents = true;
+    let supportsStatus = false;
+    try {
+      const capabilities = await getCapabilities(r.conn);
+      supportsEvents = capabilities.supportsEvents;
+      supportsStatus = capabilities.supportsStatus;
+    } catch {
+      // If capability discovery fails now, try the event stream; it has its own error handling.
+    }
+    r.abort.signal.throwIfAborted();
+    if (!supportsEvents) {
+      if (supportsStatus) await pollUntilComplete(startedRunId);
+      else await finish("failed", { errorCode: "stream_ended" });
+      return;
+    }
+
+    for await (const ev of chatEvents(r, startedRunId, supportsStatus)) {
+      r.abort.signal.throwIfAborted();
+      if (growthPartnerRun && (ev.type === "tool_started" || ev.type === "tool_completed" || ev.type === "approval_request")) {
+        // This profile accepted a no-tools turn. Do not convert an unexpected request into an actionable approval.
+        await stopRun(r.conn, startedRunId).catch(() => undefined);
+        await markAgentDegraded(r.agentId, FRIENDLY_FAILURE.tool_scope_violation);
+        await finish("failed", { content: "", errorCode: "tool_scope_violation" });
+        return;
+      }
       switch (ev.type) {
         case "delta": {
-          content += ev.text;
-          publish(r.runId, { type: "delta", text: ev.text });
+          const text = ev.text.slice(0, MAX_REPLY - content.length);
+          if (!text) break;
+          content += text;
+          publish(r.runId, { type: "delta", text });
           if (Date.now() - lastPersist > 1500) {
             lastPersist = Date.now();
             const snapshot = content;
@@ -4260,7 +4449,9 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
           break;
       }
     }
-    await finish("failed", { errorCode: "stream_ended" });
+    r.abort.signal.throwIfAborted();
+    if (supportsStatus) await pollUntilComplete(startedRunId);
+    else await finish("failed", { errorCode: "stream_ended" });
   } catch (err) {
     const reason = r.abort.signal.aborted ? String((r.abort.signal.reason as Error | undefined)?.message ?? "") : "";
     if (reason === "stopped_by_user" || reason === "timeout") {
@@ -4280,22 +4471,33 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
 /** Stops a run the signed-in user started. */
 export async function stopChatRun(ctx: OrgContext, runId: string): Promise<void> {
   const run = await withUser(ctx.user.id, async (db) => {
-    const { rows } = await db.query<{ id: string; user_id: string; status: string; hermes_run_id: string | null; agent_instance_id: string }>(
-      "select id, user_id, status, hermes_run_id, agent_instance_id from agent_runs where id = $1 and org_id = $2",
+    const { rows } = await db.query<{ user_id: string; status: string; agent_instance_id: string }>(
+      "select user_id, status, agent_instance_id from agent_runs where id = $1 and org_id = $2 and purpose = 'chat'",
       [runId, ctx.org.orgId],
     );
     return rows[0];
   });
   if (!run || run.user_id !== ctx.user.id) throw new AppError("not_found", "Run not found.");
   if (!["queued", "running"].includes(run.status)) return;
-  if (abortChannel(runId)) return;
-  // The run is not attached to this server process (e.g. after a restart): ask Hermes directly.
-  const conn = await withSystem((db) => loadConnection(db, run.agent_instance_id));
-  if (conn && run.hermes_run_id) await stopRun(conn, run.hermes_run_id).catch(() => undefined);
-  await withSystem(async (db) => {
-    await db.query("update agent_runs set status = 'cancelled', finished_at = now() where id = $1 and status in ('queued', 'running')", [runId]);
-    await db.query("update chat_messages set status = 'cancelled' where run_id = $1 and status = 'streaming'", [runId]);
+  if (abortChannel(runId, ctx)) return;
+  // On a different instance, claim cancellation before calling the provider. The run may have
+  // moved from queued to running since the owner check, so use the ID returned by this update.
+  const providerId = await withSystem(async (db) => {
+    const { rows } = await db.query<{ hermes_run_id: string | null }>(
+      `update agent_runs set status = 'cancelled', finished_at = now()
+       where id = $1 and org_id = $2 and user_id = $3 and purpose = 'chat' and status in ('queued', 'running')
+       returning hermes_run_id`,
+      [runId, ctx.org.orgId, ctx.user.id],
+    );
+    if (!rows.length) return null;
+    await db.query("update chat_messages set status = 'cancelled' where run_id = $1 and org_id = $2 and status = 'streaming'", [runId, ctx.org.orgId]);
+    await db.query("update tool_executions set status = 'failed', finished_at = now() where run_id = $1 and org_id = $2 and status = 'started'", [runId, ctx.org.orgId]);
+    return rows[0].hermes_run_id;
   });
+  if (providerId) {
+    const conn = await withSystem((db) => loadConnection(db, run.agent_instance_id));
+    if (conn) await stopRun(conn, providerId).catch(() => undefined);
+  }
 }
 
 /** Marks runs that were in flight when the server stopped, so nothing is shown as still running. */

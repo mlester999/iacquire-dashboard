@@ -59,7 +59,7 @@ vi.mock("@/components/ui/primitives", async () => {
 const ORG = "11111111-1111-4111-8111-111111111111";
 const data = (over: Partial<RuntimeControlsData> = {}): RuntimeControlsData => ({
   orgId: ORG,
-  flags: { provisioner: true, deprovision: true, clientTools: true },
+  flags: { provisioner: true, workerConfigured: true, deprovision: true, clientTools: true, clientProposals: true, signingConfigured: true },
   tiers: { tools: false, proposals: false },
   profiles: [
     { id: "a1", name: "AI Growth Partner", enabled: true, hasProfile: true },
@@ -98,8 +98,35 @@ describe("who sees the controls", () => {
 });
 
 describe("a control behind a switch that is off", () => {
+  it("distinguishes workspace access from deployment configuration without promising a connected worker", () => {
+    const fixture = data({ tiers: { tools: true, proposals: true } });
+    const view = render(<RuntimeControls data={{ ...fixture, flags: { ...fixture.flags, workerConfigured: false, signingConfigured: false } }} />);
+    const section = screen.getByRole("region", { name: "Runtime configuration" });
+    expect(within(section).getByText("Worker setup incomplete")).toBeTruthy();
+    expect(within(section).getByText("Signing setup incomplete")).toBeTruthy();
+    expect(within(section).getByText("Requires business tools")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Synchronize: The whole client runtime" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "Retry setup: AI Growth Partner" }));
+    expect(screen.getByRole("dialog").textContent).toContain("cannot process the new request");
+    view.rerender(<RuntimeControls data={{ ...fixture, orgId: "other-tenant" }} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getAllByText("Configured")).toHaveLength(3);
+    expect(mocks.requeue).not.toHaveBeenCalled();
+  });
+
+  it("does not confirm a stale change after the tier has already switched", () => {
+    const view = render(<RuntimeControls data={data()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Turn on: Business tools (reads)" }));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/Reason/), { target: { value: "A reviewed change" } });
+    view.rerender(<RuntimeControls data={data({ tiers: { tools: true, proposals: false } })} />);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Turn on" }));
+    expect(mocks.tiers).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toContain("workspace settings changed");
+  });
+
   it("is disabled with the reason beside it and cannot be pressed", () => {
-    render(<RuntimeControls data={data({ flags: { provisioner: false, deprovision: false, clientTools: false } })} />);
+    render(<RuntimeControls data={data({ flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false, signingConfigured: false } })} />);
     for (const name of ["Contain: AI Growth Partner", "Contain: Previous profile · Lead Hunter", "Synchronize: The whole client runtime", "Turn on: Business tools (reads)", "Turn on: Change proposals"]) {
       const button = screen.getByRole("button", { name }) as HTMLButtonElement;
       expect(button.disabled, name).toBe(true);
@@ -111,7 +138,7 @@ describe("a control behind a switch that is off", () => {
   });
 
   it("leaves the controls that do not depend on a switch usable", () => {
-    render(<RuntimeControls data={data({ flags: { provisioner: false, deprovision: false, clientTools: false } })} />);
+    render(<RuntimeControls data={data({ flags: { provisioner: false, workerConfigured: false, deprovision: false, clientTools: false, clientProposals: false, signingConfigured: false } })} />);
     expect((screen.getByRole("button", { name: "End access: All business-tool access" }) as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByRole("button", { name: "Retry setup: AI Growth Partner" }) as HTMLButtonElement).disabled).toBe(false);
   });
@@ -165,11 +192,15 @@ describe("pressing a control", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
-  it("reports a server that could not be reached as not done, never as a success", async () => {
+  it("asks the admin to check an unconfirmed response before repeating a request", async () => {
     mocks.fleet.mockRejectedValue(new Error("network"));
     render(<RuntimeControls data={data()} />);
     await press("Synchronize: The whole client runtime", "Runtime updated today.", "Synchronize");
-    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith(expect.stringMatching(/could not be sent\. Nothing was changed/)));
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith(expect.stringMatching(/couldn’t confirm the result/)));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("before trying again");
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+    expect(mocks.fleet).toHaveBeenCalledTimes(1);
     expect(mocks.toastSuccess).not.toHaveBeenCalled();
   });
 });

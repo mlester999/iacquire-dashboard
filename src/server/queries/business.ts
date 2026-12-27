@@ -27,8 +27,8 @@ export async function getAppointments(ctx: OrgContext) {
       `select a.id, a.title, a.status, a.start_at, a.end_at, a.timezone, a.meeting_type, a.meeting_link, coalesce(nullif(c.display_name, ''), a.contact_label) as contact_label, a.synced_at,
          a.late_cancellation, a.reschedule_count, a.previous_start_at, a.conflict, a.origin, a.cancelled_at
        from appointment_refs a left join contacts c on c.id = a.contact_id and c.org_id = a.org_id
-       where a.org_id = $1 and a.start_at > now() - interval '90 days' order by a.start_at`,
-      [ctx.org.orgId],
+       where a.org_id = $1 and a.provider = $2 and a.start_at > now() - interval '90 days' order by a.start_at`,
+      [ctx.org.orgId, sources.native.appointments ? "native" : "ghl"],
     );
     const integ = await db.query<{ status: string; detail: string | null; last_checked_at: Date | null }>(
       "select status, detail, last_checked_at from integration_status where org_id = $1 and provider = 'ghl_calendar'",

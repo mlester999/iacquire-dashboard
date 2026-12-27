@@ -29,6 +29,7 @@ import { EmptyState } from "@/components/ui/primitives";
 import { InfoChip, StatusPill } from "@/components/ui/status";
 import { Panel } from "@/components/overview/panel";
 import { acknowledgeReportAction, createFindingTaskAction } from "@/app/actions/work";
+import { WorkViewContext, useWorkAction, workViewArgs } from "./use-work-action";
 import { AGENT_BY_KEY, AI_GROWTH_PARTNER_ROLE_KEY, isAgentRoleKey, workforceIdentityLabel } from "@/lib/agents";
 import {
   PROACTIVE_KIND_LABELS,
@@ -74,7 +75,8 @@ function deliveryNote(report: ProactiveReportView): { label: string; tone: "neut
 function ReportCard({ report, timeZone, focus }: { report: ProactiveReportView; timeZone: string; focus: boolean }) {
   const router = useRouter();
   const [open, setOpen] = React.useState(focus);
-  const [busy, setBusy] = React.useState<string | null>(null);
+  const [busy, run] = useWorkAction();
+  const scopeArgs = workViewArgs(React.useContext(WorkViewContext));
   const [taskIds, setTaskIds] = React.useState<Record<string, string>>({});
   const isGrowthPartner = report.employeeRole === AI_GROWTH_PARTNER_ROLE_KEY;
   const meta = report.employeeRole && isAgentRoleKey(report.employeeRole) ? AGENT_BY_KEY[report.employeeRole] : null;
@@ -87,9 +89,8 @@ function ReportCard({ report, timeZone, focus }: { report: ProactiveReportView; 
 
   const acknowledge = async () => {
     if (busy) return;
-    setBusy("acknowledge");
-    const res = await acknowledgeReportAction(report.id);
-    setBusy(null);
+    const res = await run("acknowledge", () => acknowledgeReportAction(report.id, ...scopeArgs), "Acknowledgement unconfirmed. Refresh the board to check this report.");
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success(res.data.acknowledged ? "Report acknowledged" : "Already acknowledged");
     router.refresh();
@@ -97,9 +98,9 @@ function ReportCard({ report, timeZone, focus }: { report: ProactiveReportView; 
 
   const createTask = async (findingKey: string) => {
     if (!report.jobId || busy) return;
-    setBusy(findingKey);
-    const res = await createFindingTaskAction(report.jobId, findingKey);
-    setBusy(null);
+    const jobId = report.jobId;
+    const res = await run(findingKey, () => createFindingTaskAction(jobId, findingKey, ...scopeArgs), "Task creation unconfirmed. Check CRM Tasks before trying again.");
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     setTaskIds((current) => ({ ...current, [findingKey]: res.data.taskId }));
     toast.success(res.data.created ? "Follow-up task created" : "That task already exists", {
@@ -373,9 +374,10 @@ export function ProactiveWatch({
           <p className="text-[13px] text-warning-ink">Proactive reports are unavailable right now.</p>
         ) : visible.length === 0 ? (
           <EmptyState
+            compact
             icon={<BellRing className="size-5" />}
             title="No proactive reports yet"
-            description="When a reviewed capability completes a monitoring job, its verified findings and recommended next actions appear here. Nothing is generated from an open page."
+            description="Completed monitoring jobs appear here with findings and suggested next steps. Opening this page starts no work."
           />
         ) : (
           <ul className="space-y-2">

@@ -11,9 +11,8 @@ export async function GET(_req: Request, { params }: { params: Promise<{ runId: 
   try {
     const ctx = await requireWorkforceContextOrThrow("agents.use");
     const { runId } = await params;
-    if (!/^[0-9a-f-]{36}$/i.test(runId)) return NextResponse.json({ error: "Not found." }, { status: 404 });
-    // The hub only lets the run's owner subscribe.
-    const stream = sseStream(runId, ctx.user.id);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) return NextResponse.json({ error: "Not found." }, { status: 404 });
+    const stream = sseStream(runId, ctx);
     if (!stream) return NextResponse.json({ error: "Not found." }, { status: 404 });
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" },

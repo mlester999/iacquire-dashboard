@@ -174,7 +174,7 @@ describe("Work Board", () => {
   it("shows an expired worker lease as awaiting recovery, not as active work", () => {
     render(<WorkBoard jobs={[job({ recoveryPending: true, statusLabel: "Recovery pending" })]} summary={{ ...summary, active: 0, needsAttention: 2 }} filter="all" reviewActions={reviewActions} schedules={[]} canManageSchedules={false} scheduleOperatorEnabled={false} triggers={[]} canManageTriggers={false} triggerOperatorEnabled={false} timeZone="UTC" focusJobId={null} referenceTime="2026-10-24T00:00:00.000Z" />);
     expect(screen.getAllByText("Recovery pending").length).toBeGreaterThan(0);
-    expect(screen.getByText("No active worker lease is recorded. Recovery is pending.")).toBeTruthy();
+    expect(screen.getByText("This job stopped reporting progress. Recovery is pending.")).toBeTruthy();
     expect(screen.queryByText("Working", { selector: "span" })).toBeNull();
     expect(screen.getByText("Failed, blocked, awaiting approval or recovery")).toBeTruthy();
   });
@@ -183,7 +183,42 @@ describe("Work Board", () => {
     render(<WorkBoard jobs={[]} summary={summary} filter="all" reviewActions={reviewActions} schedules={[]} canManageSchedules={false} scheduleOperatorEnabled={false} triggers={[]} canManageTriggers={false} triggerOperatorEnabled={false} timeZone="Asia/Manila" focusJobId={null} referenceTime="2026-10-24T00:00:00.000Z" />);
     await userEvent.click(screen.getByRole("button", { name: /Start review/ }));
     await waitFor(() => expect(startReview).toHaveBeenCalledTimes(1));
-    expect(toast.success).toHaveBeenCalledWith("On-demand operations review started", expect.objectContaining({ description: expect.stringContaining("The selected review reads only persisted records") }));
+    expect(toast.success).toHaveBeenCalledWith("On-demand operations review requested", expect.objectContaining({ description: expect.stringContaining("Open the review") }));
+    expect(screen.getByRole("link", { name: "View review" }).getAttribute("href")).toBe("/work?job=job-new#work-job-job-new");
+  });
+
+  it("recovers after a dropped review response without a retry, false receipt or raw error", async () => {
+    startReview.mockRejectedValueOnce(new Error("private transport detail"));
+    render(<WorkBoard jobs={[]} summary={summary} filter="all" reviewActions={reviewActions} schedules={[]} canManageSchedules={false} scheduleOperatorEnabled={false} triggers={[]} canManageTriggers={false} triggerOperatorEnabled={false} timeZone="UTC" focusJobId={null} referenceTime="2026-10-24T00:00:00.000Z" />);
+    const button = screen.getByRole("button", { name: "Start review" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect((await screen.findByRole("alert")).textContent).toContain("check recent work before starting another");
+    expect(startReview).toHaveBeenCalledTimes(1);
+    expect(button.hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByText(/private transport detail/)).toBeNull();
+    expect(screen.queryByRole("link", { name: "View review" })).toBeNull();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("explains unavailable choices and prevents dispatch while an unavailable review is selected", () => {
+    render(<WorkBoard jobs={[]} summary={summary} filter="all" reviewActions={reviewActions} schedules={[]} canManageSchedules={false} scheduleOperatorEnabled={false} triggers={[]} canManageTriggers={false} triggerOperatorEnabled={false} timeZone="UTC" focusJobId={null} referenceTime="2026-10-24T00:00:00.000Z" canUsePartner />);
+    const select = screen.getByRole("combobox", { name: "Review to run" });
+    expect(select.getAttribute("aria-describedby")).toBe("work-review-help");
+    fireEvent.change(select, { target: { value: "crm_quality_review" } });
+    expect(screen.getByText(/CRM Manager needs an applied configuration first/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Partner status" }).getAttribute("href")).toBe("/growth-partner");
+    const button = screen.getByRole("button", { name: "Start review" });
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button);
+    expect(startReview).not.toHaveBeenCalled();
+  });
+
+  it("does not create another schedule if the schedule linked from the calendar has gone away", () => {
+    render(<WorkBoard jobs={[]} summary={summary} filter="all" reviewActions={reviewActions} schedules={[]} canManageSchedules scheduleOperatorEnabled={false} triggers={[]} canManageTriggers={false} triggerOperatorEnabled={false} timeZone="UTC" focusJobId={null} focusScheduleId="gone" referenceTime="2026-10-24T00:00:00.000Z" />);
+    expect(screen.getByText(/This schedule is no longer available/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save paused schedule" }).hasAttribute("disabled")).toBe(true);
+    expect(saveScheduleAction).not.toHaveBeenCalled();
   });
 
   it("expands the real work panel and links filters correctly", () => {
@@ -313,6 +348,8 @@ describe("Work Board", () => {
     }];
     render(<WorkBoard jobs={[]} summary={summary} filter="all" reviewActions={reviewActions} schedules={[]} canManageSchedules={false} scheduleOperatorEnabled={false} triggers={triggers} canManageTriggers triggerOperatorEnabled={false} timeZone="UTC" focusJobId={null} referenceTime="2026-10-24T00:00:00.000Z" />);
     expect(screen.getByText("Event triggers")).toBeTruthy();
+    expect(screen.getByText(/A trigger for this event already exists/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save paused trigger" }).hasAttribute("disabled")).toBe(true);
     expect(screen.getByText(/It only runs when both the row and the operator switch are enabled/i)).toBeTruthy();
     expect(screen.getByText(/last event #42/)).toBeTruthy();
     await userEvent.click(screen.getByRole("switch", { name: /Pause Appointment cancelled trigger/ }));

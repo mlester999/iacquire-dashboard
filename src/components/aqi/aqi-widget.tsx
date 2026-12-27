@@ -1084,7 +1084,7 @@ export function AqiWidget({ raised: raisedProp }: { raised?: boolean } = {}) {
             whileHover={reduced ? undefined : { y: -2, scale: 1.03 }}
             whileTap={{ scale: 0.97 }}
             transition={{ type: "spring", stiffness: 420, damping: 24 }}
-            className="fixed z-40 flex h-14 items-center gap-2 rounded-2xl brand-gradient px-3.5 text-white shadow-[0_14px_40px_-10px_rgba(44,91,255,0.65)] ring-1 ring-white/20"
+            className="fixed z-40 flex size-12 items-center justify-center gap-2 rounded-2xl brand-gradient text-white shadow-[0_10px_26px_-10px_rgba(44,91,255,0.6)] ring-1 ring-white/20 sm:h-14 sm:w-auto sm:px-3.5"
             style={{
               right: "max(16px, env(safe-area-inset-right))",
               bottom: raised ? "calc(max(14px, env(safe-area-inset-bottom)) + 150px)" : "max(16px, env(safe-area-inset-bottom))",
@@ -1092,7 +1092,7 @@ export function AqiWidget({ raised: raisedProp }: { raised?: boolean } = {}) {
             aria-label="Open AQi, the iAcquireOS assistant"
             data-aqi-launcher
           >
-            <span className="grid size-8 place-items-center rounded-xl bg-white/15"><Sparkles className="size-4" /></span>
+            <span className="hidden size-8 place-items-center rounded-xl bg-white/15 sm:grid"><Sparkles className="size-4" aria-hidden /></span>
             <span className="text-[14px] font-semibold tracking-tight">AQi</span>
           </motion.button>
         )}

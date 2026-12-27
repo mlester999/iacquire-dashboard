@@ -1,21 +1,24 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Activity, AlertTriangle, CalendarClock, CheckCircle2, ListChecks, Loader2, Pencil, Play, ShieldCheck, Trash2, X, Zap } from "lucide-react";
+import { Activity, AlertTriangle, ArrowRight, CalendarClock, CheckCircle2, ListChecks, Pencil, Play, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select, Textarea } from "@/components/ui/primitives";
 import { StatusPill } from "@/components/ui/status";
 import { Switch } from "@/components/ui/overlays";
-import { MetricCard, PageHero } from "@/components/ui/workspace";
+import { PageHero } from "@/components/ui/workspace";
 import { Panel } from "@/components/overview/panel";
 import { ProactiveWatch } from "@/components/work/proactive-reports";
 import { WorkBoardKanban } from "@/components/work/work-board-kanban";
 import { deleteScheduleAction, deleteTriggerAction, saveScheduleAction, saveTriggerAction, setScheduleEnabledAction, setTriggerEnabledAction, startReviewAction } from "@/app/actions/work";
 import { TRIGGER_EVENT_CAPABILITIES, TRIGGER_EVENT_LABELS, TRIGGER_EVENT_TYPES } from "@/lib/workforce-triggers";
 import type { BusinessHours, Weekday } from "@/lib/messaging";
-import { formatDateTime, relativeTime, sentenceCase } from "@/lib/utils";
+import { useWorkAction, workViewArgs, WorkViewContext } from "./use-work-action";
+import type { WorkViewScope } from "@/lib/work-view-scope";
+import { cn, formatDateTime, relativeTime, sentenceCase } from "@/lib/utils";
 import { AI_GROWTH_PARTNER_ROLE_KEY, workforceIdentityLabel, workforceRoleShortName, type WorkforceRoleKey } from "@/lib/agents";
 import { nextWorkforceScheduleAt } from "@/lib/workforce-calendar-view";
 import { workforceScheduleSkipReasonLabel } from "@/lib/workforce-schedule-copy";
@@ -56,7 +59,28 @@ function simpleBusinessHours(hours: BusinessHours): {
   return { supported, days, start: first?.[0] ?? "09:00", end: first?.[1] ?? "17:00" };
 }
 
+const reviewHints: Partial<Record<WorkBoardCapabilityAction["capability"], string>> = {
+  lead_generation_review: "See which leads still need review and what to research next. This does not start a new search.",
+  proactive_review: "Find overdue work, failed runs, missing approvals and connection problems.",
+  crm_quality_review: "Spot possible duplicates and incomplete contact or company records.",
+  pipeline_review: "Find stalled deals, missing owners and past close dates.",
+  appointment_review: "Find upcoming appointments that need booking or coverage checks.",
+  appointment_availability: "See available times in the next seven days without booking a slot.",
+  missed_call_review: "See which missed calls still need someone to follow up.",
+  lead_priority_review: "Find promising leads that have yet to receive a follow-up.",
+  social_performance_review: "See which social posts brought in leads and which need attention.",
+  receivables_review: "Find overdue invoices and payments that need a closer look.",
+  reputation_review: "Check which customer reviews and private feedback need a response.",
+  performance_snapshot: "Compare leads, bookings, sales and AI activity with the previous period.",
+};
+
+const scheduleUnconfirmed = "Schedule change unconfirmed. Refresh the board and check the saved schedule before trying again.";
+const triggerUnconfirmed = "Trigger change unconfirmed. Refresh the board and check the saved trigger before trying again.";
+const reviewUnconfirmed = "We couldn’t confirm this review. Refresh the board and check recent work before starting another.";
+
 export function WorkBoard({
+  scope,
+  canUsePartner = false,
   jobs,
   employeeNames,
   summary,
@@ -77,6 +101,8 @@ export function WorkBoard({
   referenceTime,
   focusScheduleId = null,
 }: {
+  scope?: WorkViewScope;
+  canUsePartner?: boolean;
   jobs: WorkBoardJob[];
   employeeNames?: Partial<Record<WorkforceRoleKey, string>>;
   summary: WorkBoardSummary;
@@ -106,7 +132,10 @@ export function WorkBoard({
     reports === null && "proactive reports",
     monitoring === null && "monitoring status",
   ].filter(Boolean);
-  const [starting, setStarting] = React.useState(false);
+  const scopeArgs = workViewArgs(scope);
+  const [starting, runReview] = useWorkAction();
+  const [receipt, setReceipt] = React.useState<{ label: string; jobId: string } | null>(null);
+  const [reviewError, setReviewError] = React.useState<string | null>(null);
   const [selectedCapability, setSelectedCapability] = React.useState<string>(() => {
     return reviewActions.find((action) => action.available)?.capability ?? reviewActions[0]?.capability ?? "";
   });
@@ -130,17 +159,19 @@ export function WorkBoard({
   const [scheduleWeekdays, setScheduleWeekdays] = React.useState<Weekday[]>(() => initialSchedule?.recurrenceRule?.kind === "weekly" ? [...initialSchedule.recurrenceRule.weekdays] : ["mon", "tue", "wed", "thu", "fri"]);
   const [editingSchedule, setEditingSchedule] = React.useState<ScheduleView | null>(initialSchedule);
   const [unsupportedBusinessHours, setUnsupportedBusinessHours] = React.useState(() => Boolean(initialHours && !initialHours.supported));
-  const [scheduleBusy, setScheduleBusy] = React.useState<string | null>(null);
+  const [scheduleBusy, runSchedule] = useWorkAction();
   const businessHours: BusinessHours = restrictHours && businessDays.length
     ? Object.fromEntries(businessDays.map((day) => [day, [[businessStart, businessEnd]]])) as BusinessHours
     : {};
-  const businessHoursValid = !restrictHours || (businessDays.length > 0 && businessStart < businessEnd);
+  const businessHoursValid = !restrictHours || (businessDays.length > 0 && Boolean(businessStart && businessEnd) && businessStart < businessEnd);
   const selectedScheduleAction = scheduleOptions.find((action) => action.capability === scheduleCapability);
   // Editing a retained schedule uses its original runtime, even after a Partner is bound.
   const savedSchedule = editingSchedule && schedules.find((row) => row.id === editingSchedule.id);
-  const scheduleReason = editingSchedule && !savedSchedule
+  const scheduleReason = (editingSchedule && !savedSchedule) || (focusScheduleId && !initialSchedule && !editingSchedule)
     ? "This schedule is no longer available. Refresh to check its status."
-    : savedSchedule?.unavailableReason !== undefined ? savedSchedule.unavailableReason : selectedScheduleAction?.reason;
+    : savedSchedule && savedSchedule.updatedAt !== editingSchedule?.updatedAt
+      ? "This schedule changed while you were editing. Reopen it to review the latest settings."
+      : savedSchedule?.unavailableReason !== undefined ? savedSchedule.unavailableReason : selectedScheduleAction?.reason;
   const canSaveSchedule = selectedScheduleAction && !scheduleReason && (savedSchedule?.unavailableReason === null || selectedScheduleAction.available);
   const schedulingLeadResearch = selectedScheduleAction?.capability === "lead_research";
   const schedulePayload = schedulingLeadResearch ? { prompt: leadResearchPrompt.trim() } : undefined;
@@ -150,7 +181,7 @@ export function WorkBoard({
     : scheduleCadence === "daily"
       ? { kind: "daily" as const, localTime: scheduleLocalTime }
       : { kind: "weekly" as const, localTime: scheduleLocalTime, weekdays: scheduleWeekdays };
-  const recurrenceValid = scheduleCadence !== "weekly" || scheduleWeekdays.length > 0;
+  const recurrenceValid = scheduleCadence === "hourly" || (Boolean(scheduleLocalTime) && (scheduleCadence !== "weekly" || scheduleWeekdays.length > 0));
 
   const beginScheduleEdit = React.useCallback((schedule: ScheduleView) => {
     const hours = simpleBusinessHours(schedule.businessHours);
@@ -175,15 +206,16 @@ export function WorkBoard({
   const saveSchedule = async () => {
     if (!canSaveSchedule || scheduleBusy) return;
     if (!businessHoursValid) return toast.error("Choose at least one day and an end time after the start time.");
-    if (!recurrenceValid) return toast.error("Choose at least one weekday for this schedule.");
+    if (!recurrenceValid) return toast.error(!scheduleLocalTime ? "Choose a local time for this schedule." : "Choose at least one weekday for this schedule.");
     if (unsupportedBusinessHours) return toast.error("This schedule has business-hour windows the editor cannot preserve. No changes were saved.");
     if (!schedulePayloadValid) return toast.error("Describe who to research, where and how many. The schedule runs only that assignment.");
-    setScheduleBusy("save");
     const expectedExistingSchedule = editingSchedule
       ? { id: editingSchedule.id, updatedAt: editingSchedule.updatedAt }
       : null;
-    const res = await saveScheduleAction(scheduleCapability, scheduleCadence, businessHours, schedulePayload, recurrenceRule, expectedExistingSchedule);
-    setScheduleBusy(null);
+    const res = await runSchedule("save", () => saveScheduleAction(
+      scheduleCapability, scheduleCadence, businessHours, schedulePayload, recurrenceRule, expectedExistingSchedule, ...scopeArgs,
+    ), scheduleUnconfirmed);
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success(editingSchedule ? "Schedule updated paused" : "Schedule saved paused", {
       description: editingSchedule
@@ -197,9 +229,8 @@ export function WorkBoard({
 
   const toggleSchedule = async (id: string, enabled: boolean) => {
     if (scheduleBusy) return;
-    setScheduleBusy(id);
-    const res = await setScheduleEnabledAction(id, enabled);
-    setScheduleBusy(null);
+    const res = await runSchedule(id, () => setScheduleEnabledAction(id, enabled, ...scopeArgs), scheduleUnconfirmed);
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success(enabled ? "Schedule enabled" : "Schedule paused", {
       description: enabled && !scheduleOperatorEnabled
@@ -212,23 +243,22 @@ export function WorkBoard({
   const removeSchedule = async (id: string) => {
     if (scheduleBusy) return;
     if (typeof window !== "undefined" && !window.confirm("Delete this schedule? It will stop creating new reviews. Existing jobs and evidence are kept.")) return;
-    setScheduleBusy(id);
-    const res = await deleteScheduleAction(id);
-    setScheduleBusy(null);
+    const res = await runSchedule(id, () => deleteScheduleAction(id, ...scopeArgs), scheduleUnconfirmed);
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success("Schedule deleted");
     router.refresh();
   };
 
   const [triggerEvent, setTriggerEvent] = React.useState<string>(() => TRIGGER_EVENT_TYPES[0] ?? "");
-  const [triggerBusy, setTriggerBusy] = React.useState<string | null>(null);
+  const [triggerBusy, runTrigger] = useWorkAction();
+  const existingTrigger = triggers?.some((trigger) => trigger.eventType === triggerEvent);
   const selectedTriggerAction = reviewActions.find((action) => action.capability === TRIGGER_EVENT_CAPABILITIES[triggerEvent]);
 
   const saveTrigger = async () => {
-    if (!selectedTriggerAction?.available || triggerBusy) return;
-    setTriggerBusy("save");
-    const res = await saveTriggerAction(triggerEvent);
-    setTriggerBusy(null);
+    if (!selectedTriggerAction?.available || triggerBusy || existingTrigger) return;
+    const res = await runTrigger("save", () => saveTriggerAction(triggerEvent, ...scopeArgs), triggerUnconfirmed);
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success("Event trigger saved paused", { description: "Enable it when you are ready. It still only runs when the operator switch is on." });
     router.refresh();
@@ -236,9 +266,8 @@ export function WorkBoard({
 
   const toggleTrigger = async (id: string, enabled: boolean) => {
     if (triggerBusy) return;
-    setTriggerBusy(id);
-    const res = await setTriggerEnabledAction(id, enabled);
-    setTriggerBusy(null);
+    const res = await runTrigger(id, () => setTriggerEnabledAction(id, enabled, ...scopeArgs), triggerUnconfirmed);
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success(enabled ? "Event trigger enabled" : "Event trigger paused", {
       description: enabled && !triggerOperatorEnabled
@@ -251,9 +280,8 @@ export function WorkBoard({
   const removeTrigger = async (id: string) => {
     if (triggerBusy) return;
     if (typeof window !== "undefined" && !window.confirm("Delete this event trigger? Existing jobs and evidence are kept.")) return;
-    setTriggerBusy(id);
-    const res = await deleteTriggerAction(id);
-    setTriggerBusy(null);
+    const res = await runTrigger(id, () => deleteTriggerAction(id, ...scopeArgs), triggerUnconfirmed);
+    if (!res) return;
     if (!res.ok) return toast.error(res.error);
     toast.success("Event trigger deleted");
     router.refresh();
@@ -261,53 +289,95 @@ export function WorkBoard({
 
   const startReview = async () => {
     if (!selected?.available || starting) return;
-    setStarting(true);
-    const res = await startReviewAction(selected.capability);
-    setStarting(false);
-    if (!res.ok) return toast.error(res.error);
-    toast.success(`${selected.label} started`, { description: "The selected review reads only persisted records and records its findings. No record is changed." });
+    setReceipt(null);
+    setReviewError(null);
+    const res = await runReview("start", () => startReviewAction(selected.capability, ...scopeArgs), reviewUnconfirmed);
+    if (!res || !res.ok) {
+      setReviewError(res ? res.error : reviewUnconfirmed);
+      return;
+    }
+    setReceipt({ label: selected.label, jobId: res.data.jobId });
+    toast.success(`${selected.label} requested`, { description: "Open the review to check its status and any saved findings." });
     router.refresh();
   };
 
   return (
-    <div className="module-stack space-y-6">
+    <WorkViewContext.Provider value={scope}>
+    <div className="module-stack space-y-5">
       <PageHero
         tone="dark"
         eyebrow="Growth Partner workspace"
         title="AI Work Board"
-        description="Track running jobs, approval requests and completed work. Open the calendar for upcoming schedule occurrences."
+        description="Track running jobs, approval requests and completed work."
         icon={<ListChecks />}
+        action={<div className="flex flex-wrap items-center gap-2">
+          <Link href="/work/calendar" prefetch={false} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-white/25 bg-white/10 px-3 text-[13px] font-semibold text-white hover:bg-white/20 sm:min-h-10"><CalendarClock className="size-4" aria-hidden />Open calendar</Link>
+          <a href="#work-status-board" className="inline-flex min-h-11 items-center gap-1.5 rounded-xl px-2.5 text-[13px] font-medium text-slate-100 hover:bg-white/10 sm:min-h-10">View work <ArrowRight className="size-3.5" aria-hidden /></a>
+        </div>}
         aside={
-          <div className="space-y-2">
+          <div className="min-w-0 space-y-2 rounded-2xl border border-white/15 bg-[#0b1430]/60 p-4 lg:w-[340px]">
             {reviewActions.length > 0 ? (
               <>
-                <label htmlFor="work-review" className="block text-[12px] font-semibold tracking-wide text-slate-200">Review to run</label>
-                <Select id="work-review" value={selected?.capability ?? ""} onChange={(event) => setSelectedCapability(event.target.value)} className="min-w-0 w-full">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[12px]">
+                  <label htmlFor="work-review" className="font-semibold text-white">Review to run</label>
+                  <span className="inline-flex items-center gap-1 text-[#c5d5ff]"><ShieldCheck className="size-3.5" aria-hidden />Read-only</span>
+                </div>
+                <Select id="work-review" aria-describedby="work-review-help" value={selected?.capability ?? ""} disabled={starting !== null}
+                  onChange={(event) => { setSelectedCapability(event.target.value); setReviewError(null); }}
+                  className="w-full min-w-0 truncate text-[16px] sm:text-[14px]">
                   {reviewActions.map((action) => (
-                    <option key={action.capability} value={action.capability}>{action.label}{action.employeeName === workforceRoleShortName(AI_GROWTH_PARTNER_ROLE_KEY) ? "" : ` · ${action.employeeName}`}</option>
+                    <option key={action.capability} value={action.capability}>{action.label}{action.employeeName === workforceRoleShortName(AI_GROWTH_PARTNER_ROLE_KEY) ? "" : ` · ${action.employeeName}`}{action.available ? "" : " · Unavailable"}</option>
                   ))}
                 </Select>
-                <Button variant="brand" onClick={startReview} loading={starting} disabled={!selected?.available || starting}>
-                  {starting ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Play className="size-4" aria-hidden />}
-                  Start review
-                </Button>
-                <p className="max-w-[28rem] text-[12px] leading-relaxed text-slate-200">
-                  {selected?.reason ?? selected?.description ?? "Choose a read-only review to run."} It does not change records, contact a provider or create a schedule.
-                </p>
+                <div id="work-review-help" aria-live="polite" className="text-[13px] leading-relaxed text-[#dce5fc]">
+                  {selected?.available
+                    ? reviewHints[selected.capability] ?? selected.description
+                    : selected?.reason ?? "Choose an available review."}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button variant="brand" onClick={startReview} loading={starting !== null} disabled={!selected?.available || starting !== null}
+                    aria-describedby="work-review-help" className="max-[380px]:w-full">
+                    {!starting && <Play className="size-4" aria-hidden />}
+                    {starting ? "Requesting review…" : "Start review"}
+                  </Button>
+                  {!selected?.available && canUsePartner && (
+                    <Link prefetch={false} href="/growth-partner" className="inline-flex min-h-10 items-center gap-1 rounded-lg px-1 text-[13px] font-semibold text-[#dce5ff] hover:underline">Partner status <ArrowRight className="size-3.5" aria-hidden /></Link>
+                  )}
+                </div>
+                {selected?.available && <p className="text-[12px] leading-relaxed text-[#cfdbf7]">Uses saved data. No outreach or changes to customer records.</p>}
               </>
             ) : (
-              <p className="max-w-[28rem] text-[12px] leading-relaxed text-slate-200">No review capability is available for your role in this workspace.</p>
+              <p className="text-[13px] leading-relaxed text-slate-200">Your role does not have access to start reviews in this workspace.</p>
             )}
           </div>
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <MetricCard label="Running now" value={summary.active} detail="Jobs with an active worker lease" icon={<Activity />} tone="violet" />
-        <MetricCard label="Waiting for approval" value={summary.waiting} detail="A person must decide" icon={<ShieldCheck />} tone="amber" />
-        <MetricCard label="Needs attention" value={summary.needsAttention} detail="Failed, blocked, awaiting approval or recovery" icon={<AlertTriangle />} tone="amber" />
-        <MetricCard label="Completed today" value={summary.completedToday} detail="In this workspace's time zone" icon={<CheckCircle2 />} tone="green" />
-      </div>
+      {reviewError && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/25 bg-warning-soft/60 px-4 py-3 text-[13px] text-warning-ink">
+        <p className="min-w-0 [overflow-wrap:anywhere]">{reviewError}</p>
+        <Button type="button" variant="secondary" size="sm" onClick={() => router.refresh()}>Refresh board</Button>
+      </div>}
+      {receipt && <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/20 bg-primary-soft/60 px-4 py-2 text-[13px] text-primary-ink">
+        <p><strong>{receipt.label}</strong> requested. Check the current status on the board.</p>
+        <Link prefetch={false} href={`/work?job=${receipt.jobId}#work-job-${receipt.jobId}`} className="inline-flex min-h-10 items-center gap-1.5 font-semibold hover:underline">View review <ArrowRight className="size-4" aria-hidden /></Link>
+      </div>}
+
+      <dl aria-label="Work summary" className="grid min-w-0 grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line shadow-soft lg:grid-cols-4">
+        {[
+          { label: "Running now", value: summary.active, detail: "Work currently in progress", icon: Activity, tone: "text-primary-ink" },
+          { label: "Waiting for approval", value: summary.waiting, detail: "A person must decide", icon: ShieldCheck, tone: "text-warning-ink" },
+          { label: "Needs attention", value: summary.needsAttention, detail: "Failed, blocked, awaiting approval or recovery", icon: AlertTriangle, tone: "text-warning-ink" },
+          { label: "Completed today", value: summary.completedToday, detail: "In this workspace’s time zone", icon: CheckCircle2, tone: "text-success-ink" },
+        ].map(({ label, value, detail, icon: Icon, tone }) => (
+          <div key={label} className="min-w-0 bg-surface p-3.5 sm:px-5 sm:py-4">
+            <dt className="flex items-start gap-2 text-[12px] font-medium leading-snug text-ink-2 sm:text-[13px]">
+              <Icon aria-hidden className={cn("mt-px size-4 shrink-0", value ? tone : "text-muted")} />{label}
+            </dt>
+            <dd className="mt-1 text-[26px] font-semibold leading-tight tracking-tight text-ink tabular-nums">{value}</dd>
+            <dd className="mt-1 text-[12px] leading-snug text-muted">{detail}</dd>
+          </div>
+        ))}
+      </dl>
 
       {unavailable.length > 0 && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/25 bg-warning-soft/40 px-3 py-2 text-[13px] text-warning-ink">
@@ -316,18 +386,11 @@ export function WorkBoard({
         </div>
       )}
 
-      {(monitoring || reports) && (
-        <ProactiveWatch
-          reports={reports === undefined ? [] : reports}
-          monitoring={monitoring}
-          timeZone={timeZone}
-          focusReportId={focusReportId}
-          canManageSchedules={canManageSchedules}
-        />
-      )}
-
-      {(loadedSchedules !== null || jobs.length > 0 || filter !== "all") && (
+      <div id="work-status-board" className="min-w-0 scroll-mt-20">
         <WorkBoardKanban
+          key={focusJobId ?? filter}
+          reviewAvailable={Boolean(reviewActions.some((action) => action.available))}
+          schedulesUnavailable={loadedSchedules === null}
           jobs={jobs}
           employeeNames={employeeNames}
           schedules={schedules}
@@ -336,6 +399,16 @@ export function WorkBoard({
           timeZone={timeZone}
           focusJobId={focusJobId}
           referenceTime={referenceTime}
+        />
+      </div>
+
+      {(monitoring || reports) && (
+        <ProactiveWatch
+          reports={reports === undefined ? [] : reports}
+          monitoring={monitoring}
+          timeZone={timeZone}
+          focusReportId={focusReportId}
+          canManageSchedules={canManageSchedules}
         />
       )}
 
@@ -354,7 +427,7 @@ export function WorkBoard({
         >
           <div className="space-y-4">
             <div className="flex flex-wrap items-end gap-2">
-              <label className="block min-w-[15rem] flex-1 text-[12px] font-medium text-ink-2">
+              <label className="block min-w-[min(15rem,100%)] flex-1 text-[12px] font-medium text-ink-2">
                 Work
                 <Select className="mt-1" value={scheduleCapability} onChange={(event) => setScheduleCapability(event.target.value)} disabled={!scheduleOptions.length || editingSchedule !== null}>
                   {scheduleOptions.map((action) => (
@@ -519,18 +592,19 @@ export function WorkBoard({
         >
           <div className="space-y-4">
             <div className="flex flex-wrap items-end gap-2">
-              <label className="block min-w-[15rem] flex-1 text-[12px] font-medium text-ink-2">
+              <label className="block min-w-[min(15rem,100%)] flex-1 text-[12px] font-medium text-ink-2">
                 Event
-                <Select className="mt-1" value={triggerEvent} onChange={(event) => setTriggerEvent(event.target.value)} disabled={!TRIGGER_EVENT_TYPES.length}>
+                <Select className="mt-1" value={triggerEvent} onChange={(event) => setTriggerEvent(event.target.value)} disabled={!TRIGGER_EVENT_TYPES.length || triggerBusy !== null}>
                   {TRIGGER_EVENT_TYPES.map((eventType) => (
                     <option key={eventType} value={eventType}>{TRIGGER_EVENT_LABELS[eventType] ?? eventType}</option>
                   ))}
                 </Select>
               </label>
-              <Button variant="secondary" onClick={saveTrigger} loading={triggerBusy === "save"} disabled={!selectedTriggerAction?.available || triggerBusy !== null}>
+              <Button variant="secondary" onClick={saveTrigger} loading={triggerBusy === "save"} disabled={!selectedTriggerAction?.available || triggerBusy !== null || existingTrigger}>
                 Save paused trigger
               </Button>
             </div>
+            {existingTrigger && <p role="status" className="text-[12px] text-ink-2">A trigger for this event already exists. Use its controls below to manage it.</p>}
             {selectedTriggerAction?.reason && <p className="text-[12px] text-warning-ink">{selectedTriggerAction.reason}</p>}
             {!triggerOperatorEnabled && (
               <p role="status" className="rounded-xl border border-warning/25 bg-warning-soft/40 px-3 py-2 text-[12px] leading-relaxed text-warning-ink">
@@ -575,5 +649,6 @@ export function WorkBoard({
       )}
 
     </div>
+    </WorkViewContext.Provider>
   );
 }

@@ -7,6 +7,7 @@ import { OnboardedBanner, type EmployeeProvisioningState } from "@/components/se
 import { SetupPaymentLine } from "@/components/setup/setup-payment-line";
 import { GrowthPartnerNextSteps } from "@/components/setup/growth-partner-next-steps";
 import { LaunchReadinessPanel } from "@/components/setup/launch-readiness-panel";
+import { LAUNCH_PERMISSIONS } from "@/components/setup/launch-access";
 import { getLaunchReadiness } from "@/server/setup/launch-readiness";
 import { withSystem, withUser } from "@/server/db";
 import { listAgents } from "@/server/workforce/service";
@@ -14,10 +15,10 @@ import { schedulesOperatorEnabled } from "@/server/workforce/schedules";
 import { getGrowthPartnerControlState } from "@/server/ai-growth-partner/service";
 import { isSetupPaymentClearedFor } from "@/server/billing/clearance";
 import { crmOwners } from "@/server/setup/native-evidence";
-import { latestOnboardingNotes } from "@/server/onboarding/service";
+import { getOnboardingWorkforceModel, latestOnboardingNotes } from "@/server/onboarding/service";
 import { loadAnswerRows, toStored } from "@/server/onboarding/answers";
 import { CALENDAR_NOTICE_COOKIE, calendarNoticeFor } from "@/server/calendars/connections";
-import { computeProgress, planScope } from "@/lib/onboarding/engine";
+import { computeProgress, onboardingScope } from "@/lib/onboarding/engine";
 import { AGENT_ROLE_KEYS, isAgentRoleKey } from "@/lib/agents";
 import { ButtonLink } from "@/components/ui/button";
 import { Card, EmptyState } from "@/components/ui/primitives";
@@ -30,11 +31,14 @@ export const metadata = { title: "Setup" };
  * they have not answered anything or the read failed, so the page falls back to the plain start.
  */
 async function savedAnswerCounts(ctx: OrgContext): Promise<{ answered: number; total: number } | null> {
+  const model = await getOnboardingWorkforceModel(ctx);
   return withUser(ctx.user.id, async (db) => {
     const rows = (await loadAnswerRows(db, ctx.org.orgId)).filter((r) => r.source !== "prefill");
     if (!rows.length) return null;
-    const { rows: roles } = await db.query<{ role_key: string }>("select role_key from agent_instances where org_id = $1 and enabled", [ctx.org.orgId]);
-    const progress = computeProgress(toStored(rows), planScope(roles.map((r) => r.role_key).filter(isAgentRoleKey)));
+    const roles = model === "growth_partner" ? [] : (await db.query<{ role_key: string }>(
+      "select role_key from agent_instances where org_id = $1 and enabled", [ctx.org.orgId],
+    )).rows.map((r) => r.role_key).filter(isAgentRoleKey);
+    const progress = computeProgress(toStored(rows), onboardingScope(roles, model));
     return progress.done > 0 ? { answered: progress.done, total: progress.total } : null;
   });
 }
@@ -61,9 +65,11 @@ export default async function SetupPage({ searchParams }: { searchParams: Promis
         <EmptyState
           icon={<ClipboardCheck className="size-5" />}
           title={saved ? "Continue where you left off" : "Let's start with your company information"}
-          description={saved
-            ? `${saved.answered} of ${saved.total} questions are saved. Pick up exactly where you stopped. Once you submit them, your setup checklist appears here and the iAcquire team gets to work.`
-            : "Answer a few short questions about your business. Once you submit them, your setup checklist appears here and the iAcquire team gets to work."}
+          description={!canEdit
+            ? "A workspace owner or manager needs to submit the company profile. Your setup checklist will appear here once they do."
+            : saved
+              ? `${saved.answered} of ${saved.total} questions are saved. Continue where you stopped. Choose Essentials first to leave optional questions for later.`
+              : "Describe your business and review your answers. Choose Essentials first to leave optional questions for later. Your checklist appears here after you submit."}
           action={canEdit ? <ButtonLink href="/onboarding" variant="brand">{saved ? "Continue company setup" : "Start company setup"}</ButtonLink> : undefined}
         />
       </Card>
@@ -80,8 +86,9 @@ export default async function SetupPage({ searchParams }: { searchParams: Promis
   }
   // Who runs the CRM decides what the team does next: a Blueprint for iAcquire's own CRM (native or hybrid), the sub-account for GoHighLevel.
   // A trusted read of this workspace's own provider mode, only when the banner shows.
-  const nativeCrm = onboarded === "1" ? (await withSystem((db) => crmOwners(db, ctx.org.orgId))).mode !== "ghl" : false;
-  const [agents, provisioning] = onboarded === "1" ? await Promise.all([
+  const showSubmission = onboarded === "1" && ctx.can("workspace.manage_profile");
+  const nativeCrm = showSubmission ? (await withSystem((db) => crmOwners(db, ctx.org.orgId))).mode !== "ghl" : false;
+  const [agents, provisioning] = showSubmission ? await Promise.all([
     listAgents(ctx.user.id, ctx.org.orgId),
     withUser(ctx.user.id, async (db) => {
       const { rows } = await db.query<EmployeeProvisioningState>(
@@ -108,12 +115,30 @@ export default async function SetupPage({ searchParams }: { searchParams: Promis
     ctx.can("agents.use") ? getGrowthPartnerControlState(ctx).catch(() => null) : Promise.resolve(null),
   ]);
   // What the submission just kept, held or skipped, shown once the person lands here after submitting. A failed read shows nothing.
-  const outcomeNotes = onboarded === "1" ? await latestOnboardingNotes(ctx).catch(() => []) : [];
+  const outcomeNotes = showSubmission ? await latestOnboardingNotes(ctx).catch(() => []) : [];
+  const showPartner = growthPartner && growthPartner.status !== "migration_required";
+  const navigation = [
+    ...(launch || launchFailed ? [{ href: "#setup-launch", label: "Launch checks" }] : []),
+    ...(showPartner ? [{ href: "#setup-partner", label: "Growth Partner" }] : []),
+    { href: "#setup-team", label: "Team checklist" },
+  ];
   // A Google or Microsoft sign-in that started from this page comes back here with one short message in a cookie that names this page. The panel shows it once and clears the cookie; a message left for a CRM page is not shown here.
   const calendarNotice = calendarNoticeFor((await cookies()).get(CALENDAR_NOTICE_COOKIE)?.value, "setup");
   return (
     <>
-      {onboarded === "1" && <OnboardedBanner nativeCrm={nativeCrm} crmGuide={ctx.can("crm.view")} agents={agents} provisioning={provisioning} paymentCleared={paymentCleared} readiness={launch} growthPartner={growthPartner} />}
+      <header className="mx-auto mb-4 flex max-w-6xl flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <h1 className="text-[26px] font-semibold tracking-tight text-ink sm:text-[30px]">Setup Center</h1>
+        {navigation.length > 1 && (
+          <nav aria-label="Setup Center sections" className="flex w-full gap-1 rounded-xl border border-line bg-surface p-1 sm:w-auto">
+            {navigation.map(({ href, label }) => (
+              <a key={href} href={href} className="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg px-1 text-center text-[13px] font-medium leading-snug text-ink-2 hover:bg-primary-soft hover:text-primary-ink focus-visible:outline-2 focus-visible:outline-primary sm:min-h-9 sm:flex-none sm:px-3">
+                {label}
+              </a>
+            ))}
+          </nav>
+        )}
+      </header>
+      {showSubmission && <OnboardedBanner nativeCrm={nativeCrm} crmGuide={ctx.can("crm.view")} agents={agents} provisioning={provisioning} paymentCleared={paymentCleared} readiness={launch} growthPartner={growthPartner} />}
       {outcomeNotes.length > 0 && (
         <section aria-label="What your submission changed" data-testid="outcome-notes" className="mx-auto mb-6 max-w-6xl rounded-[26px] border border-line bg-surface p-5 shadow-sm sm:p-7">
           <h2 className="text-[15px] font-semibold text-ink">What your submission changed</h2>
@@ -125,11 +150,19 @@ export default async function SetupPage({ searchParams }: { searchParams: Promis
         </section>
       )}
       <SetupPaymentLine cleared={paymentCleared} billingHref={ctx.can("billing.view") ? "/settings/billing" : null} />
-      {(launch || launchFailed) && <LaunchReadinessPanel readiness={launch} calendarNotice={calendarNotice ? { ok: calendarNotice.kind === "success", text: calendarNotice.message } : null} />}
-      {growthPartner && growthPartner.status !== "migration_required" && (
-        <GrowthPartnerNextSteps partner={growthPartner} readiness={launch} can={(permission) => ctx.can(permission)} scheduledWorkEnabled={schedulesOperatorEnabled()} paymentCleared={paymentCleared} />
+      {(launch || launchFailed) && (
+        <div id="setup-launch" className="scroll-mt-24" tabIndex={-1}>
+          <LaunchReadinessPanel readiness={launch} permissions={LAUNCH_PERMISSIONS.filter((permission) => ctx.can(permission))} calendarNotice={calendarNotice ? { ok: calendarNotice.kind === "success", text: calendarNotice.message } : null} />
+        </div>
       )}
-      <SetupCenter key={ctx.org.orgId} initial={snapshot} firstName={firstName(ctx.user.fullName) ?? "there"} timeZone={ctx.org.timezone} />
+      {showPartner && (
+        <div id="setup-partner" className="scroll-mt-24" tabIndex={-1}>
+          <GrowthPartnerNextSteps partner={growthPartner} readiness={launch} can={(permission) => ctx.can(permission)} scheduledWorkEnabled={schedulesOperatorEnabled()} paymentCleared={paymentCleared} />
+        </div>
+      )}
+      <div id="setup-team" className="scroll-mt-24" tabIndex={-1}>
+        <SetupCenter key={ctx.org.orgId} initial={snapshot} firstName={firstName(ctx.user.fullName) ?? "there"} timeZone={ctx.org.timezone} />
+      </div>
     </>
   );
 }

@@ -24,9 +24,20 @@ export function runtimeReadySql(alias = "a", opts: { credentialRevocation?: bool
   if (!SAFE_ALIAS.test(alias)) throw new Error(`Not a table alias: ${alias}`);
   const a = alias;
   const credential = opts.credentialRevocation
-    ? `exists (select 1 from integration_credentials ic where ic.id = ${a}.credential_id and ic.org_id = ${a}.org_id and ic.provider = 'hermes' and ic.revoked_at is null)`
+    ? `exists (select 1 from integration_credentials ic where ic.id = ${a}.credential_id and ic.org_id = ${a}.org_id and ic.provider = 'hermes' and ic.revoked_at is null
+         and (ic.credential_reference_id is null or exists (select 1 from credential_references cr where cr.id = ic.credential_reference_id
+           and cr.org_id = ic.org_id and cr.provider = 'hermes' and cr.revoked_at is null)))`
     : `${a}.credential_id is not null`;
   return `coalesce(${a}.enabled and ${a}.active_config_version_id is not null and ${a}.status in ('online', 'busy') and ${a}.last_health_ok is true
  and ${a}.tool_inventory_contract = '${TOOL_INVENTORY_CONTRACT}' and ${a}.tool_inventory_digest ~ '^[0-9a-f]{64}$' and coalesce(${a}.tool_inventory_tool_count, 0) > 0
  and ${a}.tool_inventory_verified_at is not null and ${a}.tool_inventory_expires_at is not null and ${credential}, false)`;
+}
+
+/** Match the Partner run gate. A managed profile with a different version is still syncing.
+ * Manually connected profiles have no recorded managed version. Check authorization separately. */
+export function partnerRuntimeReadySql(alias = "a", opts: { credentialRevocation?: boolean } = {}): string {
+  const ready = runtimeReadySql(alias, opts);
+  return `coalesce(${ready} and ${alias}.mode <> 'paused' and ${alias}.last_health_check_at is not null
+    and ${alias}.hermes_profile is not null and (${alias}.hermes_profile_config_version_id is null
+    or ${alias}.hermes_profile_config_version_id = ${alias}.active_config_version_id), false)`;
 }

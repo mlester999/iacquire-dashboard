@@ -11,7 +11,7 @@ import { notifyAgency, notifyOrgRoles } from "@/server/notifications";
 import { detectRiskFlags, sanitizeClientText } from "@/server/workforce/compiler";
 import { uploadPrivateFile, readPrivateFile, removePrivateFile } from "@/server/storage/private";
 import { extractDocumentText } from "@/server/knowledge/extract";
-import { writeKnowledgeTextTx } from "@/server/knowledge/write";
+import { writeKnowledgeTextTx, type KnowledgeVersion } from "@/server/knowledge/write";
 import { syncGrowthPartnerBusinessBrainFromCompanyKnowledge } from "@/server/ai-growth-partner/service";
 import { AI_GROWTH_PARTNER_ROLE_KEY } from "@/lib/agents";
 import type { OrgContext } from "@/server/tenancy/context";
@@ -24,6 +24,7 @@ export interface KnowledgeRow {
   section: KnowledgeSection;
   content: string;
   version: number;
+  revision: number;
   updated_at: Date;
   applied_at: Date | null;
   /** "pending_agency_review" while an edit waits for the agency; `content` is then still the approved text and `pending_content` is the waiting edit. */
@@ -64,10 +65,14 @@ export interface DocumentRow {
 export async function getKnowledge(ctx: OrgContext) {
   return withUser(ctx.user.id, async (db) => {
     const { rows } = await db.query<KnowledgeRow>(
-      // A waiting edit reads as "in review" for every screen that asks, while content stays the approved text employees use.
-      `select k.section, k.content, k.version, k.updated_at, k.applied_at,
+      // Older rows kept held text in content. Even if a newer pending edit exists, neither text is approved.
+      `select k.section, case when k.review_status = 'approved' then k.content else '' end as content,
+              k.version, k.updated_at, case when k.review_status = 'approved' then k.applied_at end as applied_at,
+              greatest(k.version, (select max(r.version) from company_knowledge_revisions r
+                                    where r.org_id = k.org_id and r.section = k.section)) as revision,
               case when k.pending_content is not null then 'pending_agency_review' else k.review_status end as review_status,
-              k.pending_content, u.full_name as updated_by_name
+              coalesce(k.pending_content, case when k.review_status = 'pending_agency_review' then k.content end) as pending_content,
+              u.full_name as updated_by_name
        from company_knowledge k left join users u on u.id = k.updated_by where k.org_id = $1`,
       [ctx.org.orgId],
     );
@@ -83,19 +88,19 @@ export async function getKnowledge(ctx: OrgContext) {
   });
 }
 
-export async function saveKnowledgeSection(ctx: OrgContext, section: string, content: string) {
+export async function saveKnowledgeSection(ctx: OrgContext, section: string, content: string, expected?: KnowledgeVersion) {
   if (!ctx.can("knowledge.edit")) throw new AppError("forbidden", "Only owners and admins can edit company knowledge.");
   if (!KNOWLEDGE_SECTIONS.some((s) => s.key === section)) throw new AppError("invalid_input", "Unknown knowledge section.");
-  return writeKnowledgeText(ctx, section, sanitizeClientText(content, 12000), "client", null);
+  return writeKnowledgeText(ctx, section, sanitizeClientText(content, 12000), "client", null, expected);
 }
 
 /**
  * The one place knowledge text is written for a person. A clean text replaces the approved text; a flagged one waits in pending_content and the approved text
  * stays exactly as it was, so employees never lose what the agency already cleared. Either way a revision row records the version.
  */
-async function writeKnowledgeText(ctx: OrgContext, section: string, text: string, source: "client" | "restore", restoredFromVersion: number | null) {
+async function writeKnowledgeText(ctx: OrgContext, section: string, text: string, source: "client" | "restore", restoredFromVersion: number | null, expected?: KnowledgeVersion) {
   const written = await withUser(ctx.user.id, (db) =>
-    writeKnowledgeTextTx(db, { orgId: ctx.org.orgId, section, text, userId: ctx.user.id, source, restoredFromVersion }),
+    writeKnowledgeTextTx(db, { orgId: ctx.org.orgId, section, text, userId: ctx.user.id, source, restoredFromVersion, expected }),
   );
   const { held, flags } = written;
   await withSystem(async (db) => {
@@ -154,7 +159,7 @@ export async function listKnowledgeRevisions(ctx: OrgContext, section: string): 
  * Puts an earlier version's text back as a new version. It is scanned again like any other edit, so restoring text that was flagged is held, never applied
  * directly. The older revision itself is never changed.
  */
-export async function restoreKnowledgeRevision(ctx: OrgContext, section: string, revisionId: string) {
+export async function restoreKnowledgeRevision(ctx: OrgContext, section: string, revisionId: string, expected?: KnowledgeVersion) {
   if (!ctx.can("knowledge.edit")) throw new AppError("forbidden", "Only owners and admins can edit company knowledge.");
   if (!KNOWLEDGE_SECTIONS.some((s) => s.key === section)) throw new AppError("invalid_input", "Unknown knowledge section.");
   const revision = await withUser(ctx.user.id, async (db) => {
@@ -165,7 +170,33 @@ export async function restoreKnowledgeRevision(ctx: OrgContext, section: string,
     return rows[0];
   });
   if (!revision) throw new AppError("not_found", "That version no longer exists.");
-  return writeKnowledgeText(ctx, section, sanitizeClientText(revision.content, 12000), "restore", revision.version);
+  return writeKnowledgeText(ctx, section, sanitizeClientText(revision.content, 12000), "restore", revision.version, expected);
+}
+
+// A replacement held edit leaves the approved version and updated_at unchanged. Bind the decision
+// to the PostgreSQL row version read alongside the proposal, including legacy rows without history.
+// Scope it to the reviewer and keep the underlying transaction ID out of the review payload.
+const reviewVersionSql = (reviewer: "$2" | "$3") =>
+  `encode(sha256((id::text || ':' || xmin::text || ':' || ${reviewer}::text)::bytea), 'hex')`;
+
+export interface HeldKnowledge {
+  section: string;
+  content: string;
+  risk_flags: string[];
+  updated_at: Date;
+  review_version: string;
+}
+
+/** Internal agency read. The caller applies the client's content-access policy and redaction before display. */
+export async function listHeldKnowledge(db: Queryable, orgId: string, reviewerId: string): Promise<HeldKnowledge[]> {
+  const { rows } = await db.query<HeldKnowledge>(
+    `select section, coalesce(pending_content, content) as content,
+            case when pending_content is not null then pending_flags else risk_flags end as risk_flags, updated_at,
+            ${reviewVersionSql("$2")} as review_version
+     from company_knowledge where org_id = $1 and (pending_content is not null or review_status = 'pending_agency_review') order by section`,
+    [orgId, reviewerId],
+  );
+  return rows;
 }
 
 /**
@@ -173,15 +204,18 @@ export async function restoreKnowledgeRevision(ctx: OrgContext, section: string,
  * A row held by the older code (review_status = 'pending_agency_review', the held text in `content`) is still decided here: approving releases it, rejecting
  * empties it, because that code kept no earlier text. Runs in the caller's transaction; the caller has already checked the agency permission for this client.
  */
-export async function decideHeldKnowledge(db: Queryable, input: { orgId: string; section: string; approve: boolean; agencyUserId: string }) {
+export async function decideHeldKnowledge(db: Queryable, input: { orgId: string; section: string; approve: boolean; agencyUserId: string; expectedReview: string }) {
   const { orgId, section, approve, agencyUserId } = input;
-  const { rows } = await db.query<{ pending_content: string | null; review_status: string }>(
-    "select pending_content, review_status from company_knowledge where org_id = $1 and section = $2 for update",
-    [orgId, section],
+  const { rows } = await db.query<{ pending_content: string | null; review_status: string; review_version: string }>(
+    `select pending_content, review_status, ${reviewVersionSql("$3")} as review_version from company_knowledge where org_id = $1 and section = $2 for update`,
+    [orgId, section, agencyUserId],
   );
   const row = rows[0];
   const legacyHeld = row?.review_status === "pending_agency_review";
   if (!row || (row.pending_content === null && !legacyHeld)) throw new AppError("conflict", "Already reviewed.");
+  if (!input.expectedReview || row.review_version !== input.expectedReview) {
+    throw new AppError("conflict", "This section or your account changed. Refresh reviews and check the latest text before deciding.");
+  }
   let revision: number | null = null;
   if (row.pending_content !== null) {
     const { rows: held } = await db.query<{ version: number }>(

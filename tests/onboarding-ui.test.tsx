@@ -7,7 +7,7 @@ import OnboardingPage from "@/app/(setup)/onboarding/page";
 import { AiPrefsForm, ProfileForms, TeamManager } from "@/components/settings/settings-forms";
 import { OnboardingApiProvider, type OnboardingApi } from "@/components/onboarding/onboarding-api";
 import { AGENT_ROLE_KEYS, type AgentRoleKey } from "@/lib/agents";
-import { buildReviewModel, computeProgress, planScope, type ConnectionFacts } from "@/lib/onboarding/engine";
+import { buildReviewModel, computeProgress, planScope, submitCheck, type ConnectionFacts } from "@/lib/onboarding/engine";
 import { QUESTION_BY_ID } from "@/lib/onboarding/definitions";
 import type { StoredAnswers, AnswerValue } from "@/lib/onboarding/types";
 import type { OnboardingSession, Suggestion } from "@/server/onboarding/service";
@@ -62,6 +62,64 @@ const input = () => document.getElementById("onboarding-input") as HTMLTextAreaE
 const generate = async () => { fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" })); return screen.findByRole("region", { name: "AI suggestion preview" }); };
 
 describe("premium onboarding interaction", () => {
+  const newSession = (answers: StoredAnswers = {}): OnboardingSession => ({
+    workforceModel: "growth_partner", questionnaireVersion: 2, status: "draft", revision: 0,
+    currentQuestionId: answers["a.business_name"] ? "a.industry" : "a.business_name", answers,
+    progress: computeProgress(answers), completedAt: null, submittedAt: null, hasUnsubmittedChanges: false, enabledRoles: [], websiteAnalysis: null,
+  });
+
+  it("starts a new blank workspace on nine essentials with an explicit switch to the full questionnaire", () => {
+    setup(undefined, {}, [], { session: newSession() });
+    const mode = screen.getByRole("switch", { name: "Essentials first" });
+    expect(mode.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("Question 1 of 9")).toBeTruthy();
+    expect(screen.getByText("9 required left")).toBeTruthy();
+    fireEvent.click(mode);
+    expect(mode.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText(`Question 1 of ${computeProgress({}).total}`)).toBeTruthy();
+  });
+
+  it("takes a new Growth Partner workspace from a prefilled company name to an explicitly approved Business Brain", async () => {
+    const saved: StoredAnswers = { "a.business_name": { ...row("Example Roofing"), source: "prefill" } };
+    const { api, done } = setup(undefined, {}, [], { session: newSession({ ...saved }) });
+    let revision = 0;
+    api.save.mockImplementation(async ({ answers }) => {
+      for (const [id, answer] of Object.entries(answers)) {
+        expect(answer.skipped).not.toBe(true);
+        saved[id] = row(answer.value ?? null);
+      }
+      return { ok: true, data: { revision: ++revision, staleBase: false, rejected: {} } };
+    });
+    api.review.mockImplementation(async () => ({ ok: true, data: buildReviewModel(saved, facts, [], undefined, [], "growth_partner", true) }));
+    expect(screen.getByText("Question 2 of 9")).toBeTruthy();
+    const answer = async (id: string, choose: () => void) => {
+      await screen.findByRole("heading", { name: QUESTION_BY_ID[id].title });
+      choose();
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    };
+    await answer("a.industry", () => fireEvent.click(screen.getByRole("radio", { name: /^Home services/ })));
+    await answer("a.business_model", () => fireEvent.click(screen.getByRole("radio", { name: /^In person/ })));
+    await answer("a.description", () => fireEvent.change(input(), { target: { value: "We repair roofs for homeowners." } }));
+    await answer("a.timezone", () => fireEvent.change(screen.getByRole("combobox"), { target: { value: "America/Chicago" } }));
+    await answer("a.contact_email", () => fireEvent.change(input(), { target: { value: "owner@example.test" } }));
+    await answer("b.goals", () => fireEvent.click(screen.getByRole("checkbox", { name: "Find more leads" })));
+    await answer("b.appointments", () => fireEvent.click(screen.getByRole("radio", { name: "No" })));
+    await answer("b.website_need", () => fireEvent.click(screen.getByRole("radio", { name: /^No, my current site/ })));
+    await screen.findByRole("region", { name: "Review your first Business Brain" });
+    const approve = screen.getByRole("button", { name: "Approve setup" });
+    expect(approve.hasAttribute("disabled")).toBe(true);
+    expect(Object.keys(saved)).toHaveLength(9);
+    expect(computeProgress(saved).requiredOutstanding).toEqual([]);
+    expect(api.submit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /I’ve reviewed my first Business Brain/ }));
+    fireEvent.click(approve);
+    await waitFor(() => expect(done).toHaveBeenCalledOnce());
+    expect(submitCheck(saved).canSubmit).toBe(true);
+    expect(api.submit).toHaveBeenCalledOnce();
+    expect(api.suggest).not.toHaveBeenCalled();
+    expect(api.readWebsite).not.toHaveBeenCalled();
+  }, 20_000);
+
   it("has one header Save & exit and exactly two same-row navigation actions", () => {
     setup();
     expect(screen.getAllByRole("button", { name: "Save & exit" })).toHaveLength(1);
@@ -133,6 +191,108 @@ describe("premium onboarding interaction", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(screen.getByRole("alert").textContent).toContain("required");
     expect(api.save).not.toHaveBeenCalled();
+  });
+
+  it("lets the owner focus on essentials and go back without discarding optional details or marking them skipped", async () => {
+    const { api } = setup("a.description", { "a.website": row("https://example.test"), "a.location": row("Austin") });
+    fireEvent.click(screen.getByRole("switch", { name: "Essentials first" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(screen.getByRole("alert").textContent).toContain("required");
+    expect(api.save).not.toHaveBeenCalled();
+    fireEvent.change(input(), { target: { value: "We manage rental properties." } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("heading", { name: "What time zone are you in?" });
+    expect(api.save.mock.calls[0][0].currentQuestionId).toBe("a.timezone");
+    expect(Object.keys(api.save.mock.calls[0][0].answers)).toEqual(["a.description"]);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await screen.findByRole("heading", { name: "Tell us what your business does." });
+    fireEvent.click(screen.getByRole("switch", { name: "Essentials first" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("heading", { name: "Where can we find you online?" });
+    expect(input().value).toBe("https://example.test");
+    expect(screen.getByRole("button", { name: "Clear answer and skip" })).toBeTruthy();
+  });
+
+  it("includes conditional opening hours and returns to unanswered essentials from a later section", async () => {
+    setup("b.website_need", {
+      "a.description": row("We repair roofs."), "a.timezone": row("America/Chicago"), "a.contact_email": row("owner@example.test"),
+      "b.goals": row(["more_leads"]), "b.appointments": row(false), "b.website_need": row("have"), "c.response_hours": row("business_hours"),
+    });
+    expect(screen.getByText("1 required left")).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "Essentials first" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("heading", { name: "When are you open?" });
+    expect(screen.getByText("Required")).toBeTruthy();
+  });
+
+  it("still requires confirmation of a sensitive optional draft before taking the shortcut to review", async () => {
+    const { api } = setup("b.website_need", {
+      "a.description": row("We repair roofs."), "a.timezone": row("America/Chicago"), "a.contact_email": row("owner@example.test"),
+      "b.goals": row(["more_leads"]), "b.appointments": row(false), "b.website_need": row("have"),
+      "c.never_promise": { ...row("No price guarantees."), source: "ai_suggestion", needsConfirmation: true },
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Essentials first" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("heading", { name: "Is there anything your AI must never promise?" });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(screen.getByRole("alert").textContent).toContain("Check this suggestion");
+    expect(api.review).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "I've checked this" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("heading", { name: "Review and approve your setup." });
+    expect(api.review).toHaveBeenCalledOnce();
+    expect(api.submit).not.toHaveBeenCalled();
+  });
+
+  it("keeps a direct edit on the return-to-review path if saving fails", async () => {
+    const { api } = setup("a.website", {}, [], { startQuestionId: "a.description" });
+    api.save.mockResolvedValueOnce({ ok: false, error: "Offline" }).mockResolvedValueOnce({ ok: false, error: "Offline" });
+    fireEvent.change(input(), { target: { value: "Roof repairs." } });
+    fireEvent.click(screen.getByRole("button", { name: "Back to review" }));
+    await screen.findByText("Not saved");
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(input().value).toBe("Roof repairs.");
+    fireEvent.click(screen.getByRole("button", { name: "Back to review" }));
+    await screen.findByRole("heading", { name: "Review and approve your setup." });
+  });
+
+  it("withdraws the old approval and never shows stale review data after a failed refresh", async () => {
+    const { api } = setup("f.review", { "f.review": row(true), "a.description": row("Previous description") });
+    await screen.findByText("Previous description");
+    api.review.mockRejectedValueOnce(new Error("private backend detail"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit What you do" }));
+    await screen.findByRole("heading", { name: "Tell us what your business does." });
+    fireEvent.change(input(), { target: { value: "Updated description" } });
+    fireEvent.click(screen.getByRole("button", { name: "Back to review" }));
+    await screen.findByText(/couldn’t load your latest answers/);
+    expect(screen.queryByText("Previous description")).toBeNull();
+    expect(screen.queryByText(/private backend detail/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve setup" }).hasAttribute("disabled")).toBe(true);
+    api.review.mockResolvedValue({ ok: true, data: { ...buildReviewModel({ "a.description": row("Updated description") }, facts, []), blockers: [] } });
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("Updated description");
+    expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Approve setup" }).hasAttribute("disabled")).toBe(true);
+    expect(api.submit).not.toHaveBeenCalled();
+  });
+
+  it("recovers from a failed website read and ignores results after the address changes", async () => {
+    const { api } = setup("a.website", { "a.website": row("https://before.test") });
+    let finish!: () => void;
+    api.readWebsite.mockRejectedValueOnce(new Error("private detail")).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, data: { origin: "https://before.test", analyzedAt: "2026-12-27", suggestions: [] } });
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "Read my website" }));
+    await screen.findByText(/couldn’t read this website/);
+    expect(screen.queryByText(/private detail/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Read my website" }));
+    await waitFor(() => expect(api.readWebsite).toHaveBeenCalledTimes(2));
+    fireEvent.change(input(), { target: { value: "https://after.test" } });
+    finish();
+    await screen.findByRole("button", { name: "Read my website" });
+    expect(screen.queryByRole("button", { name: "Read it again" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("validates required answers before advancing", () => {

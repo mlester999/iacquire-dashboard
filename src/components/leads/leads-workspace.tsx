@@ -32,7 +32,14 @@ import { Segmented, Sheet, Switch, Tabs } from "@/components/ui/overlays";
 import { PageHero,CoverageBar } from "@/components/ui/workspace";
 import { addLeadCompanyEvidenceAction, createResearchAction, requestCrmImportAction, retryResearchAction, reviewLeadsAction, saveTargetingAction, type LeadCompanyEvidenceActionState } from "@/app/actions/leads";
 import { type AgentStatus } from "@/lib/agents";
-import { INFLUENCER_PLATFORM_ADAPTERS, INFLUENCER_RESEARCH_AVAILABLE } from "@/lib/leads-targeting";
+import {
+  INFLUENCER_PLATFORM_ADAPTERS, INFLUENCER_RESEARCH_AVAILABLE, TARGETING_CHANGED, TARGETING_TAG_LENGTH,
+  TARGETING_TAG_LIMITS, type Targeting, type TargetingTag,
+} from "@/lib/leads-targeting";
+import { WorkViewContext } from "@/components/work/use-work-action";
+import type { WorkViewScope } from "@/lib/work-view-scope";
+import { LEAD_EXPORT_LIMIT, LEAD_PAGE_SIZE, leadViewUrl, parseLeadView, type LeadCounts, type LeadView } from "@/lib/lead-view";
+import { useUrlSearch } from "@/components/crm/url-search";
 import { WorkJobPanel } from "@/components/work/job-progress";
 import { LeadListUploadForm } from "@/components/leads/lead-list-upload-form";
 import { leadSourceLabel } from "@/lib/lead-list-upload";
@@ -105,20 +112,6 @@ const QUALIFICATION_TONE: Record<Lead["qualification_state"], StatusTone> = {
   disqualified: "danger",
 };
 
-interface Targeting {
-  industries: string[];
-  countries: string[];
-  regions: string[];
-  businessSize: string;
-  servicesNeeded: string[];
-  keywords: string[];
-  customerType: string;
-  buyingSignals: string[];
-  excluded: string[];
-  minimumCriteria: string;
-  influencer: { enabled: boolean; platform: string; niche: string; region: string; minFollowers: number; engagementCriteria: string; objective: string };
-}
-
 const SCORE_LABELS: Record<string, [string, number]> = {
   service_fit: ["Service fit", 30],
   problem_evidence: ["Problem evidence", 25],
@@ -164,55 +157,107 @@ function canRequestLeadImport(lead: Lead) {
     && ["not_synced", "blocked", "failed"].includes(lead.crm_sync_status);
 }
 
+function useLeadScope() {
+  const scope = React.useContext(WorkViewContext);
+  if (!scope) throw new Error("Lead controls require a workspace.");
+  return scope;
+}
+
 export function LeadsWorkspace(props: {
+  scope: WorkViewScope;
+  view: LeadView;
+  counts: LeadCounts;
   leads: Lead[];
   requests: ResearchRequest[];
-  targeting: Targeting;
+  targeting: Targeting | null;
   hunterReady: boolean;
   hunterStatus: AgentStatus;
   canResearch: boolean;
   canUpload?: boolean;
   canReview: boolean;
+  canViewApprovals: boolean;
   canExport: boolean;
-  initialTab: string;
   timeZone: string;
 }) {
-  const [tab, setTab] = React.useState(props.initialTab === "upload" && !props.canUpload ? "review" : props.initialTab);
-  const pending = props.leads.filter((l) => l.review_status === "pending");
+  const router = useRouter();
+  const [changing, startTransition] = React.useTransition();
+  const { scope, view, counts } = props;
+  const selectTab = (tab: string) => startTransition(() => {
+    router.push(leadViewUrl(parseLeadView({ tab }, Boolean(props.canUpload))), { scroll: false });
+  });
+  const exportParams = new URLSearchParams({ workspaceId: scope.workspaceId, viewerId: scope.viewerId, status: view.status, sort: view.sort });
+  if (view.q) exportParams.set("q", view.q);
+  if (view.handoff) exportParams.set("handoff", "1");
+  const review = view.tab === "review";
   return (
-    <div className="space-y-6">
-      <PageHero eyebrow="Lead intelligence" title="Find the right fit. Build a stronger pipeline." description="Find businesses that match your ideal customer. Review the evidence, keep the right ones and approve what happens next." icon={<Radar className="size-4"/>} action={props.canExport && props.leads.length > 0 ? (
-          <ButtonLink href="/api/leads/export" variant="secondary" prefetch={false}>
-            <Download className="size-4" /> Export CSV
-          </ButtonLink>
-        ):undefined} aside={<div className="rounded-2xl border border-line bg-surface/80 p-5"><p className="text-[12px] font-medium uppercase tracking-wider text-muted">Your lead pipeline</p><div className="mt-3 flex items-baseline gap-2"><strong className="text-[32px] font-semibold tracking-tight">{props.leads.length}</strong><span className="text-[14px] text-muted">candidates</span></div><div className="mt-4"><CoverageBar label="Lead review status" parts={[{label:"Review",count:pending.length,color:"var(--warning)"},{label:"Approved",count:props.leads.filter(lead=>lead.review_status==="approved").length,color:"var(--success)"},{label:"Other",count:props.leads.length-pending.length-props.leads.filter(lead=>lead.review_status==="approved").length,color:"var(--muted)"}]}/></div></div>}/>
-      <HunterBanner ready={props.hunterReady} status={props.hunterStatus} />
-      <div data-aqi-target="leads.tabs">
-      <Tabs
-        id="leads-tabs"
-        className="flex-wrap"
-        value={tab}
-        onValueChange={setTab}
-        items={[
-          { value: "review", label: "Review queue", count: pending.length },
-          { value: "all", label: "All leads", count: props.leads.length },
-          { value: "research", label: "Research" },
-          ...(props.canUpload ? [{ value: "upload", label: "Upload CSV" }] : []),
-          { value: "targeting", label: "Targeting rules" },
-        ]}
-      >
-      {tab === "review" && <LeadTable leads={pending} canReview={props.canReview} timeZone={props.timeZone} emptyTitle="No leads waiting for review" emptyBody={props.canUpload ? "Start a research request or upload a company list. New candidates appear here for review." : "New candidates appear here when your workspace has leads to review."} mode="review" />}
-      {tab === "all" && <LeadTable leads={props.leads} canReview={props.canReview} timeZone={props.timeZone} emptyTitle="No leads yet" emptyBody={props.canUpload ? "Start a research request or upload a company list to build your pipeline." : "Leads appear when your workspace adds them."} mode="all" />}
-      {tab === "research" && <ResearchPanel {...props} />}
-      {tab === "upload" && props.canUpload && <LeadListUploadForm openReview={() => setTab("review")} />}
-      {tab === "targeting" && <TargetingForm targeting={props.targeting} canEdit={props.canResearch} />}
-      </Tabs>
+    <WorkViewContext.Provider value={scope}>
+      <div className="space-y-6">
+        <PageHero
+          eyebrow="Lead intelligence"
+          title="Leads"
+          description={props.canReview
+            ? "Review the sources behind each lead. Approving a lead confirms fit. Adding it to your CRM takes a separate approval."
+            : "Check the sources, fit scores and review decisions for your workspace’s leads."}
+          icon={<Radar className="size-4" />}
+          action={props.canExport && counts.matching > 0 ? (
+            <ButtonLink href={`/api/leads/export?${exportParams}`} variant="secondary" prefetch={false}>
+              <Download className="size-4" aria-hidden />
+              {counts.matching > LEAD_EXPORT_LIMIT ? `Export first ${LEAD_EXPORT_LIMIT} matches` : `Export ${counts.matching} ${counts.matching === 1 ? "lead" : "leads"} as CSV`}
+            </ButtonLink>
+          ) : undefined}
+          aside={<div className="min-w-0 rounded-2xl border border-line bg-surface/90 p-5">
+            <p className="text-[12px] font-medium uppercase tracking-wider text-muted">Your lead pipeline</p>
+            <div className="mt-2 flex flex-wrap items-baseline gap-2">
+              <strong className="text-[30px] font-semibold tracking-tight tabular-nums">{counts.total.toLocaleString("en-US")}</strong>
+              <span className="text-[14px] text-muted">{counts.total === 1 ? "candidate" : "candidates"}</span>
+            </div>
+            <div className="mt-3"><CoverageBar label="Lead review status" parts={[
+              { label: "Review", count: counts.pending, color: "var(--warning)" },
+              { label: "Approved", count: counts.approved, color: "var(--success)" },
+              { label: "Other", count: counts.total - counts.pending - counts.approved, color: "var(--muted)" },
+            ]} /></div>
+          </div>}
+        />
+        <HunterBanner ready={props.hunterReady} status={props.hunterStatus} canResearch={props.canResearch} />
+        <div data-aqi-target="leads.tabs" aria-busy={changing}>
+          <Tabs
+            id="leads-tabs"
+            className="flex-wrap"
+            value={view.tab}
+            onValueChange={selectTab}
+            items={[
+              { value: "review", label: "Review queue", count: counts.pending },
+              { value: "all", label: "All leads", count: counts.total },
+              { value: "research", label: "Research" },
+              ...(props.canUpload ? [{ value: "upload", label: "Upload CSV" }] : []),
+              { value: "targeting", label: "Targeting rules" },
+            ]}
+          >
+            {changing && <p className="mb-2 text-sm text-muted" role="status">Loading leads…</p>}
+            {(review || view.tab === "all") && <LeadTable
+              key={view.tab} view={view} counts={counts} leads={props.leads} canReview={props.canReview}
+              timeZone={props.timeZone} changing={changing} canViewApprovals={props.canViewApprovals}
+              emptyTitle={review ? "No leads waiting for review" : "No leads yet"}
+              emptyBody={review && counts.total > 0 ? "Your queue is clear. You can find past decisions in All leads."
+                : props.canUpload ? "Start a research request or upload a company list. New candidates appear here for review."
+                : "New candidates appear here when your workspace has leads to review."}
+              emptyAction={review && counts.total > 0
+                ? <Button variant="secondary" size="sm" onClick={() => selectTab("all")}>View all leads</Button>
+                : props.canResearch
+                  ? <Button variant="secondary" size="sm" onClick={() => selectTab("research")}>Open research</Button>
+                  : undefined}
+            />}
+            {view.tab === "research" && <ResearchPanel {...props} />}
+            {view.tab === "upload" && props.canUpload && <LeadListUploadForm scope={scope} openReview={() => selectTab("review")} />}
+            {view.tab === "targeting" && props.targeting && <TargetingForm targeting={props.targeting} canEdit={props.canResearch} />}
+          </Tabs>
+        </div>
       </div>
-    </div>
+    </WorkViewContext.Provider>
   );
 }
 
-function HunterBanner({ ready, status }: { ready: boolean; status: AgentStatus }) {
+function HunterBanner({ ready, status, canResearch }: { ready: boolean; status: AgentStatus; canResearch: boolean }) {
   return (
     <div className="card-surface relative flex flex-col gap-3 overflow-hidden rounded-2xl p-4 sm:flex-row sm:items-center">
       <AccentTop tone={ready ? "success" : "warning"} />
@@ -221,86 +266,129 @@ function HunterBanner({ ready, status }: { ready: boolean; status: AgentStatus }
         <p className="flex flex-wrap items-center gap-2 text-[14px] font-semibold">
           AI Growth Partner <AgentStatusBadge status={status} />
         </p>
-        <p className="mt-0.5 text-[14px] text-muted">{ready ? "Research uses only sources enabled with saved request and spend limits in Growth Partner Settings. If no discovery source is enabled, the run stays blocked." : "You can save research requests now. Choose Run now in Research history when AI Growth Partner is ready."}</p>
+        <p className="mt-0.5 text-[14px] text-muted">{!canResearch ? "Workspace owners and admins can request research. You can follow its progress in Research history." : ready ? "Research uses only sources enabled with saved request and spend limits in Growth Partner Settings. If no discovery source is enabled, the run stays blocked." : "You can save research requests now. Choose Run now in Research history when AI Growth Partner is ready."}</p>
       </div>
     </div>
   );
 }
 
-function LeadTable({ leads, canReview, timeZone, emptyTitle, emptyBody, mode }: { leads: Lead[]; canReview: boolean; timeZone: string; emptyTitle: string; emptyBody: string; mode: "review" | "all" }) {
+function LeadTable({ leads, counts, view, canReview, canViewApprovals, timeZone, emptyTitle, emptyBody, emptyAction, changing }: {
+  leads: Lead[];
+  counts: LeadCounts;
+  view: LeadView;
+  canReview: boolean;
+  canViewApprovals: boolean;
+  timeZone: string;
+  emptyTitle: string;
+  emptyBody: string;
+  emptyAction?: React.ReactNode;
+  changing: boolean;
+}) {
   const router = useRouter();
+  const scope = useLeadScope();
+  const [navigating, startTransition] = React.useTransition();
+  const [saving, setSaving] = React.useState(false);
   const [selected, setSelected] = React.useState<string[]>([]);
   const [openLeadId, setOpenLeadId] = React.useState<string | null>(null);
+  const [shown, setShown] = React.useState(view);
+  if (shown !== view) {
+    setShown(view);
+    setSelected([]);
+    if (leadViewUrl(shown) !== leadViewUrl(view)) setOpenLeadId(null);
+  }
+  const navigate = (patch: Partial<LeadView>, replace = false) => {
+    setSelected([]);
+    const url = leadViewUrl({ ...view, page: 1, ...patch });
+    startTransition(() => {
+      if (replace) router.replace(url, { scroll: false });
+      else router.push(url, { scroll: false });
+    });
+  };
+  const search = useUrlSearch(view.q, view, (q) => navigate({ q }, true));
+  const mode = view.tab;
+  const searching = search.text.trim() !== view.q;
+  const busy = changing || saving || searching || navigating;
   const activeLead = leads.find((lead) => lead.id === openLeadId) ?? null;
-  const [query, setQuery] = React.useState("");
-  const [status, setStatus] = React.useState("all");
-  const [sort, setSort] = React.useState("newest");
-  const [busy, setBusy] = React.useState(false);
-  const filtered = leads.filter(
-    (l) => (status === "all" || l.review_status === status) && (!query || `${l.business_name} ${l.industry ?? ""} ${l.location ?? ""}`.toLowerCase().includes(query.toLowerCase())),
-  ).sort((a, b) => sort === "score" ? (b.score ?? -1) - (a.score ?? -1) : sort === "name" ? a.business_name.localeCompare(b.business_name) : new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  const pages = Math.ceil(counts.matching / LEAD_PAGE_SIZE);
+  const first = (view.page - 1) * LEAD_PAGE_SIZE + 1;
+  const pageSelected = leads.length > 0 && leads.every((lead) => selected.includes(lead.id));
+  const selectPage = (checked: boolean) => setSelected(checked ? leads.map((lead) => lead.id) : []);
   const toggle = (id: string) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  const clearFilters = () => {
+    search.reset();
+    navigate({ status: mode === "review" ? "pending" : "all", q: "", handoff: false });
+  };
 
   const review = async (ids: string[], decision: "approve" | "reject") => {
-    setBusy(true);
+    setSaving(true);
     try {
-      const res = await reviewLeadsAction(ids, decision);
+      const res = await reviewLeadsAction(scope, ids, decision);
       if (!res.ok) return toast.error(res.error);
       toast.success(`${res.data.updated} lead${res.data.updated === 1 ? "" : "s"} ${decision === "approve" ? "approved" : "rejected"}`);
       setSelected([]);
       setOpenLeadId(null);
-      router.refresh();
+      startTransition(() => router.refresh());
     } catch {
       toast.error("We couldn't confirm the review. Refresh to check its status before trying again.");
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   };
   const importToCrm = async (ids: string[]) => {
-    setBusy(true);
+    setSaving(true);
     try {
-      const res = await requestCrmImportAction(ids);
+      const res = await requestCrmImportAction(scope, ids);
       if (!res.ok) return toast.error(res.error);
-      toast.success("Import request sent to the Approval Center", { action: { label: "Open", onClick: () => router.push("/approvals") } });
+      toast.success("CRM import requested. An approver must review it before any records are added.", canViewApprovals
+        ? { action: { label: "Approvals", onClick: () => router.push("/approvals") } }
+        : undefined);
       setSelected([]);
-      router.refresh();
+      startTransition(() => router.refresh());
     } catch {
-      toast.error("We couldn't confirm the import request. Check the Approval Center before trying again.");
+      toast.error("We couldn't confirm the import request. Refresh the lead status before trying again.");
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   };
 
-  if (!leads.length) {
+  if (!leads.length && !view.q && !view.handoff && (mode === "review" || view.status === "all")) {
     return (
       <Card>
-        <EmptyState icon={<Radar className="size-5" />} title={emptyTitle} description={emptyBody} />
+        <EmptyState icon={<Radar className="size-5" />} title={emptyTitle} description={emptyBody} action={emptyAction} />
       </Card>
     );
   }
   const selectedLeads = leads.filter((l) => selected.includes(l.id));
-  const eligibleReviewIds = selectedLeads.filter((lead) => lead.review_status === "pending" && lead.qualification_state !== "disqualified" && !needsCompanyEvidence(lead)).map((lead) => lead.id);
+  const pendingLeads = selectedLeads.filter((lead) => lead.review_status === "pending");
+  const eligibleReviewIds = pendingLeads.filter((lead) => lead.qualification_state !== "disqualified" && !needsCompanyEvidence(lead)).map((lead) => lead.id);
   const eligibleImportIds = selectedLeads.filter(canRequestLeadImport).map((lead) => lead.id);
   return (
     <Card className="overflow-hidden" data-aqi-target="leads.review-table">
-      <div className="flex flex-col gap-3 border-b border-line p-4 sm:flex-row sm:items-center">
-        <div className="relative flex-1">
+      {view.handoff && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-primary-soft/40 px-4 py-3">
+          <span className="text-sm font-medium">Approved leads awaiting a CRM handoff</span>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => navigate({ handoff: false })}>Show all approved</Button>
+        </div>
+      )}
+      <div className="flex flex-col gap-3 border-b border-line p-4 lg:flex-row lg:flex-wrap lg:items-center">
+        <div className="relative min-w-[min(100%,220px)] flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-faint" />
           <label htmlFor={`lead-search-${mode}`} className="sr-only">
             Search leads
           </label>
-          <Input id={`lead-search-${mode}`} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by name, industry or location" className="pl-9" />
+          <Input id={`lead-search-${mode}`} value={search.text} maxLength={120} onChange={(e) => { setSelected([]); search.setText(e.target.value); }} placeholder="Search by name, industry or location" className="pl-9" />
         </div>
-        <Select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Sort leads" className="sm:max-w-44">
+        <Select value={view.sort} disabled={busy} onChange={(event) => navigate({ sort: event.target.value as LeadView["sort"] })} aria-label="Sort leads" className="lg:max-w-44">
           <option value="newest">Newest research</option><option value="score">Highest fit score</option><option value="name">Business A–Z</option>
         </Select>
         {mode === "all" && (
+          <div className="max-w-full overflow-x-auto">
           <Segmented
             id="lead-status"
             ariaLabel="Filter by review status"
             size="sm"
-            value={status}
-            onChange={setStatus}
+            value={view.status}
+            onChange={(status) => { if (!busy) navigate({ status: status as LeadView["status"], handoff: false }); }}
             options={[
               { value: "all", label: "All" },
               { value: "pending", label: "Pending" },
@@ -308,18 +396,27 @@ function LeadTable({ leads, canReview, timeZone, emptyTitle, emptyBody, mode }: 
               { value: "rejected", label: "Rejected" },
             ]}
           />
+          </div>
         )}
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5 text-[12px] text-muted"><span>{filtered.length} of {leads.length} leads</span>{canReview && <label className="flex min-h-11 cursor-pointer items-center gap-2 md:hidden"><input type="checkbox" className="size-4 accent-[var(--primary)]" checked={filtered.length > 0 && filtered.every((lead) => selected.includes(lead.id))} onChange={(event) => setSelected(event.target.checked ? filtered.map((lead) => lead.id) : [])} /> Select visible leads</label>}</div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5 text-[12px] text-muted">
+        <span role="status">{searching || navigating ? "Updating leads…" : counts.matching > 0
+          ? `${first}–${first + leads.length - 1} of ${counts.matching} ${counts.matching === 1 ? "lead" : "leads"}`
+          : "0 leads"}</span>
+        {canReview && leads.length > 0 && <label className="flex min-h-11 cursor-pointer items-center gap-2 md:hidden">
+          <input type="checkbox" className="size-4 accent-[var(--primary)]" disabled={busy} checked={pageSelected} onChange={(e) => selectPage(e.target.checked)} />
+          Select this page
+        </label>}
+      </div>
       <AnimatePresence>
         {selected.length > 0 && canReview && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} className="overflow-hidden border-b border-line bg-primary-soft/40">
             <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
-              <span className="text-[14px] font-medium">{selected.length} selected{selected.some((id) => !filtered.some((lead) => lead.id === id)) ? " · includes leads hidden by these filters" : ""}</span>
+              <span className="text-[14px] font-medium">{selectedLeads.length} selected</span>
               <div className="ml-auto flex flex-wrap gap-2">
-                {selectedLeads.some((l) => l.review_status === "pending") && (
-                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => review(selected, "reject")}>
-                    <X className="size-3.5" /> Reject
+                {pendingLeads.length > 0 && (
+                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => review(pendingLeads.map((lead) => lead.id), "reject")}>
+                    <X className="size-3.5" /> Reject {pendingLeads.length}
                   </Button>
                 )}
                 {eligibleReviewIds.length > 0 && (
@@ -338,12 +435,12 @@ function LeadTable({ leads, canReview, timeZone, emptyTitle, emptyBody, mode }: 
         )}
       </AnimatePresence>
       <div className="divide-y divide-line md:hidden">
-        {filtered.map((lead) => (
+        {leads.map((lead) => (
           <article key={lead.id} className={cn("px-4 py-4", selected.includes(lead.id) && "bg-primary-soft/30")}>
             <div className="flex items-start gap-3">
               {canReview && (
                 <label className="flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg hover:bg-surface-2">
-                  <input type="checkbox" aria-label={`Select ${lead.business_name}`} className="size-4 accent-[var(--primary)]" checked={selected.includes(lead.id)} onChange={() => toggle(lead.id)} />
+                  <input type="checkbox" aria-label={`Select ${lead.business_name}`} className="size-4 accent-[var(--primary)]" disabled={busy} checked={selected.includes(lead.id)} onChange={() => toggle(lead.id)} />
                 </label>
               )}
               <button type="button" onClick={() => setOpenLeadId(lead.id)} className="flex min-w-0 flex-1 items-start gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary">
@@ -375,10 +472,10 @@ function LeadTable({ leads, canReview, timeZone, emptyTitle, emptyBody, mode }: 
                 <th className="w-10 px-4 py-3">
                   <input
                     type="checkbox"
-                    aria-label="Select all"
+                    aria-label="Select all leads on this page"
                     className="size-4 accent-[var(--primary)]"
-                    checked={filtered.length > 0 && filtered.every((l) => selected.includes(l.id))}
-                    onChange={(e) => setSelected(e.target.checked ? filtered.map((l) => l.id) : [])}
+                    checked={pageSelected} disabled={busy}
+                    onChange={(e) => selectPage(e.target.checked)}
                   />
                 </th>
               )}
@@ -391,11 +488,11 @@ function LeadTable({ leads, canReview, timeZone, emptyTitle, emptyBody, mode }: 
             </tr>
           </thead>
           <tbody className="divide-y divide-line">
-            {filtered.map((l) => (
+            {leads.map((l) => (
               <tr key={l.id} className={cn("cursor-pointer transition hover:bg-surface-2/60", selected.includes(l.id) && "bg-primary-soft/30")} onClick={() => setOpenLeadId(l.id)}>
                 {canReview && (
                   <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                    <input type="checkbox" aria-label={`Select ${l.business_name}`} className="size-4 accent-[var(--primary)]" checked={selected.includes(l.id)} onChange={() => toggle(l.id)} />
+                    <input type="checkbox" aria-label={`Select ${l.business_name}`} className="size-4 accent-[var(--primary)]" disabled={busy} checked={selected.includes(l.id)} onChange={() => toggle(l.id)} />
                   </td>
                 )}
                 <td className="px-3 py-3">
@@ -424,13 +521,20 @@ function LeadTable({ leads, canReview, timeZone, emptyTitle, emptyBody, mode }: 
           </tbody>
         </table>
       </div>
-      {filtered.length === 0 && <EmptyState compact icon={<Search className="size-5"/>} title="No matching leads" description="Try another search or review status." action={<Button variant="secondary" size="sm" onClick={() => { setQuery(""); setStatus("all"); }}>Clear filters</Button>}/>}
-      <LeadSheet lead={activeLead} onClose={() => setOpenLeadId(null)} canReview={canReview} timeZone={timeZone} onReview={review} onImport={importToCrm} busy={busy} />
+      {leads.length === 0 && <EmptyState compact icon={<Search className="size-5" />} title="No matching leads" description="Try another search or review status." action={<Button variant="secondary" size="sm" onClick={clearFilters}>Clear filters</Button>} />}
+      {pages > 1 && (
+        <nav className="flex flex-wrap items-center justify-between gap-2 border-t border-line p-3" aria-label="Lead pages">
+          <Button size="sm" variant="secondary" disabled={busy || view.page <= 1} onClick={() => navigate({ page: view.page - 1 })}>Previous</Button>
+          <span className="text-[13px] tabular-nums text-muted">Page {view.page} of {pages}</span>
+          <Button size="sm" variant="secondary" disabled={busy || view.page >= pages} onClick={() => navigate({ page: view.page + 1 })}>Next</Button>
+        </nav>
+      )}
+      <LeadSheet lead={activeLead} onClose={() => setOpenLeadId(null)} canReview={canReview} canViewApprovals={canViewApprovals} timeZone={timeZone} onReview={review} onImport={importToCrm} busy={busy} />
     </Card>
   );
 }
 
-function LeadSheet({ lead, onClose, canReview, timeZone, onReview, onImport, busy }: { lead: Lead | null; onClose: () => void; canReview: boolean; timeZone: string; onReview: (ids: string[], d: "approve" | "reject") => void; onImport: (ids: string[]) => void; busy: boolean }) {
+function LeadSheet({ lead, onClose, canReview, canViewApprovals, timeZone, onReview, onImport, busy }: { lead: Lead | null; onClose: () => void; canReview: boolean; canViewApprovals: boolean; timeZone: string; onReview: (ids: string[], d: "approve" | "reject") => void; onImport: (ids: string[]) => void; busy: boolean }) {
   const sourceLabel = leadSourceLabel(lead?.source_platform ?? "");
   const uploaded = lead?.source_platform === "tenant_upload";
   const canAddCompanyEvidence = lead && canReview && needsCompanyEvidence(lead)
@@ -574,6 +678,12 @@ function LeadSheet({ lead, onClose, canReview, timeZone, onReview, onImport, bus
               <dt className="text-muted">CRM</dt>
               <dd className="mt-1.5 flex flex-col items-start gap-2">
                 <StatusPill tone={SYNC_TONE[lead.crm_sync_status] ?? "neutral"} size="sm">{SYNC_LABEL[lead.crm_sync_status] ?? sentenceCase(lead.crm_sync_status)}</StatusPill>
+                {lead.crm_sync_status === "awaiting_approval" && (
+                  <>
+                    <p className="text-[13px] text-muted">An approver must review this request before the lead is added to the CRM.</p>
+                    {canViewApprovals && <ButtonLink size="sm" variant="secondary" href="/approvals">Open approvals</ButtonLink>}
+                  </>
+                )}
                 {lead.crm_sync_status === "synced" && lead.crm_company_id && (
                   <ButtonLink size="sm" variant="secondary" href={`/crm/companies/${lead.crm_company_id}?tab=tasks`}>Open CRM tasks</ButtonLink>
                 )}
@@ -617,7 +727,8 @@ function LeadSheet({ lead, onClose, canReview, timeZone, onReview, onImport, bus
 const initialCompanyEvidenceState: LeadCompanyEvidenceActionState = { status: "idle" };
 
 function LeadCompanyEvidenceForm({ leadId }: { leadId: string }) {
-  const [state, action, pending] = React.useActionState(addLeadCompanyEvidenceAction.bind(null, leadId), initialCompanyEvidenceState);
+  const scope = useLeadScope();
+  const [state, action, pending] = React.useActionState(addLeadCompanyEvidenceAction.bind(null, scope, leadId), initialCompanyEvidenceState);
   return (
     <form action={action} className="space-y-3 rounded-xl border border-line p-4">
       <div>
@@ -642,6 +753,7 @@ function LeadCompanyEvidenceForm({ leadId }: { leadId: string }) {
 
 function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { requests: ResearchRequest[]; hunterReady: boolean; canResearch: boolean; timeZone: string }) {
   const router = useRouter();
+  const scope = useLeadScope();
   const [prompt, setPrompt] = React.useState("");
   const [campaign, setCampaign] = React.useState<"business" | "influencer">("business");
   const [pending, setPending] = React.useState(false);
@@ -660,7 +772,7 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
     if (pending) return;
     setPending(true);
     try {
-      const res = await createResearchAction(prompt, campaign, hunterReady ? "run" : "save");
+      const res = await createResearchAction(scope, prompt, campaign, hunterReady ? "run" : "save");
       if (!res.ok) return toast.error(res.error);
       toast[res.data.status === "queued" ? "success" : "info"](res.data.status === "queued" ? "Research queued" : "Request saved. Choose Run now in Research history when AI Growth Partner is ready.");
       setActiveJobId(res.data.jobId ?? null);
@@ -676,7 +788,7 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
     if (retrying) return;
     setRetrying(requestId);
     try {
-      const res = await retryResearchAction(requestId);
+      const res = await retryResearchAction(scope, requestId);
       if (!res.ok) return toast.error(res.error);
       toast.success("Research queued");
       router.refresh();
@@ -789,22 +901,45 @@ function ResearchPanel({ requests, hunterReady, canResearch, timeZone }: { reque
   );
 }
 
-function TagInput({ id, label, values, onChange, placeholder, disabled, hint }: { id: string; label: string; values: string[]; onChange: (v: string[]) => void; placeholder: string; disabled?: boolean; hint?: string }) {
-  const [draft, setDraft] = React.useState("");
+function tagIssue(field: TargetingTag, values: string[], next: string) {
+  if (!next) return null;
+  if (next.length > TARGETING_TAG_LENGTH) return `Use ${TARGETING_TAG_LENGTH} characters or fewer. Your entry has ${next.length}.`;
+  if (values.some((value) => value.toLowerCase() === next.toLowerCase())) return "This item is already listed. Clear the entry or enter a different item.";
+  const limit = TARGETING_TAG_LIMITS[field];
+  return values.length >= limit ? `This list holds up to ${limit} items. Remove one or clear your entry.` : null;
+}
+
+function TagInput({ id, label, field, values, draft, setDraft, onChange, placeholder, disabled }: {
+  id: string;
+  label: string;
+  field: TargetingTag;
+  values: string[];
+  draft: string;
+  setDraft: (draft: string) => void;
+  onChange: (values: string[]) => void;
+  placeholder: string;
+  disabled: boolean;
+}) {
+  const next = draft.trim();
+  const error = tagIssue(field, values, next);
   const add = () => {
-    const v = draft.trim().replace(/,$/, "");
-    if (v && !values.includes(v) && values.length < 20) onChange([...values, v.slice(0, 120)]);
+    if (disabled || !next || error) return;
+    onChange([...values, next]);
     setDraft("");
   };
   return (
-    <Field label={label} htmlFor={id} optional hint={hint}>
-      <div className={cn("flex min-h-11 flex-wrap items-center gap-1.5 rounded-xl border border-line-strong bg-surface px-2 py-1.5 shadow-soft focus-within:border-primary focus-within:ring-4 focus-within:ring-primary/12", disabled && "opacity-60")}>
-        {values.map((v) => (
-          <span key={v} className="inline-flex items-center gap-1 rounded-lg bg-surface-2 px-2 py-1 text-[13px]">
-            {v}
+    <Field label={label} htmlFor={id} optional className="min-w-0">
+      <div className={cn(
+        "flex min-h-11 flex-wrap items-center gap-1.5 rounded-xl border bg-surface px-2 py-1.5 shadow-soft focus-within:ring-4",
+        error ? "border-danger focus-within:ring-danger/15" : "border-line-strong focus-within:border-primary focus-within:ring-primary/12",
+        disabled && "opacity-60",
+      )}>
+        {values.map((value, index) => (
+          <span key={`${index}-${value}`} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg bg-surface-2 px-2 py-1 text-[13px]">
+            <span className="min-w-0 [overflow-wrap:anywhere]">{value}</span>
             {!disabled && (
-              <button type="button" onClick={() => onChange(values.filter((x) => x !== v))} aria-label={`Remove ${v}`} className="text-muted hover:text-ink">
-                <X className="size-3" />
+              <button type="button" onClick={() => onChange(values.filter((_, i) => i !== index))} aria-label={`Remove ${value}`} className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:text-ink">
+                <X className="size-3.5" aria-hidden />
               </button>
             )}
           </span>
@@ -813,42 +948,110 @@ function TagInput({ id, label, values, onChange, placeholder, disabled, hint }: 
           id={id}
           value={draft}
           disabled={disabled}
+          aria-invalid={Boolean(error)}
+          aria-describedby={`${id}-feedback`}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter" || e.key === ",") {
               e.preventDefault();
               add();
-            } else if (e.key === "Backspace" && !draft && values.length) onChange(values.slice(0, -1));
+            } else if (e.key === "Backspace" && !draft && values.length) {
+              e.preventDefault();
+              setDraft(values[values.length - 1]);
+              onChange(values.slice(0, -1));
+            }
           }}
           onBlur={add}
           placeholder={values.length ? "" : placeholder}
-          className="h-7 min-w-[120px] flex-1 bg-transparent px-1 text-[14px] outline-none placeholder:text-faint"
+          className="h-8 min-w-[min(100%,120px)] flex-1 bg-transparent px-1 text-base outline-none placeholder:text-faint sm:text-[14px]"
         />
       </div>
+      <p id={`${id}-feedback`} role={error ? "alert" : undefined} className={cn("text-[12px]", error ? "text-danger-ink" : "text-muted")}>
+        {error ?? `${values.length} of ${TARGETING_TAG_LIMITS[field]} items`}
+      </p>
     </Field>
   );
 }
 
 function TargetingForm({ targeting, canEdit }: { targeting: Targeting; canEdit: boolean }) {
   const router = useRouter();
+  const scope = useLeadScope();
   const [t, setT] = React.useState<Targeting>(targeting);
+  const [baseline, setBaseline] = React.useState(targeting);
+  const [seen, setSeen] = React.useState(targeting);
+  const [drafts, setDrafts] = React.useState<Partial<Record<TargetingTag, string>>>({});
+  const [conflict, setConflict] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const set = <K extends keyof Targeting>(k: K, v: Targeting[K]) => setT((p) => ({ ...p, [k]: v }));
-  const dirty = JSON.stringify(t) !== JSON.stringify(targeting);
+  // A direct Save from the focused field must include its uncommitted text.
+  const candidate = { ...t };
+  let invalid = false;
+  for (const field of Object.keys(drafts) as TargetingTag[]) {
+    const next = drafts[field]?.trim();
+    if (!next) continue;
+    if (tagIssue(field, t[field], next)) invalid = true;
+    else candidate[field] = [...t[field], next];
+  }
+  const dirty = invalid || JSON.stringify(candidate) !== JSON.stringify(baseline);
+  // A refresh may advance an untouched editor. A dirty editor stays attached
+  // to the exact version its owner saw, even when the page receives new props.
+  if (!saving && seen !== targeting) {
+    setSeen(targeting);
+    if (!dirty || (!invalid && JSON.stringify(candidate) === JSON.stringify(targeting))) {
+      setT(targeting);
+      setBaseline(targeting);
+      setDrafts({});
+      setConflict("");
+    } else if (JSON.stringify(targeting) !== JSON.stringify(baseline)) {
+      setConflict(TARGETING_CHANGED);
+    }
+  }
+
+  const tags = (field: TargetingTag, id: string, label: string, placeholder: string) => (
+    <TagInput
+      field={field} id={id} label={label} placeholder={placeholder} disabled={!canEdit}
+      values={t[field]} onChange={(v) => set(field, v)}
+      draft={drafts[field] ?? ""} setDraft={(draft) => setDrafts((prev) => ({ ...prev, [field]: draft }))}
+    />
+  );
+
+  const save = async () => {
+    if (!canEdit || saving || !dirty || invalid || conflict) return;
+    setSaving(true);
+    try {
+      const res = await saveTargetingAction(scope, candidate, baseline);
+      if (!res.ok) {
+        if (res.code === "conflict") setConflict(res.error);
+        else toast.error(res.error);
+        return;
+      }
+      setBaseline(res.data);
+      setT(res.data);
+      setDrafts({});
+      toast.success("Targeting rules saved");
+      router.refresh();
+    } catch {
+      toast.error("We couldn't confirm the save. Your edits are still here. Check the saved rules before trying again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+    <fieldset disabled={saving} className="m-0 grid min-w-0 grid-cols-1 gap-6 border-0 p-0 lg:grid-cols-3">
       <Panel className="lg:col-span-2" icon={<Target />} tone="violet" title="Who should we look for?" description="Press Enter after each item. These rules shape every research request." bodyClassName="space-y-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <TagInput id="t-ind" label="Industries" values={t.industries} onChange={(v) => set("industries", v)} placeholder="e.g. Dental clinics" disabled={!canEdit} />
-            <TagInput id="t-countries" label="Countries" values={t.countries} onChange={(v) => set("countries", v)} placeholder="e.g. United States" disabled={!canEdit} />
-            <TagInput id="t-regions" label="Regions or cities" values={t.regions} onChange={(v) => set("regions", v)} placeholder="e.g. California" disabled={!canEdit} />
-            <TagInput id="t-services" label="Services they need" values={t.servicesNeeded} onChange={(v) => set("servicesNeeded", v)} placeholder="e.g. Appointment booking" disabled={!canEdit} />
-            <TagInput id="t-keywords" label="Keywords" values={t.keywords} onChange={(v) => set("keywords", v)} placeholder="e.g. online booking" disabled={!canEdit} />
-            <TagInput id="t-signals" label="Buying signals" values={t.buyingSignals} onChange={(v) => set("buyingSignals", v)} placeholder="e.g. Hiring a receptionist" disabled={!canEdit} />
+            {tags("industries", "t-ind", "Industries", "e.g. Dental clinics")}
+            {tags("countries", "t-countries", "Countries", "e.g. United States")}
+            {tags("regions", "t-regions", "Regions or cities", "e.g. California")}
+            {tags("servicesNeeded", "t-services", "Services they need", "e.g. Appointment booking")}
+            {tags("keywords", "t-keywords", "Keywords", "e.g. online booking")}
+            {tags("buyingSignals", "t-signals", "Buying signals", "e.g. Hiring a receptionist")}
           </div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="Business size" htmlFor="t-size">
-              <Select id="t-size" value={t.businessSize} disabled={!canEdit} onChange={(e) => set("businessSize", e.target.value)}>
+              <Select id="t-size" value={t.businessSize} disabled={!canEdit} onChange={(e) => set("businessSize", e.target.value as Targeting["businessSize"])}>
                 {[["any", "Any size"], ["solo", "Solo"], ["2-10", "2–10 people"], ["11-50", "11–50 people"], ["51-200", "51–200 people"], ["200+", "200+ people"]].map(([v, l]) => (
                   <option key={v} value={v}>
                     {l}
@@ -857,14 +1060,14 @@ function TargetingForm({ targeting, canEdit }: { targeting: Targeting; canEdit: 
               </Select>
             </Field>
             <Field label="Customer type" htmlFor="t-type">
-              <Select id="t-type" value={t.customerType} disabled={!canEdit} onChange={(e) => set("customerType", e.target.value)}>
+              <Select id="t-type" value={t.customerType} disabled={!canEdit} onChange={(e) => set("customerType", e.target.value as Targeting["customerType"])}>
                 <option value="b2b">Businesses (B2B)</option>
                 <option value="b2c">Consumers (B2C)</option>
                 <option value="both">Both</option>
               </Select>
             </Field>
           </div>
-          <TagInput id="t-excluded" label="Exclude these businesses or domains" values={t.excluded} onChange={(v) => set("excluded", v)} placeholder="e.g. competitor.com" disabled={!canEdit} />
+          {tags("excluded", "t-excluded", "Exclude these businesses or domains", "e.g. competitor.com")}
           <Field label="Minimum qualification criteria" htmlFor="t-min" optional>
             <Textarea id="t-min" rows={2} maxLength={1000} value={t.minimumCriteria} disabled={!canEdit} onChange={(e) => set("minimumCriteria", e.target.value)} placeholder="e.g. Has a website and at least 5 employees" />
           </Field>
@@ -911,24 +1114,27 @@ function TargetingForm({ targeting, canEdit }: { targeting: Targeting; canEdit: 
           )}
         </Card>
         {canEdit && (
-          <Button
-            variant="brand"
-            className="w-full"
-            disabled={!dirty}
-            loading={saving}
-            onClick={async () => {
-              setSaving(true);
-              const res = await saveTargetingAction(t);
-              setSaving(false);
-              if (!res.ok) return toast.error(res.error);
-              toast.success("Targeting rules saved");
-              router.refresh();
-            }}
-          >
-            <CheckCircle2 className="size-4" /> Save targeting rules
-          </Button>
+          <div className="space-y-3">
+            {conflict && (
+              <div role="alert" className="space-y-2 rounded-xl border border-warning/25 bg-warning-soft p-3 text-[13px] text-warning-ink">
+                <p>{conflict}</p>
+                {conflict === TARGETING_CHANGED && (
+                  <>
+                    <p>Open the latest rules in a new tab to compare and reapply the changes you want to keep.</p>
+                    <ButtonLink href="/leads?tab=targeting" target="_blank" rel="noopener noreferrer" variant="secondary" size="sm">
+                      Compare saved rules <ExternalLink className="size-3.5" aria-hidden />
+                    </ButtonLink>
+                  </>
+                )}
+              </div>
+            )}
+            {invalid && <p className="text-[13px] text-danger-ink">Correct or clear the highlighted entry before saving.</p>}
+            <Button variant="brand" className="w-full" disabled={!dirty || invalid || Boolean(conflict)} loading={saving} onClick={save}>
+              <CheckCircle2 className="size-4" aria-hidden /> Save targeting rules
+            </Button>
+          </div>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 }

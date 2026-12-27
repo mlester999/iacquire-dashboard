@@ -38,7 +38,7 @@ export async function POST(req: Request) {
       inferenceOnly: true,
     });
     if (!result.runId) return NextResponse.json(result);
-    const stream = sseStream(result.runId, ctx.user.id);
+    const stream = sseStream(result.runId, ctx);
     if (!stream) return NextResponse.json(result);
     return new Response(stream, {
       headers: {

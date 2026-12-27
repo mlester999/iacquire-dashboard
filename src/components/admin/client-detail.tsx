@@ -893,6 +893,38 @@ export function HeldContentNotice({ count }: { count: number }) {
   );
 }
 
+function KnowledgeDecision({ orgId, entry, canDecide }: { orgId: string; entry: Detail["heldKnowledge"][number]; canDecide: boolean }) {
+  const router = useRouter();
+  const { run, pending } = useAction();
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const decide = (approve: boolean) => run(approve ? "approve" : "reject", async () => {
+    const result = await decideHeldKnowledgeAction(orgId, entry.section, approve, entry.review_version);
+    if (!result.ok && (result.code === "conflict" || result.code === "forbidden")) {
+      setNotice(result.error);
+      if (result.code === "forbidden") router.refresh();
+    }
+    return result;
+  }, approve ? "Approved" : "Rejected");
+
+  if (notice) {
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 text-[13px] text-warning-ink">
+        {notice}
+        <Button size="sm" variant="secondary" onClick={() => router.refresh()}>Refresh reviews</Button>
+      </div>
+    );
+  }
+  return (
+    <>
+      <pre className="scrollbar-thin max-h-48 overflow-auto whitespace-pre-wrap rounded-xl bg-surface-2 p-3 text-[13px]">{entry.content}</pre>
+      <div className="flex gap-2">
+        <Button size="sm" disabled={!canDecide || pending !== null} loading={pending === "approve"} onClick={() => decide(true)}>Approve</Button>
+        <Button size="sm" variant="secondary" disabled={!canDecide || pending !== null} loading={pending === "reject"} onClick={() => decide(false)}>Reject</Button>
+      </div>
+    </>
+  );
+}
+
 export function ReviewsTab({ data, timeZone, canDecide }: { data: Detail; timeZone: string; canDecide: boolean }) {
   const { run } = useAction();
   const held = data.contentAccess.heldKnowledgeHidden;
@@ -911,7 +943,7 @@ export function ReviewsTab({ data, timeZone, canDecide }: { data: Detail; timeZo
         <ConfigReviewCard key={item.id} item={item} timeZone={timeZone} canDecide={canDecide} />
       ))}
       {data.heldKnowledge.map((k) => (
-        <Card key={k.section}>
+        <Card key={k.review_version}>
           <CardContent className="space-y-3 pt-5">
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-[14px] font-semibold">Knowledge · {sentenceCase(k.section)}</p>
@@ -922,15 +954,7 @@ export function ReviewsTab({ data, timeZone, canDecide }: { data: Detail; timeZo
                 </Badge>
               ))}
             </div>
-            <pre className="scrollbar-thin max-h-48 overflow-auto whitespace-pre-wrap rounded-xl bg-surface-2 p-3 text-[13px]">{k.content}</pre>
-            <div className="flex gap-2">
-              <Button size="sm" disabled={!canDecide} onClick={() => run(`k-${k.section}`, () => decideHeldKnowledgeAction(data.org.id, k.section, true), "Approved")}>
-                Approve
-              </Button>
-              <Button size="sm" variant="secondary" disabled={!canDecide} onClick={() => run(`kr-${k.section}`, () => decideHeldKnowledgeAction(data.org.id, k.section, false), "Rejected")}>
-                Reject
-              </Button>
-            </div>
+            <KnowledgeDecision orgId={data.org.id} entry={k} canDecide={canDecide} />
           </CardContent>
         </Card>
       ))}

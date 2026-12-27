@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseWorkforceChatAssignment } from "@/lib/workforce-chat-assignment";
+import { parseWorkforceChatReadIntent } from "@/lib/workforce-chat-read-intent";
 import { workforceChatRefusal } from "@/lib/workforce-chat-guardrail";
 import { parseWorkforceChatBookingIntent } from "@/lib/workforce-chat-booking-intent";
 import { parseWorkforceChatAppointmentChangeIntent } from "@/lib/workforce-chat-appointment-change-intent";
@@ -54,6 +55,38 @@ describe("employee chat assignment routing", () => {
   it("keeps read-only calendar checks and normal conversation available", () => {
     expect(workforceChatRefusal("appointment_setter", "Check our appointment availability and help me schedule a consultation")).toBeNull();
     expect(workforceChatRefusal("sales_assistant", "What is a sales pipeline?")).toBeNull();
+  });
+
+  it.each([
+    ["Which leads should we follow up on?", "followup_ranking"],
+    ["Show appointments today", "appointments_on"],
+    ["What appointments do I have today?", "appointments_on"],
+    ["Show me the new leads from this week.", "new_leads"],
+    ["What work was completed this week?", "completed_activity"],
+    ["Review my active Business Brain and goals", "none"],
+  ] as const)("routes the Partner starter “%s” without creating a work job", (prompt, kind) => {
+    expect(workforceChatRefusal("growth_partner", prompt)).toBeNull();
+    expect(parseWorkforceChatScheduleIntent("growth_partner", prompt).kind).toBe("none");
+    expect(parseResearchAssignment(prompt)).toBeNull();
+    // Chat resolves workspace reads before it considers an assignment.
+    const read = parseWorkforceChatReadIntent("growth_partner", prompt, { now: Date.UTC(2026, 10, 18), timeZone: "UTC" });
+    expect(read.kind).toBe(kind);
+    if (read.kind === "none") expect(parseWorkforceChatAssignment("growth_partner", prompt)).toBeNull();
+  });
+
+  it.each([
+    ["Please review my business goals", null],
+    ["Review this", null],
+    ["Review replies to our leads", null],
+    ["Review our performance report", "performance_snapshot"],
+    ["Review my KPIs", "performance_snapshot"],
+    ["Review our reviews", "reputation_review"],
+    ["Check our latest customer review", "reputation_review"],
+    ["Check our review requests", "reputation_review"],
+    ["Show a review from a customer", "reputation_review"],
+    ["Show our ratings", "reputation_review"],
+  ] as const)("distinguishes review as an action from a reputation topic in “%s”", (prompt, capability) => {
+    expect(parseWorkforceChatAssignment("growth_partner", prompt)?.capability ?? null).toBe(capability);
   });
 
   it("routes unified Growth Partner requests through the same reviewed capability and confirmation paths", () => {

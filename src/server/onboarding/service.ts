@@ -99,7 +99,8 @@ async function enabledRolesOf(db: Queryable, orgId: string): Promise<AgentRoleKe
   return rows.map((a) => a.role_key).filter(isAgentRoleKey);
 }
 
-async function workforceModelOf(orgId: string): Promise<OnboardingSession["workforceModel"]> {
+/** Shared by the questionnaire, answer validation and Setup's read-only resume card. */
+export async function getOnboardingWorkforceModel(ctx: OrgContext): Promise<OnboardingSession["workforceModel"]> {
   return withSystem(async (db) => {
     const { rows } = await db.query<{ present: boolean }>(
       `select exists(
@@ -107,7 +108,7 @@ async function workforceModelOf(orgId: string): Promise<OnboardingSession["workf
          join agent_instances a on a.org_id = p.org_id and a.id = p.runtime_agent_instance_id
          where p.org_id = $1 and a.role_key = 'growth_partner' and a.enabled
        ) as present`,
-      [orgId],
+      [ctx.org.orgId],
     );
     return rows[0]?.present ? "growth_partner" : "legacy";
   });
@@ -161,7 +162,7 @@ async function buildPrefill(db: Queryable, orgId: string): Promise<Answers> {
 }
 
 export async function getOnboardingSession(ctx: OrgContext): Promise<OnboardingSession> {
-  const workforceModel = await workforceModelOf(ctx.org.orgId);
+  const workforceModel = await getOnboardingWorkforceModel(ctx);
   return withUser(ctx.user.id, async (db) => {
     const orgId = ctx.org.orgId;
     let rows = await loadAnswerRows(db, orgId);
@@ -240,7 +241,7 @@ export async function saveOnboardingStep(ctx: OrgContext, input: SaveStepInput):
   for (const id of ids) if (!QUESTION_BY_ID[id] || QUESTION_BY_ID[id].kind.type === "review" && id !== "f.review") throw new AppError("invalid_input", "That question doesn't exist.");
   if (input.currentQuestionId && !QUESTION_BY_ID[input.currentQuestionId]) throw new AppError("invalid_input", "That question doesn't exist.");
 
-  const workforceModel = await workforceModelOf(ctx.org.orgId);
+  const workforceModel = await getOnboardingWorkforceModel(ctx);
   return withUser(ctx.user.id, async (db) => {
     const orgId = ctx.org.orgId;
     const existing = toStored(await loadAnswerRows(db, orgId));

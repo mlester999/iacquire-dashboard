@@ -84,7 +84,13 @@ export function AdaptiveOnboarding({
     return visibleQuestions(effectiveAnswers(session.answers, scoped), scoped).some((q) => q.id === startQuestionId) ? startQuestionId : null;
   });
   const [currentId, setCurrentId] = React.useState(linked ?? session.currentQuestionId);
-  const [direction, setDirection] = React.useState(1);
+  const [essentialsFirst, setEssentialsFirst] = React.useState(() =>
+    !linked && !session.completedAt && !session.submittedAt && session.status === "draft" &&
+    session.revision === 0 && Object.values(session.answers).every((answer) => answer.source === "prefill"),
+  );
+  const [essentialTrail, setEssentialTrail] = React.useState<string[]>([]);
+  // Render the first question identically on the server and in reduced-motion browsers.
+  const [direction, setDirection] = React.useState(0);
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [save, setSave] = React.useState<PipelineState>({ status: "idle", error: null, savedAt: null, rejected: {}, staleBase: false });
   const [navigating, setNavigating] = React.useState(false);
@@ -103,6 +109,8 @@ export function AdaptiveOnboarding({
   const [suggestion, setSuggestion] = React.useState<Suggestion | null>(null);
   const [assistError, setAssistError] = React.useState<{ id: string; message: string } | null>(null);
   const [siteBusy, setSiteBusy] = React.useState(false);
+  const [siteError, setSiteError] = React.useState<string | null>(null);
+  const siteRequest = React.useRef(0);
   const [siteSuggestions, setSiteSuggestions] = React.useState<SiteSuggestion[]>(session.websiteAnalysis?.suggestions ?? []);
   const [siteRead, setSiteRead] = React.useState<{ origin: string } | null>(session.websiteAnalysis ? { origin: session.websiteAnalysis.origin } : null);
   const actionLock = React.useRef(false);
@@ -128,7 +136,7 @@ export function AdaptiveOnboarding({
       document.documentElement.style.removeProperty("--onboarding-keyboard-inset");
     };
   }, []);
-  React.useEffect(() => () => { assistSequence.current += 1; assistController.current?.abort(); }, []);
+  React.useEffect(() => () => { assistSequence.current += 1; assistController.current?.abort(); siteRequest.current += 1; }, []);
 
   const headingRef = React.useRef<HTMLHeadingElement>(null);
   const pipelineRef = React.useRef<SavePipeline | null>(null);
@@ -165,6 +173,25 @@ export function AdaptiveOnboarding({
   const stored = answers[question.id];
   const countable = visible.filter((q) => q.kind.type !== "review");
   const number = Math.max(1, countable.findIndex((q) => q.id === question.id) + 1);
+  // A shortcut only changes navigation. It never writes "skipped" for optional answers, and still visits
+  // every outstanding confirmation, including an optional policy which has an unconfirmed draft.
+  const outstanding = new Set([...progress.requiredOutstanding, ...progress.needsConfirmation]);
+  const nextEssential = countable.slice(number).find((q) => outstanding.has(q.id))
+    ?? countable.find((q) => q.id !== question.id && outstanding.has(q.id));
+  const essentials = countable.filter((q) => isRequired(q, effective) || outstanding.has(q.id));
+  const displayProgress = essentialsFirst ? {
+    ...progress,
+    total: essentials.length,
+    done: essentials.length - outstanding.size,
+    percent: essentials.length ? Math.round(((essentials.length - outstanding.size) / essentials.length) * 100) : 0,
+    sections: progress.sections.map((section) => {
+      const questions = essentials.filter((q) => q.section === section.id);
+      return { ...section, total: questions.length, done: questions.filter((q) => !outstanding.has(q.id)).length };
+    }),
+  } : progress;
+  const displayNumber = essentialsFirst ? essentials.findIndex((q) => q.id === question.id) + 1 : number;
+  const previousEssential = essentialsFirst ? essentialTrail.findLast((id) => visible.some((q) => q.id === id)) : undefined;
+  const previous = previousEssential ?? neighbour(answers, question.id, -1, scope);
 
   // Move focus to the new question so keyboard and screen-reader users land in the right place.
   React.useEffect(() => {
@@ -175,19 +202,41 @@ export function AdaptiveOnboarding({
   React.useEffect(() => {
     if (!isReview) return;
     let live = true;
-    void api.review().then((res) => {
-      if (!live) return;
-      if (res.ok) {
-        setReview(res.data);
-        setReviewError(null);
-      } else setReviewError(res.error);
-    });
+    void (async () => {
+      try {
+        const res = await api.review();
+        if (!live) return;
+        if (res.ok) {
+          setReview(res.data);
+          setReviewError(null);
+        } else setReviewError(res.error);
+      } catch {
+        if (live) setReviewError("We couldn’t load your latest answers. Check your connection and try again.");
+      }
+    })();
     return () => {
       live = false;
     };
   }, [isReview, reviewNonce, api]);
 
   // ---------------------------------------------------------------- answers
+  const changeAnswer = (id: string, answer: StoredAnswers[string]) => {
+    // Keep the local approval in step with saveOnboardingStep, which withdraws it after any edit.
+    setApprovedBrainReview(undefined);
+    setAnswers((cur) => {
+      const next = { ...cur, [id]: answer };
+      if (cur["f.review"]?.value === true) next["f.review"] = { ...cur["f.review"], value: false };
+      return next;
+    });
+    if (id === "a.website") {
+      siteRequest.current += 1;
+      setSiteBusy(false);
+      setSiteError(null);
+      setSiteRead(null);
+      setSiteSuggestions([]);
+    }
+  };
+
   const commit = (q: QuestionDef, value: AnswerValue, opts: { source?: Exclude<AnswerSource, "prefill">; confirmed?: boolean } = {}) => {
     assistSequence.current += 1;
     assistController.current?.abort();
@@ -197,7 +246,7 @@ export function AdaptiveOnboarding({
     const inherited: Exclude<AnswerSource, "prefill"> = prev && !prev.skipped && (prev.source === "ai_suggestion" || prev.source === "website_analysis") ? prev.source : "user";
     const source = opts.source ?? inherited;
     const needsConfirmation = Boolean(q.sensitive) && source !== "user" && (opts.source !== undefined ? !opts.confirmed : opts.confirmed === true ? false : Boolean(prev?.needsConfirmation));
-    setAnswers((cur) => ({ ...cur, [q.id]: { value, skipped: false, source, needsConfirmation, updatedAt: new Date().toISOString() } }));
+    changeAnswer(q.id, { value, skipped: false, source, needsConfirmation, updatedAt: new Date().toISOString() });
     setErrors((cur) => {
       const { [q.id]: _gone, ...rest } = cur;
       void _gone;
@@ -211,7 +260,8 @@ export function AdaptiveOnboarding({
 
   const confirmSuggestion = () => {
     if (!stored) return;
-    setAnswers((cur) => ({ ...cur, [question.id]: { ...cur[question.id], needsConfirmation: false } }));
+    changeAnswer(question.id, { ...stored, needsConfirmation: false });
+    setErrors((cur) => ({ ...cur, [question.id]: "" }));
     pipeline.queue(question.id, { value: stored.value, source: stored.source === "prefill" ? "user" : stored.source, confirmed: true });
   };
 
@@ -232,8 +282,8 @@ export function AdaptiveOnboarding({
   };
 
   // ------------------------------------------------------------- navigation
-  const travel = async (targetId: string, dir: 1 | -1, options: { skipCurrent?: boolean } = {}) => {
-    if (actionLock.current) return;
+  const travel = async (targetId: string, dir: 1 | -1) => {
+    if (actionLock.current || pipeline.getState().rejected[question.id]) return false;
     actionLock.current = true;
     assistSequence.current += 1;
     assistController.current?.abort();
@@ -245,34 +295,42 @@ export function AdaptiveOnboarding({
     setNavigating(false);
     if (!ok) {
       toast.error("We couldn't save your progress, so we haven't moved on. Check your connection and try again.");
-      return;
+      return false;
     }
-    void options;
+    if (targetId === "f.review" && !isReview) {
+      // Never draw or approve a previous review while the fresh server snapshot is loading.
+      setReview(null);
+      setReviewError(null);
+      setApprovedBrainReview(undefined);
+    }
     setDirection(dir);
     setCurrentId(targetId);
     window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
+    return true;
+  };
+
+  const advance = async () => {
+    const target = returnToReview ? "f.review" : essentialsFirst ? nextEssential?.id ?? "f.review" : neighbour(answers, question.id, 1, scope);
+    if (!target || !await travel(target, 1)) return;
+    if (essentialsFirst && !returnToReview) setEssentialTrail((trail) => [...trail, question.id]);
+    setReturnToReview(false);
   };
 
   const next = async () => {
-    if (!validateCurrent()) return;
-    const target = returnToReview ? "f.review" : neighbour(answers, question.id, 1, scope);
-    if (!target) return;
-    if (returnToReview && target === "f.review") setReviewNonce((n) => n + 1);
-    await travel(target, 1);
-    if (returnToReview) setReturnToReview(false);
+    if (validateCurrent()) await advance();
   };
 
   const back = async () => {
-    const target = neighbour(answers, question.id, -1, scope);
-    if (target) await travel(target, -1);
+    if (!previous || !await travel(previous, -1)) return;
+    if (previousEssential) setEssentialTrail((trail) => trail.slice(0, trail.lastIndexOf(previousEssential)));
+    setReturnToReview(false);
   };
 
   const skip = async () => {
     if (questionRequired || actionLock.current) return;
-    setAnswers((cur) => ({ ...cur, [question.id]: { value: null, skipped: true, source: "user", needsConfirmation: false, updatedAt: new Date().toISOString() } }));
+    changeAnswer(question.id, { value: null, skipped: true, source: "user", needsConfirmation: false, updatedAt: new Date().toISOString() });
     pipeline.queue(question.id, { skipped: true });
-    const target = returnToReview ? "f.review" : neighbour(answers, question.id, 1, scope);
-    if (target) await travel(target, 1);
+    await advance();
   };
 
   const saveAndExit = async () => {
@@ -292,16 +350,17 @@ export function AdaptiveOnboarding({
   };
 
   const jumpToSection = async (id: SectionId) => {
-    if (id === "F") return travel("f.review", 1);
     const inSection = visible.filter((q) => q.section === id);
-    const first = inSection.find((q) => questionState(q, answers[q.id], effective) === "outstanding" && isRequired(q, effective)) ?? inSection.find((q) => !answers[q.id]) ?? inSection[0];
-    if (first) await travel(first.id, first.section >= question.section ? 1 : -1);
+    const first = inSection.find((q) => outstanding.has(q.id)) ?? inSection.find((q) => questionState(q, answers[q.id], effective) === "outstanding") ?? inSection[0];
+    if (first && await travel(first.id, first.section >= question.section ? 1 : -1)) {
+      setEssentialTrail([]);
+      setReturnToReview(false);
+      if (!isRequired(first, effective) && !outstanding.has(first.id)) setEssentialsFirst(false);
+    }
   };
 
   const editFromReview = async (questionId: string) => {
-    if (firstBrainReview) setApprovedBrainReview(undefined);
-    setReturnToReview(true);
-    await travel(questionId, -1);
+    if (await travel(questionId, -1)) setReturnToReview(true);
   };
 
   // --------------------------------------------------------------------- AI
@@ -342,15 +401,25 @@ export function AdaptiveOnboarding({
 
   const readSite = async () => {
     const url = typeof effective["a.website"] === "string" ? (effective["a.website"] as string) : "";
-    if (!url) return;
+    if (!url || siteBusy) return;
+    const request = ++siteRequest.current;
     setSiteBusy(true);
-    if (!(await pipeline.flush())) { setSiteBusy(false); toast.error("Save or correct your latest edits before reading the website."); return; }
-    const res = await api.readWebsite(url);
-    setSiteBusy(false);
-    if (!res.ok) return void toast.error(res.error);
-    setSiteSuggestions(res.data.suggestions);
-    setSiteRead({ origin: res.data.origin });
-    toast.success(res.data.suggestions.length ? `Found ${res.data.suggestions.length} suggestion${res.data.suggestions.length === 1 ? "" : "s"}. You'll see them on the matching questions.` : "Read your website. Nothing to suggest yet.");
+    setSiteError(null);
+    try {
+      const saved = await pipeline.flush();
+      if (request !== siteRequest.current) return;
+      if (!saved) return setSiteError("Save or correct your latest edits before reading the website.");
+      const res = await api.readWebsite(url);
+      if (request !== siteRequest.current) return;
+      if (!res.ok) return setSiteError(res.error);
+      setSiteSuggestions(res.data.suggestions);
+      setSiteRead({ origin: res.data.origin });
+      toast.success(res.data.suggestions.length ? `Found ${res.data.suggestions.length} suggestion${res.data.suggestions.length === 1 ? "" : "s"}. You'll see them on the matching questions.` : "Read your website. Nothing to suggest yet.");
+    } catch {
+      if (request === siteRequest.current) setSiteError("We couldn’t read this website. Check the address and try again, or continue without suggestions.");
+    } finally {
+      if (request === siteRequest.current) setSiteBusy(false);
+    }
   };
 
   // ----------------------------------------------------------------- submit
@@ -421,19 +490,24 @@ export function AdaptiveOnboarding({
       <div className="space-y-4 sm:space-y-5">
         <OnboardingProgress
           current={question.section}
-          progress={progress}
+          progress={displayProgress}
           welcome={number === 1 && !isReview}
-          position={isReview ? "Final step" : `Question ${number} of ${countable.length}`}
+          position={isReview ? "Final step" : displayNumber ? `Question ${displayNumber} of ${displayProgress.total}` : "Optional detail"}
           saveState={<SaveBadge state={save} onRetry={() => void pipeline.flush()} />}
           disabled={navigating || submitting}
           onSelect={(id) => void jumpToSection(id)}
+          essentialsFirst={essentialsFirst}
+          onEssentialsChange={isReview || returnToReview ? undefined : (enabled) => {
+            setEssentialsFirst(enabled);
+            setEssentialTrail([]);
+          }}
         />
 
         <div className="min-w-0">
           {session.status === "submitted" && (
             <p className="mb-4 rounded-xl border border-primary/25 bg-primary-soft/50 p-3.5 text-[14px] leading-relaxed text-ink-2">
               <Info className="mr-1.5 inline size-4 align-text-bottom text-primary" aria-hidden />
-              Your setup is already approved. You can edit any answer; changes are saved as a draft and only update your AI Growth Partner after you approve again at the end.
+              Your setup is approved. Edits stay in a draft until you review and approve them again.
             </p>
           )}
 
@@ -448,11 +522,11 @@ export function AdaptiveOnboarding({
 
           <motion.section
               key={question.id}
-              initial={{ opacity: 0, y: direction * 10 }}
+              initial={direction === 0 || reduced ? false : { opacity: 0, y: direction * 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
               aria-labelledby="onboarding-title"
-              className="rounded-2xl border border-line bg-surface p-4 sm:p-6"
+              className="rounded-2xl border border-line bg-surface p-4 shadow-soft sm:p-6 lg:p-7"
             >
               <form
                 onSubmit={(e) => {
@@ -463,7 +537,7 @@ export function AdaptiveOnboarding({
               >
                 <header className="mb-4">
                   {/* The section is named in the progress panel above; the card only says whether this question can be skipped. */}
-                  {!isReview && <p className="mb-2 text-[12px] font-semibold uppercase tracking-[.15em] text-muted">{questionRequired ? "Required" : "Optional"}</p>}
+                  {!isReview && <p className="mb-3 inline-flex rounded-full bg-primary-soft px-2.5 py-1 text-[12px] font-semibold text-primary-ink">{questionRequired ? "Required" : "Optional"}</p>}
                   <h1 id="onboarding-title" ref={headingRef} tabIndex={-1} className="text-[23px] font-semibold leading-tight tracking-[-0.025em] outline-none sm:text-[28px]">
                     {question.title}
                   </h1>
@@ -538,7 +612,8 @@ export function AdaptiveOnboarding({
                         <Button type="button" variant="secondary" size="sm" className="mt-3" loading={siteBusy} onClick={() => void readSite()}>
                           {siteRead ? "Read it again" : "Read my website"}
                         </Button>
-                        {siteRead && !siteBusy && (
+                        {siteError && <p role="alert" className="mt-2 text-[13px] leading-relaxed text-danger-ink">{siteError}</p>}
+                        {siteRead && !siteBusy && !siteError && (
                           <p className="mt-2 text-[13px] text-muted">
                             {siteSuggestions.length ? `${siteSuggestions.length} suggestion${siteSuggestions.length === 1 ? "" : "s"} ready; you'll see them on the matching questions.` : "Read it. There's nothing new to suggest."}
                           </p>
@@ -593,10 +668,10 @@ export function AdaptiveOnboarding({
               </form>
           </motion.section>
 
-          {!isReview && !questionRequired && <div className="mt-2 flex justify-end"><Button type="button" variant="ghost" size="sm" disabled={navigating} onClick={() => void skip()}>Skip for now</Button></div>}
-          <nav aria-label="Question navigation" className="onboarding-navigation mt-5 border-t border-line bg-surface">
+          {!isReview && !questionRequired && <div className="mt-2 flex justify-end"><Button type="button" variant="ghost" size="sm" disabled={navigating} onClick={() => void skip()}>{stored && !stored.skipped && !isEmptyValue(stored.value) ? "Clear answer and skip" : "Skip for now"}</Button></div>}
+          <nav aria-label="Question navigation" className="onboarding-navigation mt-4 border-t border-line bg-surface lg:mt-2 lg:border-0 lg:bg-transparent">
             <div className="flex min-w-0 items-center justify-between gap-3">
-              <Button type="button" variant="secondary" onClick={() => void back()} disabled={navigating || submitting || !neighbour(answers, question.id, -1, scope)} className="shrink-0">
+              <Button type="button" variant="secondary" onClick={() => void back()} disabled={navigating || submitting || !previous} className="shrink-0">
                 <ArrowLeft className="size-4" aria-hidden /> Back
               </Button>
               <Button type="button" variant="brand" onClick={() => void (isReview ? submit() : next())} loading={navigating || submitting} disabled={isReview && !canApprove} className="min-w-0 max-w-[70%]">

@@ -3,6 +3,7 @@ import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { GrowthPartnerControlCenter } from "@/components/growth-partner/control-center";
+import { BrainFactEditor } from "@/components/growth-partner/brain-fact-editor";
 import type { GrowthPartnerControlState } from "@/server/ai-growth-partner/service";
 import type { BusinessBrain } from "@/lib/ai-growth-partner";
 import { BUSINESS_BRAIN_SECTIONS } from "@/lib/ai-growth-partner";
@@ -86,6 +87,46 @@ function props(overrides: Partial<React.ComponentProps<typeof GrowthPartnerContr
 }
 
 describe("Growth Partner Control Center states", () => {
+  it("guides members to existing sections without exposing restricted shortcuts or implying the connection is online", () => {
+    render(<GrowthPartnerControlCenter {...props({
+      state: partnerState({ currentVersion: 1, currentBusinessBrain: brain, runtimeHealthOk: null }),
+      controlPermissions: { "agents.use": true },
+    })} />);
+    expect(screen.getByText(/You can review saved messages/)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Open Knowledge Center" })).toBeNull();
+    expect(within(screen.getByRole("group", { name: "Permanent Conversation" })).getByText("History available")).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: "Partner sections" });
+    expect(within(nav).queryByRole("link", { name: "Sources" })).toBeNull();
+    for (const link of within(nav).getAllByRole("link")) {
+      expect(document.getElementById(link.getAttribute("href")!.slice(1))).toBeTruthy();
+    }
+    expect(screen.queryByText(/worker lease/)).toBeNull();
+  });
+
+  it("offers setup checks alongside saved messages only to people who can view setup", () => {
+    const state = partnerState({ currentVersion: 1, currentBusinessBrain: brain, runtimeHealthOk: null });
+    const view = render(<GrowthPartnerControlCenter {...props({ state, canOpenSetup: true })} />);
+    expect(screen.getByRole("link", { name: "Check setup" }).getAttribute("href")).toBe("/setup");
+    expect(screen.getAllByRole("link", { name: /Open conversation/ })[0].getAttribute("href")).toBe("/growth-partner/conversation");
+    view.rerender(<GrowthPartnerControlCenter {...props({ state, canOpenSetup: false })} />);
+    expect(screen.queryByRole("link", { name: "Check setup" })).toBeNull();
+    expect(screen.getByText(/Ask your workspace owner to check the connection/)).toBeTruthy();
+  });
+
+  it("never saves old business details against a newer version", () => {
+    const fact = { state: "verified" as const, value: "Company name", clientOverride: false, provenance: [], updatedAt: null };
+    const view = render(<BrainFactEditor section="businessIdentity" factKey="name" fact={fact} baseVersion={1} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit detail" }));
+    fireEvent.change(screen.getByLabelText("Update this business detail"), { target: { value: "Draft name" } });
+    view.rerender(<BrainFactEditor section="businessIdentity" factKey="name" fact={{ ...fact, value: "New name" }} baseVersion={2} />);
+    expect(screen.getByRole("button", { name: "Save as draft" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("alert").textContent).toContain("A newer version is available");
+    expect(screen.getByLabelText("Update this business detail")).toHaveProperty("value", "Draft name");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit detail" }));
+    expect(screen.getByLabelText("Update this business detail")).toHaveProperty("value", "New name");
+  });
+
   it.each([
     ["unlinked runtime", { runtimeAgentInstanceId: null, runtimeStatus: null, runtimeHealthOk: null }, "Not connected"],
     ["paused runtime", { runtimeEnabled: false, runtimeStatus: "online", runtimeHealthOk: true }, "Paused"],
@@ -93,6 +134,8 @@ describe("Growth Partner Control Center states", () => {
     ["negative health", { runtimeStatus: "online", runtimeHealthOk: false }, "Needs attention"],
     ["in setup", { runtimeStatus: "provisioning", runtimeHealthOk: null }, "Setting up"],
     ["healthy runtime", { runtimeStatus: "online", runtimeHealthOk: true }, "Online"],
+    ["revoked credential after a health pass", { status: "setup_required", runtimeCheck: "unverified" }, "Setup check needed"],
+    ["previous configuration still active", { status: "setup_required", runtimeCheck: "sync_pending" }, "Sync pending"],
     ["healthy runtime without an activated Business Brain", { status: "setup_required", runtimeStatus: "busy", runtimeHealthOk: true }, "Online"],
     ["runtime offline despite a prior health pass", { runtimeStatus: "offline", runtimeHealthOk: true }, "Needs attention"],
     ["migration holds a healthy runtime", { status: "migration_required" }, "Review migration"],

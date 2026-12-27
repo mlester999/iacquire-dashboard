@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { WorkforceCalendar } from "@/components/work/workforce-calendar";
 import { getWorkforceCalendarRange } from "@/lib/workforce-calendar-view";
 import type { WorkforceRoleKey } from "@/lib/agents";
@@ -77,6 +77,60 @@ function data(): WorkforceCalendarData {
 }
 
 describe("workforce calendar UI", () => {
+  it("hides prior dates on failure, scopes the request to the current tab and retries only on request", async () => {
+    const scope = { workspaceId: "workspace-1", viewerId: "user-1" };
+    const next = getWorkforceCalendarRange("2027-04-14", "month");
+    const calendar = { ...data(), jobs: [], schedules: [], from: next.from.toISOString(), to: next.to.toISOString() };
+    const fetchCalendar = vi.fn()
+      .mockRejectedValueOnce(new Error("private transport detail"))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ calendar }) });
+    vi.stubGlobal("fetch", fetchCalendar);
+    render(<WorkforceCalendar initialData={data()} initialDateKey={initialDateKey} referenceTime="2027-03-15T14:00:00.000Z" scope={scope} canManageSchedules />);
+    expect(screen.getByRole("switch", { name: /Enable CRM quality review/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+    expect(screen.queryByText("CRM quality review")).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toContain("The calendar could not be refreshed.");
+    expect(screen.queryByText(/private transport detail/)).toBeNull();
+    expect(fetchCalendar).toHaveBeenCalledTimes(1);
+    expect(fetchCalendar).toHaveBeenCalledWith(expect.stringMatching(/^\/api\/workforce\/calendar\?/), expect.objectContaining({
+      cache: "no-store", headers: { "x-work-workspace": scope.workspaceId, "x-work-viewer": scope.viewerId },
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("0 items in this period")).toBeTruthy();
+    expect(fetchCalendar).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it("does not replace a current view with late data from a previous navigation", async () => {
+    let resolveFetch!: (response: unknown) => void;
+    const pending = new Promise((resolve) => { resolveFetch = resolve; });
+    const fetchCalendar = vi.fn().mockReturnValueOnce(pending);
+    vi.stubGlobal("fetch", fetchCalendar);
+    render(<WorkforceCalendar initialData={data()} initialDateKey={initialDateKey} referenceTime="2027-03-15T14:00:00.000Z" canManageSchedules={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+    expect(screen.getByText("Updating calendar")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Previous month" }));
+    expect(fetchCalendar.mock.calls[0][1].signal.aborted).toBe(true);
+    const next = getWorkforceCalendarRange("2027-04-14", "month");
+    const calendar = { ...data(), jobs: [], schedules: [], from: next.from.toISOString(), to: next.to.toISOString() };
+    await act(async () => { resolveFetch({ ok: true, json: async () => ({ calendar }) }); });
+    expect(screen.getAllByText("Monthly performance review").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Updating calendar")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("offers a reload instead of showing another workspace when the server rejects a stale tab", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: "private details" }) }));
+    render(<WorkforceCalendar initialData={data()} initialDateKey={initialDateKey} referenceTime="2027-03-15T14:00:00.000Z" canManageSchedules />);
+    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Your account or workspace changed");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.getByRole("link", { name: "Reload calendar" }).getAttribute("href")).toBe("/work/calendar");
+  });
+
   it("renders scheduled occurrences separately from recorded jobs with workspace-local times", () => {
     vi.stubGlobal("fetch", vi.fn());
     const calendar = data();

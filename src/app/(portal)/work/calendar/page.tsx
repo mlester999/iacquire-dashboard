@@ -12,5 +12,14 @@ export default async function WorkforceCalendarPage() {
   const initialDateKey = calendarDateKeyAt(now, ctx.org.timezone);
   const range = getWorkforceCalendarRange(initialDateKey, "month");
   const initialData = await getWorkforceCalendarData(ctx, { from: range.from, to: range.to });
-  return <WorkforceCalendar initialData={initialData} initialDateKey={initialDateKey} referenceTime={now.toISOString()} canManageSchedules={ctx.can("agents.configure")} />;
+  return <WorkforceCalendar
+    key={`${ctx.org.orgId}:${ctx.user.id}`}
+    scope={{ workspaceId: ctx.org.orgId, viewerId: ctx.user.id }}
+    initialData={initialData}
+    initialDateKey={initialDateKey}
+    referenceTime={now.toISOString()}
+    canManageSchedules={ctx.can("agents.configure")}
+    canViewActivity={ctx.can("activity.view")}
+    canViewApprovals={ctx.can("approvals.view")}
+  />;
 }

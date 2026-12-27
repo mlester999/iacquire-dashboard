@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withSystem } from "@/server/db";
 import { connectHermesProfile, createConfigVersion, runHealthCheck } from "@/server/workforce/service";
 import { defaultSettings } from "@/server/workforce/compiler";
-import { getConversation, sendChatMessage, stopChatRun } from "@/server/chat/service";
+import { deleteConversation, getConversation, renameConversation, sendChatMessage, stopChatRun } from "@/server/chat/service";
 import { decideApproval } from "@/server/approvals/service";
 import { addMember, agentId, createOrg, createUser, ctxFor } from "./support/fixtures";
 import { startMockHermes, type MockHermes, type MockScript } from "./support/mock-hermes";
@@ -385,6 +385,17 @@ describe("conversation persistence", () => {
     const intruder = await createUser();
     await addMember(other.id, intruder.id, "owner");
     expect(await getConversation(ctxFor(intruder, other, "owner"), conversationId)).toBeNull();
+  });
+
+  it("keeps rename and delete scoped to the active workspace when the sender owns both", async () => {
+    const other = await createOrg();
+    await addMember(other.id, owner.id, "owner");
+    const first = ctxFor(owner, org, "owner");
+    const second = ctxFor(owner, other, "owner");
+    const before = await getConversation(first, conversationId);
+    await expect(renameConversation(second, conversationId, "Different title")).rejects.toMatchObject({ code: "not_found" });
+    await expect(deleteConversation(second, conversationId)).rejects.toMatchObject({ code: "not_found" });
+    expect(await getConversation(first, conversationId)).toEqual(before);
   });
 
   it("stops a running response", async () => {

@@ -133,14 +133,14 @@ describe("a model turn", () => {
 
   it("sends the same marker in the ready event, so the streaming bubble shows its chip", async () => {
     const events: ChatStreamEvent[] = [];
-    const off = subscribe(turn.runId!, owner.id, (event) => events.push(event));
+    const off = subscribe(turn.runId!, ctxFor(owner, org, "owner"), (event) => events.push(event));
     expect(off).not.toBeNull();
     const ready = events.find((event) => event.type === "ready");
     expect(ready).toBeDefined();
     const message = await stored(turn.assistantMessageId);
     expect(ready && ready.type === "ready" ? ready.evidence : undefined).toEqual(message.evidence);
     // Another person cannot attach to the run to read it.
-    expect(subscribe(turn.runId!, member.id, () => undefined)).toBeNull();
+    expect(subscribe(turn.runId!, ctxFor(member, org, "member"), () => undefined)).toBeNull();
   });
 
   it("hands the page the parsed marker when the conversation is read back", async () => {

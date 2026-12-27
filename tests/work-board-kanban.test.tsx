@@ -110,6 +110,25 @@ describe("Work Board Kanban", () => {
     expect(card.querySelector("a[href^='/chat/']")).toBeNull();
   });
 
+  it("excludes projected occurrences from a completed filter even when no recorded job matches", () => {
+    render(<WorkBoardKanban jobs={[]} schedules={[schedule()]} filter="completed" scheduleOperatorEnabled timeZone="UTC" focusJobId={null} referenceTime="2026-10-24T08:00:00.000Z" />);
+    expect(screen.getByText("Nothing in this view")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Planned" })).toBeNull();
+    expect(screen.queryByText("CRM quality review")).toBeNull();
+  });
+
+  it("lets someone clear an empty search and recover the saved result", () => {
+    render(<WorkBoardKanban jobs={[job()]} schedules={[]} filter="all" scheduleOperatorEnabled={false} timeZone="UTC" focusJobId={null} referenceTime="2026-10-24T08:00:00.000Z" />);
+    const search = screen.getByRole("searchbox", { name: "Search work" }) as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "no matches here" } });
+    expect(screen.getByText("No work matches these filters")).toBeTruthy();
+    expect(screen.queryByText("Operations review job")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(search.value).toBe("");
+    expect(screen.getByText("Operations review job")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Completed" })).toBeNull();
+  });
+
   it("keeps persisted jobs and future schedule occurrences in separate truthful lanes", () => {
     render(<WorkBoardKanban
       jobs={[

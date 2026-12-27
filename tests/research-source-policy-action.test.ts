@@ -28,6 +28,8 @@ vi.mock("@/server/leads/research-source-policy", () => ({ saveResearchSourcePoli
 
 import { createResearchAction, saveResearchSourcePolicyAction } from "@/app/actions/leads";
 
+const scope = { workspaceId: mocks.context.org.orgId, viewerId: mocks.context.user.id };
+
 function field(form: FormData, key: string, value: string) {
   form.set(key, value);
 }
@@ -51,7 +53,7 @@ describe("Growth Partner research-source settings action", () => {
   });
 
   it.each(["save", "run", undefined] as const)("passes the user's %s intent only to the unified Growth Partner", async (intent) => {
-    await createResearchAction("Find roofing companies in Orlando", "business", intent);
+    await createResearchAction(scope, "Find roofing companies in Orlando", "business", intent);
 
     expect(mocks.requireOrgContextOrThrow).toHaveBeenCalledWith("leads.research");
     expect(mocks.createResearchRequest).toHaveBeenCalledWith(
@@ -62,7 +64,7 @@ describe("Growth Partner research-source settings action", () => {
   });
 
   it("refuses a malformed research intent before saving or queuing work", async () => {
-    const result = await createResearchAction("Find roofing companies in Orlando", "business", "unknown" as never);
+    const result = await createResearchAction(scope, "Find roofing companies in Orlando", "business", "unknown" as never);
     expect(result.ok).toBe(false);
     expect(mocks.createResearchRequest).not.toHaveBeenCalled();
   });

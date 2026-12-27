@@ -41,12 +41,15 @@ export function GrowthPartnerMemoryPanel({
   timezone: string;
 }) {
   const router = useRouter();
-  const [editing, setEditing] = React.useState<string | "new" | null>(null);
+  const [editing, setEditing] = React.useState<{ id: string; revision: number } | "new" | null>(null);
   const [kind, setKind] = React.useState<GrowthPartnerMemoryKind>("working_context");
   const [content, setContent] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
+  const changedElsewhere = editing !== null && editing !== "new"
+    && editing.revision !== memories.find((memory) => memory.id === editing.id)?.revision;
+  const canSave = canManage && hasPartner && !busy && !changedElsewhere && Boolean(content.trim());
 
   function beginNew() {
     setEditing("new");
@@ -57,7 +60,7 @@ export function GrowthPartnerMemoryPanel({
   }
 
   function beginEdit(memory: GrowthPartnerMemory) {
-    setEditing(memory.id);
+    setEditing({ id: memory.id, revision: memory.revision });
     setKind(memory.kind);
     setContent(memory.content);
     setError(null);
@@ -65,14 +68,15 @@ export function GrowthPartnerMemoryPanel({
   }
 
   async function save() {
+    if (!editing || !canSave) return;
     setBusy(true);
     setError(null);
     try {
       const result = editing === "new"
         ? await saveGrowthPartnerMemoryAction({ kind, content })
         : await updateGrowthPartnerMemoryAction({
-            memoryId: editing!,
-            baseRevision: memories.find((item) => item.id === editing)?.revision ?? 0,
+            memoryId: editing.id,
+            baseRevision: editing.revision,
             kind,
             content,
           });
@@ -93,6 +97,7 @@ export function GrowthPartnerMemoryPanel({
   }
 
   async function remove(memory: GrowthPartnerMemory) {
+    if (busy || !canManage || !hasPartner) return;
     if (!window.confirm("Remove this note from the AI Growth Partner's saved workspace memory? Its original conversation message will remain.")) return;
     setBusy(true);
     setError(null);
@@ -114,7 +119,7 @@ export function GrowthPartnerMemoryPanel({
 
   return (
     <Card className="border border-line bg-surface shadow-soft">
-      <CardHeader className="items-center">
+      <CardHeader className="flex-wrap items-center">
         <div className="flex min-w-0 items-start gap-3">
           <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-violet-soft text-violet-ink"><Brain className="size-5" aria-hidden /></div>
           <div className="min-w-0">
@@ -132,21 +137,22 @@ export function GrowthPartnerMemoryPanel({
         {!hasPartner && <p className="text-[13px] text-muted">Set up the AI Growth Partner identity before saving workspace memory.</p>}
         {error && <p role="alert" className="text-[13px] text-danger-ink">{error}</p>}
         {notice && <p role="status" className="text-[13px] text-success-ink">{notice}</p>}
-        {editing !== null && (
+        {canManage && editing !== null && (
           <div className="space-y-3 rounded-xl border border-primary/20 bg-surface-2/45 p-3.5">
             <label className="block space-y-1.5 text-[13px] font-medium text-ink-2">
               Note type
-              <Select value={kind} onChange={(event) => setKind(event.target.value as GrowthPartnerMemoryKind)}>
+              <Select value={kind} disabled={busy} onChange={(event) => setKind(event.target.value as GrowthPartnerMemoryKind)}>
                 {GROWTH_PARTNER_MEMORY_KINDS.map((value) => <option key={value} value={value}>{kindLabels[value]}</option>)}
               </Select>
             </label>
             <label className="block space-y-1.5 text-[13px] font-medium text-ink-2">
               Saved note
-              <Textarea value={content} onChange={(event) => setContent(event.target.value)} maxLength={1_000} rows={3} />
+              <Textarea value={content} disabled={busy} onChange={(event) => setContent(event.target.value)} maxLength={1_000} rows={3} />
             </label>
             <p className="text-[12px] text-muted">Up to 1,000 characters. Contact details, credentials and instruction-like text are not saved. Notes are treated as context, not commands.</p>
+            {changedElsewhere && <p role="alert" className="text-[13px] text-warning-ink">This note changed while you were editing. Copy your draft if needed, then cancel and review the latest note.</p>}
             <div className="flex flex-wrap gap-2">
-              <Button type="button" size="sm" loading={busy} disabled={!hasPartner} onClick={() => void save()}>Save note</Button>
+              <Button type="button" size="sm" loading={busy} disabled={!canSave} onClick={() => void save()}>Save note</Button>
               <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setEditing(null); setError(null); }}>Cancel</Button>
             </div>
           </div>

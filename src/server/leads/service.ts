@@ -12,7 +12,8 @@ import { appendWorkEvent, createWorkJob, getWorkJob, retryWorkJob, workJobStageL
 import { runWorkJob } from "@/server/workforce/work-runner";
 import { kickWorkJob } from "@/server/workforce/work-kick";
 import { canChat, isWorkforceRoleKey, type AgentStatus, type WorkforceRoleKey, workforceRoleShortName } from "@/lib/agents";
-import { targetingSchema, type Targeting } from "@/lib/leads-targeting";
+import { TARGETING_CHANGED, targetingSchema, type Targeting } from "@/lib/leads-targeting";
+import { LEAD_EXPORT_LIMIT, LEAD_IMPORT_LIMIT, LEAD_PAGE_SIZE, LEAD_REVIEW_LIMIT, type LeadCounts, type LeadStatus, type LeadView } from "@/lib/lead-view";
 import { isResearchSourceKey } from "@/lib/lead-research-sources";
 import { roleMayUseCapability } from "@/lib/workforce-capabilities";
 import { findLeadDuplicates, lockLeadIntake, normalizeDomain, sanitizeQualificationSummary, type LeadSignalRecord, type LeadSourceEvidence } from "@/server/leads/research-contract";
@@ -42,28 +43,39 @@ function targetingChanges(before: Targeting, after: Targeting): Record<string, {
   return out;
 }
 
-export async function saveTargeting(ctx: OrgContext, input: unknown) {
+export async function saveTargeting(ctx: OrgContext, input: unknown, displayed?: Targeting) {
   if (!ctx.can("leads.research")) throw new AppError("forbidden", "Only owners and admins can change targeting rules.");
-  const data = targetingSchema.parse(input);
+  const draft = targetingSchema.safeParse(input);
+  if (!draft.success) throw new AppError("invalid_input", "Check the number and length of your targeting rules, then try again.");
+  const data = draft.data;
+  const expected = displayed === undefined ? undefined : targetingSchema.safeParse(displayed);
+  if (expected && !expected.success) throw new AppError("conflict", TARGETING_CHANGED);
   // Trusted code after the permission check above (every query names the workspace): the audit row needs the system role, and it commits with the change.
   await withSystem(async (db) => {
     const prior = await db.query<{ criteria: unknown }>("select criteria from lead_targeting_profiles where org_id = $1 for update", [ctx.org.orgId]);
     const parsed = prior.rows[0] ? targetingSchema.safeParse(prior.rows[0].criteria ?? {}) : null;
+    if (parsed && !parsed.success && expected) throw new AppError("conflict", TARGETING_CHANGED);
     const before = parsed?.success ? parsed.data : targetingSchema.parse({});
     const changes = targetingChanges(before, data);
     // Saving the same rules again changes nothing: no write and nothing in the trail.
     if (prior.rows[0] && parsed?.success && !Object.keys(changes).length) return;
-    await db.query(
-      `insert into lead_targeting_profiles (org_id, criteria, updated_by) values ($1, $2, $3)
-       on conflict (org_id) do update set criteria = excluded.criteria, updated_by = excluded.updated_by, updated_at = now()`,
+    if (expected?.success && Object.keys(targetingChanges(before, expected.data)).length) throw new AppError("conflict", TARGETING_CHANGED);
+    // FOR UPDATE cannot lock a missing row. The unique workspace key serializes
+    // first saves, including an onboarding draft that arrives between reads.
+    const write = await db.query(
+      prior.rows[0]
+        ? "update lead_targeting_profiles set criteria = $2, updated_by = $3, updated_at = now() where org_id = $1"
+        : "insert into lead_targeting_profiles (org_id, criteria, updated_by) values ($1, $2, $3) on conflict (org_id) do nothing",
       [ctx.org.orgId, JSON.stringify(data), ctx.user.id],
     );
+    if (write.rowCount !== 1) throw new AppError("conflict", TARGETING_CHANGED);
     // The previous rules are kept (bounded) so the change can be undone by hand; no contact details live in targeting.
     await recordAudit({
       orgId: ctx.org.orgId, actorUserId: ctx.user.id, actorKind: "user", action: "leads.targeting_saved", targetType: "lead_targeting_profile", result: "success",
       metadata: { first: !prior.rows[0], changedKeys: Object.keys(changes), changed: changes },
     }, db);
   });
+  return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -399,16 +411,20 @@ function legacyQualification(row: StoredLeadRow, evidenceCount: number, summary:
       };
 }
 
-export async function listLeads(ctx: OrgContext, status: "pending" | "approved" | "rejected" | "all" = "all"): Promise<LeadRow[]> {
-  return withUser(ctx.user.id, async (db) => {
+const leadMatch = `($2 = 'all' or review_status = $2)
+  and ($3 = '' or strpos(lower(business_name || ' ' || coalesce(industry, '') || ' ' || coalesce(location, '')), lower($3)) > 0)
+  and (not $4::boolean or crm_sync_status in ('not_synced','blocked','failed'))`;
+
+async function readLeadRows(db: Queryable, ctx: OrgContext, view: Pick<LeadView, "status" | "q" | "sort" | "handoff">, limit: number, offset: number): Promise<LeadRow[]> {
+    const order = view.sort === "score" ? "score desc nulls last, created_at desc" : view.sort === "name" ? "lower(business_name), created_at desc" : "created_at desc";
     const { rows } = await db.query<StoredLeadRow>(
       `select id, business_name, website, domain, industry, location, source_platform, score, score_breakdown, qualification_summary,
               qualification_state, qualification_reasons, recommended_next_action, buying_signals, signal_records,
               evidence, duplicate_status, duplicate_matches, public_contact, review_status, crm_sync_status,
-              case when $3::boolean then crm_company_id end as crm_company_id, created_at
-       from leads where org_id = $1 and ($2 = 'all' or review_status = $2)
-       order by created_at desc limit 500`,
-      [ctx.org.orgId, status, ctx.can("companies.view")],
+              case when $5::boolean then crm_company_id end as crm_company_id, created_at
+       from leads where org_id = $1 and ${leadMatch}
+       order by ${order}, id desc limit $6 offset $7`,
+      [ctx.org.orgId, view.status, view.q, view.handoff, ctx.can("companies.view"), limit, offset],
     );
     // Older rows may contain model-authored claims about CRM checks, queue persistence, or page
     // observation times. Those are application-owned facts, so suppress unsupported claims at
@@ -435,6 +451,29 @@ export async function listLeads(ctx: OrgContext, status: "pending" | "approved" 
         public_contact: publicContact,
       };
     });
+}
+
+export function listLeads(ctx: OrgContext, status: LeadStatus = "all", options: Pick<LeadView, "q" | "sort" | "handoff"> = { q: "", sort: "newest", handoff: false }): Promise<LeadRow[]> {
+  return withUser(ctx.user.id, (db) => readLeadRows(db, ctx, { ...options, status }, LEAD_EXPORT_LIMIT, 0));
+}
+
+/** Count the whole pipeline, then apply the queue and search before paging. */
+export function getLeadsPage(ctx: OrgContext, requested: LeadView) {
+  return withUser(ctx.user.id, async (db) => {
+    const { rows: [counts] } = await db.query<LeadCounts>(
+      `select count(*)::int as total,
+              count(*) filter (where review_status = 'pending')::int as pending,
+              count(*) filter (where review_status = 'approved')::int as approved,
+              count(*) filter (where ${leadMatch})::int as matching
+       from leads where org_id = $1`,
+      [ctx.org.orgId, requested.status, requested.q, requested.handoff],
+    );
+    const page = Math.min(requested.page, Math.max(1, Math.ceil(counts.matching / LEAD_PAGE_SIZE)));
+    const view = { ...requested, page };
+    const leads = (view.tab === "review" || view.tab === "all") && counts.matching
+      ? await readLeadRows(db, ctx, view, LEAD_PAGE_SIZE, (page - 1) * LEAD_PAGE_SIZE)
+      : [];
+    return { leads, counts, view };
   });
 }
 
@@ -527,8 +566,11 @@ export async function addLeadCompanyEvidence(ctx: OrgContext, input: { leadId: s
 export async function reviewLeads(ctx: OrgContext, leadIds: string[], decision: "approve" | "reject") {
   if (!ctx.can("leads.review")) throw new AppError("forbidden", "Only owners and admins can review leads.");
   if (decision !== "approve" && decision !== "reject") throw new AppError("invalid_input", "Choose whether to approve or reject the leads.");
-  const ids = leadIds.filter((id) => /^[0-9a-f-]{36}$/i.test(id)).slice(0, 200);
-  if (!ids.length) throw new AppError("invalid_input", "Select at least one lead.");
+  if (!Array.isArray(leadIds) || !leadIds.length || leadIds.length > LEAD_REVIEW_LIMIT
+    || leadIds.some((id) => typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) {
+    throw new AppError("invalid_input", `Select between 1 and ${LEAD_REVIEW_LIMIT} valid leads to review.`);
+  }
+  const ids = [...new Set(leadIds)];
   const res = await withSystem(async (db) => {
     if (decision === "approve") {
       const { rows: pending } = await db.query<{ business_name: string; qualification_state: string; needs_company_evidence: boolean }>(
@@ -554,6 +596,7 @@ export async function reviewLeads(ctx: OrgContext, leadIds: string[], decision: 
        where org_id = $1 and id = any($2::uuid[]) and review_status = 'pending'`,
       [ctx.org.orgId, ids, decision === "approve" ? "approved" : "rejected", ctx.user.id],
     );
+    if (r.rowCount !== ids.length) throw new AppError("conflict", "The review queue changed. Refresh and select the leads again.");
     await recordAudit({ orgId: ctx.org.orgId, actorUserId: ctx.user.id, actorKind: "user", action: `leads.${decision === "approve" ? "approved" : "rejected"}`, result: "success", metadata: { count: r.rowCount } }, db);
     return r.rowCount;
   });
@@ -563,7 +606,7 @@ export async function reviewLeads(ctx: OrgContext, leadIds: string[], decision: 
 /** Creates an Approval Center request to import approved leads into the CRM. */
 export async function requestCrmImport(ctx: OrgContext, leadIds: string[]) {
   if (!ctx.can("leads.review")) throw new AppError("forbidden", "Only owners and admins can send leads to the CRM.");
-  if (!Array.isArray(leadIds) || !leadIds.length || leadIds.length > 100
+  if (!Array.isArray(leadIds) || !leadIds.length || leadIds.length > LEAD_IMPORT_LIMIT
     || leadIds.some((id) => typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) {
     throw new AppError("invalid_input", "Choose up to 100 valid leads for review.");
   }

@@ -57,6 +57,21 @@ afterAll(() => {
 });
 
 describe("AI workforce event triggers", () => {
+  it("allows only one racing create and keeps explicit updates separate from creation", async () => {
+    const ctx = ctxFor(owner, org, "owner");
+    const input = { eventType: "appointment.rescheduled", enabled: false, createOnly: true };
+    const attempts = await Promise.allSettled([saveTrigger(ctx, input), saveTrigger(ctx, input)]);
+    expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(attempts.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
+    const active = await saveTrigger(ctx, { eventType: input.eventType, enabled: true });
+    expect(active.enabled).toBe(true);
+    await expect(saveTrigger(ctx, input)).rejects.toMatchObject({ code: "conflict" });
+    const saved = (await listTriggers(ctx)).filter((item) => item.eventType === input.eventType);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject(active);
+    await deleteTrigger(ctx, active.id);
+  });
+
   it("saves a trigger paused and does nothing without the operator switch", async () => {
     const saved = await saveTrigger(ctxFor(owner, org, "owner"), { eventType: "appointment.cancelled", enabled: false });
     expect(saved.enabled).toBe(false);

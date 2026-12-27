@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import { usePathname } from "next/navigation";
+import { isAqiSurface } from "@/lib/aqi/surface";
+import { usePassiveGuidance } from "./passive-guidance";
 import { ArrowRight, Lightbulb } from "lucide-react";
 import { GuidanceCard, GuidanceCloseButton, GuidanceGhostButton, GuidancePrimaryButton, GuidanceQuietButton } from "@/components/aqi/tutorial/guidance-card";
 import { setTipVisible, startTutorial, useAqiPanelOpen, useGuidance } from "@/components/aqi/tutorial/tutorial-store";
@@ -12,8 +14,6 @@ interface TipResponse {
   reason: string;
 }
 
-const seenPaths = new Set<string>();
-
 /**
  * One configured, permission-matched tip per page visit. No AI call is made, nothing is stored in
  * browser storage, and a tip can be dismissed for good or switched off entirely.
@@ -22,23 +22,30 @@ export function ContextualTip() {
   const pathname = usePathname();
   const state = useGuidance();
   const panelOpen = useAqiPanelOpen();
+  const promptAllowed = usePassiveGuidance();
+  const [seenPaths] = React.useState(() => new Set<string>());
+  // "Maybe later" must not be immediately followed by a second, different prompt.
+  if (!promptAllowed || !pathname || !isAqiSurface(pathname) || !state.ready || state.open ||
+      state.resume || state.onboardingVisible || state.onboardingOffered || state.onboarding?.shouldOffer ||
+      panelOpen || state.phase === "starting") return null;
+  return <PageTip key={pathname} pathname={pathname} seenPaths={seenPaths} />;
+}
+
+function PageTip({ pathname, seenPaths }: { pathname: string; seenPaths: Set<string> }) {
   const [tip, setTip] = React.useState<TipResponse["tip"]>(null);
   const [busy, setBusy] = React.useState(false);
-  const timer = React.useRef<number | null>(null);
-  const blocked = state.open || Boolean(state.resume) || state.onboardingVisible || panelOpen || state.phase === "starting";
 
   React.useEffect(() => {
-    if (blocked) return;
-    const path = pathname ?? "/";
-    if (seenPaths.has(path)) return;
-    if (timer.current) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
+    if (seenPaths.has(pathname)) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const res = await fetch(`/api/aqi/tips?path=${encodeURIComponent(path)}`, { cache: "no-store" });
+          const res = await fetch(`/api/aqi/tips?path=${encodeURIComponent(pathname)}`, { cache: "no-store", signal: controller.signal });
           if (!res.ok) return;
           const data = (await res.json()) as TipResponse;
-          seenPaths.add(path);
+          if (controller.signal.aborted) return;
+          seenPaths.add(pathname);
           if (!data.tipsEnabled || !data.tip) return;
           setTip(data.tip);
           setTipVisible(true);
@@ -48,9 +55,10 @@ export function ContextualTip() {
       })();
     }, 3000);
     return () => {
-      if (timer.current) window.clearTimeout(timer.current);
+      window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [pathname, blocked]);
+  }, [pathname, seenPaths]);
 
   React.useEffect(() => {
     if (!tip) return;
@@ -63,7 +71,7 @@ export function ContextualTip() {
 
   React.useEffect(() => () => setTipVisible(false), []);
 
-  if (!tip || blocked) return null;
+  if (!tip) return null;
 
   async function dismiss() {
     setTip(null);
@@ -127,7 +135,7 @@ export function ContextualTip() {
             Show me <ArrowRight className="size-3.5" aria-hidden />
           </GuidancePrimaryButton>
         )}
-        <GuidanceGhostButton onClick={() => setTip(null)}>Not now</GuidanceGhostButton>
+        <GuidanceGhostButton onClick={() => { setTip(null); setTipVisible(false); }}>Not now</GuidanceGhostButton>
       </div>
       <div className="mt-2 border-t border-line pt-1.5">
         <GuidanceQuietButton disabled={busy} onClick={() => void disable()}>Turn off tips</GuidanceQuietButton>

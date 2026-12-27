@@ -216,13 +216,23 @@ export async function countContacts(actor: CrmActor, q: Pick<ContactListQuery, "
   });
 }
 
-/** Every matching contact id (for "select all matching" bulk actions), capped. */
-export async function matchingContactIds(actor: CrmActor, q: Pick<ContactListQuery, "smartListId" | "filter" | "search" | "archived">, cap = 5000): Promise<string[]> {
+/** A capped list for ordinary reads. Bulk selection rejects both growth and shrinkage, including at the cap. */
+export async function matchingContactIds(actor: CrmActor, q: Pick<ContactListQuery, "smartListId" | "filter" | "search" | "archived">, cap = 5000, opts: { requireExact?: boolean } = {}): Promise<string[]> {
   assertCan(actor, "contacts.view");
+  if (opts.requireExact) {
+    assertCan(actor, "contacts.bulk");
+    if (!Number.isSafeInteger(cap) || cap < 1 || cap > 5000) throw new AppError("invalid_input", "Select between 1 and 5,000 contacts.");
+  }
   return crmRead(actor, async (db) => {
     const params: unknown[] = [actor.orgId];
     const { where } = await contactWhere(db, actor, q, params);
-    const { rows } = await db.query<{ id: string }>(`select c.id from contacts c where ${where} order by c.created_at limit ${Math.min(cap, 5000)}`, params);
+    // One extra row detects overflow in the same bounded read. An exact set is
+    // sorted in memory after the limit, so the database needn't sort a larger result.
+    const tail = opts.requireExact ? `limit ${cap + 1}` : `order by c.created_at limit ${Math.min(cap, 5000)}`;
+    const { rows } = await db.query<{ id: string }>(`select c.id from contacts c where ${where} ${tail}`, params);
+    if (opts.requireExact && rows.length !== cap) {
+      throw new AppError("conflict", "The matching contacts changed. Review the list and select them again.");
+    }
     return rows.map((r) => r.id);
   });
 }

@@ -17,6 +17,10 @@ export async function POST(req: Request) {
     // Read with a ceiling as it arrives: the Content-Length check alone is skipped by a chunked request, which would otherwise be held whole in memory first.
     const form = await readBoundedFormData(req, MAX + 64 * 1024);
     if (!form) return NextResponse.json({ error: "Files can be up to 10 MB." }, { status: 413 });
+    if ((form.has("workspaceId") || form.has("viewerId")) &&
+      (form.get("workspaceId") !== ctx.org.orgId || form.get("viewerId") !== ctx.user.id)) {
+      return NextResponse.json({ error: "Your account or workspace changed. Reopen the Knowledge Center before uploading." }, { status: 409 });
+    }
     const file = form.get("file");
     if (!(file instanceof File)) return NextResponse.json({ error: "Choose a file to upload." }, { status: 400 });
     if (file.size > MAX) return NextResponse.json({ error: "Files can be up to 10 MB." }, { status: 413 });

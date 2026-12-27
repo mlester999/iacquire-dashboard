@@ -276,7 +276,7 @@ describe("a model reply that claims an action", () => {
     const sent = await say("operations_manager", `${PLAIN} [claims-booking]`);
     await finished(sent.assistantMessageId);
     const events: ChatStreamEvent[] = [];
-    expect(subscribe(sent.runId!, owner.id, (event) => events.push(event))).not.toBeNull();
+    expect(subscribe(sent.runId!, ctxFor(owner, org, "owner"), (event) => events.push(event))).not.toBeNull();
     const done = events.find((event) => event.type === "done");
     expect(done && done.type === "done" ? done.content : "").toContain(ACTION_CLAIM_CORRECTION);
   });

@@ -40,6 +40,43 @@ const browser = await chromium.launch({ headless: true });
 const report = { checks: [], measurements: [], errors: [], screenshots: [] };
 const check = (label, ok) => { report.checks.push({ label, ok: Boolean(ok) }); if (!ok) throw new Error(label); };
 try {
+  // The normal preview opens a saved draft. Also start from a truly blank
+  // workspace to cover the shorter route a first-time customer sees.
+  for (const width of [320, 390, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" });
+    page.on("pageerror", (error) => report.errors.push(error.stack ?? error.message));
+    await page.addInitScript(() => sessionStorage.setItem("iaq-onboarding-preview:empty",
+      JSON.stringify({ answers: {}, revision: 0, current: null, submitted: false })));
+    await page.goto(base);
+    const essentials = page.getByRole("switch", { name: "Essentials first" });
+    await essentials.waitFor();
+    check(`Fresh setup ${width}px starts with the essentials`, (await essentials.getAttribute("aria-checked")) === "true" &&
+      await page.getByText("Question 1 of 9", { exact: true }).isVisible());
+    check(`Fresh setup ${width}px fits`, await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    const file = `fresh-${width}.png`;
+    await page.screenshot({ path: path.join(out, file), fullPage: true });
+    report.screenshots.push(file);
+    const field = page.locator("#onboarding-input");
+    check(`Fresh setup ${width}px first field is visible above navigation`, await field.evaluate((input) => {
+      const nav = document.querySelector('[aria-label="Question navigation"]');
+      const rect = input.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= Math.min(innerHeight, nav.getBoundingClientRect().top);
+    }));
+    if (width < 640) {
+      const sections = page.getByRole("button", { name: "Sections", exact: true });
+      await sections.click();
+      check(`Fresh setup ${width}px expands all sections`, await page.locator(".onboarding-stage:visible").count() === 6);
+      await sections.click();
+      check(`Fresh setup ${width}px closes sections`, await page.locator(".onboarding-stage:visible").count() === 0);
+    }
+    await field.fill("Bayside Home Services");
+    await essentials.click();
+    check(`Fresh setup ${width}px can show all questions`, (await essentials.getAttribute("aria-checked")) === "false" &&
+      await page.getByText(/^Question 1 of [1-9]\d+$/).isVisible());
+    await essentials.click();
+    check(`Fresh setup ${width}px keeps edits across mode changes`, await field.inputValue() === "Bayside Home Services");
+    await page.close();
+  }
   for (const theme of ["light", "dark"]) {
     for (const width of [320, 360, 390, 430, 768, 1440]) {
       const context = await browser.newContext({ viewport: { width, height: 844 }, reducedMotion: "reduce" });
@@ -83,6 +120,7 @@ try {
   check("device time zone fits a 320px phone", await deviceZone.evaluate((button) =>
     button.getBoundingClientRect().right <= button.parentElement.getBoundingClientRect().right + 1 &&
     button.scrollWidth <= button.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+  await zonePage.getByRole("button", { name: "Sections", exact: true }).click();
   check("onboarding section names fit their buttons", await zonePage.locator(".onboarding-stage").evaluateAll((buttons) =>
     buttons.length > 0 && buttons.every((button) => button.scrollWidth <= button.clientWidth)));
   await zonePage.close();
@@ -137,6 +175,7 @@ try {
   await partnerPage.goto(`${base}?seed=full`);
   const fixture = partnerPage.locator("[data-onboarding-workforce-model]");
   check("browser fixture is Growth Partner-only with no retained legacy profiles", await fixture.getAttribute("data-onboarding-workforce-model") === "growth_partner" && await fixture.getAttribute("data-onboarding-legacy-role-count") === "0");
+  await partnerPage.getByRole("button", { name: "Sections", exact: true }).click();
   await partnerPage.getByRole("navigation", { name: "Setup sections" }).getByRole("button").last().click();
   await partnerPage.getByRole("heading", { name: "Review and approve your setup." }).waitFor();
   await partnerPage.getByText("One AI Growth Partner with six coordinated capabilities.", { exact: true }).waitFor();

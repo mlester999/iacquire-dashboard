@@ -2,12 +2,12 @@
 
 import * as React from "react";
 import { usePathname } from "next/navigation";
+import { usePassiveGuidance } from "./passive-guidance";
+import { isAqiSurface } from "@/lib/aqi/surface";
 import { ArrowRight, Sparkles } from "lucide-react";
 import { GuidanceCard, GuidanceCloseButton, GuidanceGhostButton, GuidancePrimaryButton, GuidanceQuietButton } from "@/components/aqi/tutorial/guidance-card";
 import { dismissOnboardingLocally, markOnboardingOffered, setOnboardingVisible, startTutorial, useAqiPanelOpen, useGuidance } from "@/components/aqi/tutorial/tutorial-store";
 
-/** Matches the server's quiet routes: the welcome is never offered on a chat or onboarding page. */
-const QUIET_ROUTE = /^\/(chat|onboarding)(\/|$)/;
 /** Wait for the page to settle before offering anything, so the prompt never competes with first paint. */
 const SETTLE_TIMEOUT_MS = 1200;
 const RETRY_MS = 2500;
@@ -30,13 +30,14 @@ export function OnboardingNudge() {
   const pathname = usePathname();
   const state = useGuidance();
   const panelOpen = useAqiPanelOpen();
+  const promptAllowed = usePassiveGuidance();
   const [busy, setBusy] = React.useState(false);
   const [readyPath, setReadyPath] = React.useState<string | null>(null);
 
   const path = pathname ?? "/";
   const offer = state.onboarding;
   // Offered at most once per page session: after it has been shown, moving to another page does not bring it back.
-  const eligible = Boolean(offer?.shouldOffer && offer.recommended) && !QUIET_ROUTE.test(path) && !state.open && !state.resume && !panelOpen && state.phase !== "starting" && (!state.onboardingOffered || readyPath === path);
+  const eligible = promptAllowed && isAqiSurface(path) && Boolean(offer?.shouldOffer && offer.recommended) && !state.open && !state.resume && !panelOpen && state.phase !== "starting" && (!state.onboardingOffered || readyPath === path);
 
   React.useEffect(() => {
     if (!eligible) return;
@@ -98,7 +99,7 @@ export function OnboardingNudge() {
         <p id="aqi-welcome-title" className="text-[14px] font-semibold leading-snug tracking-tight text-ink">New to iAcquireOS?</p>
         <GuidanceCloseButton label="Postpone the tour" disabled={busy} onClick={() => void act("defer")} />
       </div>
-      <p className="mt-1 text-[14px] leading-relaxed text-muted">Want a quick tour? I&apos;ll show you around.</p>
+      <p className="mt-1 text-[14px] leading-relaxed text-muted">Take a quick tour of your workspace. You can also start it later from AQi.</p>
       <div className="mt-3 flex items-center gap-1.5">
         <GuidancePrimaryButton disabled={busy} onClick={() => void act("start")}>
           Start tour <ArrowRight className="size-3.5" aria-hidden />

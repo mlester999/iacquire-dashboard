@@ -1,6 +1,6 @@
 import "server-only";
 import { validateIntegrationEndpoint } from "@/server/integrations/safety";
-import { withSystem, type Queryable } from "@/server/db";
+import { readSystem, withSystem, type Queryable } from "@/server/db";
 import { AGENCY_HERMES_PROFILE_IDS, canChat, type AgentStatus } from "@/lib/agents";
 import { internalAcknowledgementIsCurrent, internalIdentityIsCurrent } from "@/lib/workforce-readiness";
 import { toolInventoryReady } from "@/lib/hermes-tool-inventory";
@@ -804,7 +804,7 @@ export async function assertAgentRunPreflight(agentId: string, orgId: string, op
 
 async function loadAgentRunGate(agentId: string, orgId: string): Promise<AgentRunGateRow | null> {
   try {
-    const { rows } = await withSystem((db) => db.query<AgentRunGateRow>(
+    const { rows } = await readSystem((db) => db.query<AgentRunGateRow>(
       `select o.kind,a.role_key,a.enabled,a.status,a.active_config_version_id,a.hermes_profile_config_version_id,a.last_health_ok,
               (cred.id is not null and cred.revoked_at is null and
                (cred.credential_reference_id is null or (cred_ref.id is not null and cred_ref.revoked_at is null))) as credential_ready,
@@ -832,7 +832,7 @@ export async function startAgentRun(
   orgId: string,
   conn: HermesConnection,
   input: StartRunInput,
-  requirements: { expectedConfigVersionId?: string | null; toolScope?: "no_tools" } = {},
+  requirements: { expectedConfigVersionId?: string | null; toolScope?: "no_tools"; assertStillQueued?: () => Promise<void> } = {},
 ): Promise<{ runId: string }> {
   await assertAgentRunPreflight(agentId, orgId);
   const gate = await loadAgentRunGate(agentId, orgId);
@@ -855,6 +855,8 @@ export async function startAgentRun(
     if (currentDigest !== digest) {
       throw new AgentRunNotReadyError("not_ready", "The employee's verified tool inventory changed while the run was being prepared. Review the current inventory before trying again.");
     }
+    // The user can press Stop while the live inventory is being verified.
+    await requirements.assertStillQueued?.();
   };
   if (gate.kind === "agency") return startAcknowledgedInternalAgencyRun(agentId, bound, input, beforeSubmit, { toolScope: requirements.toolScope });
   return startRun(bound, input, { beforeSubmit, toolScope: requirements.toolScope });
@@ -873,14 +875,17 @@ export interface HermesRunStatus {
 }
 
 /**
- * GET /v1/runs/{id} — the documented run status endpoint. Used only when the provider does not advertise the SSE
- * event stream; the portal then shows an honest processing state and renders the completed output once.
+ * GET /v1/runs/{id} — poll a non-streaming provider or recover a dropped stream without resubmitting the run.
  */
-export async function getRunStatus(conn: HermesConnection, runId: string): Promise<HermesRunStatus> {
-  const res = await request(conn, `/v1/runs/${encodeURIComponent(runId)}`, { method: "GET", headers: headers(conn), timeoutMs: 8000 });
+export async function getRunStatus(conn: HermesConnection, runId: string, signal?: AbortSignal): Promise<HermesRunStatus> {
+  const res = await request(conn, `/v1/runs/${encodeURIComponent(runId)}`, {
+    method: "GET", headers: headers(conn), timeoutMs: 8000,
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : undefined,
+  });
   if (!res.ok) throw new HermesError("bad_response", `Unexpected run status ${res.status}.`, res.status);
   const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body || typeof body !== "object") throw new HermesError("bad_response", "The run status response was not JSON.");
+  if (body.run_id !== undefined && body.run_id !== runId) throw new HermesError("bad_response", "The response identifies a different run.");
   const raw = typeof body.status === "string" ? body.status.toLowerCase() : "";
   const status: HermesRunStatus["status"] =
     raw === "completed" || raw === "succeeded" || raw === "success" ? "completed"
@@ -922,14 +927,25 @@ export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerat
   let buffer = "";
   let event: string | null = null;
   let data: string[] = [];
+  let skipLF = false;
+  let ended = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      if (done) {
+        ended = true;
+        break;
+      }
+      const chunk = decoder.decode(value, { stream: true });
+      if (!chunk) continue;
+      // A CR and LF may arrive in separate network chunks. Treat the pair as one line,
+      // otherwise the extra empty line disconnects the event name from its payload.
+      buffer += skipLF && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
+      skipLF = false;
       let idx: number;
       while ((idx = buffer.search(/\r\n|\n|\r/)) >= 0) {
         const line = buffer.slice(0, idx);
+        skipLF = idx === buffer.length - 1 && buffer[idx] === "\r";
         buffer = buffer.slice(idx + (buffer.startsWith("\r\n", idx) ? 2 : 1));
         if (line === "") {
           if (data.length) yield { event, data: data.join("\n") };
@@ -948,6 +964,8 @@ export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerat
     }
     if (data.length) yield { event, data: data.join("\n") };
   } finally {
+    // Most callers finish at the terminal event, before the gateway closes its HTTP connection.
+    if (!ended) await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
@@ -965,13 +983,16 @@ function parseUsage(raw: unknown): TokenUsage | null {
   };
 }
 
-export function normalizeEvent(raw: RawSseEvent): HermesEvent | null {
+export function normalizeEvent(raw: RawSseEvent, expectedRunId?: string): HermesEvent | null {
   let payload: Record<string, unknown> = {};
   try {
     const parsed = JSON.parse(raw.data);
     if (parsed && typeof parsed === "object") payload = parsed as Record<string, unknown>;
   } catch {
     return null;
+  }
+  if (expectedRunId && payload.run_id !== undefined && payload.run_id !== expectedRunId) {
+    throw new HermesError("bad_response", "The event identifies a different run.");
   }
   const name = raw.event ?? str(payload.event) ?? str(payload.type) ?? "";
   switch (name) {
@@ -1035,10 +1056,16 @@ export async function* streamRunEvents(conn: HermesConnection, runId: string, si
   }
   if (res.status === 401 || res.status === 403) throw new HermesError("auth_failed", "Hermes rejected the credential.", res.status);
   if (res.status === 404) throw new HermesError("not_found", "The run is no longer available.", 404);
+  if (res.status >= 500) throw new HermesError("upstream", "The event stream is temporarily unavailable.", res.status);
   if (!res.ok || !res.body) throw new HermesError("bad_response", `Unexpected event stream status ${res.status}.`, res.status);
-  for await (const raw of readSse(res.body)) {
-    const ev = normalizeEvent(raw);
-    if (ev) yield ev;
+  try {
+    for await (const raw of readSse(res.body)) {
+      const ev = normalizeEvent(raw, runId);
+      if (ev) yield ev;
+    }
+  } catch (error) {
+    if (signal.aborted || error instanceof HermesError) throw error;
+    throw new HermesError("unreachable", "Lost connection to Hermes while reading the event stream.");
   }
 }
 

@@ -8,6 +8,14 @@ import { saveResearchSourcePolicy, type ResearchSourceKey } from "@/server/leads
 import { LEAD_LIST_MAX_BYTES } from "@/lib/lead-list-upload";
 import { saveLeadListUpload } from "@/server/leads/lead-list-upload";
 import { isResearchSourceKey } from "@/lib/lead-research-sources";
+import { matchesWorkView, WORK_VIEW_CHANGED, type WorkViewScope } from "@/lib/work-view-scope";
+import { TARGETING_CHANGED, type Targeting } from "@/lib/leads-targeting";
+
+async function leadContext(scope: WorkViewScope, permission: "leads.research" | "leads.review") {
+  const ctx = await requireOrgContextOrThrow(permission);
+  if (!scope || !matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
+  return ctx;
+}
 
 export type LeadListUploadActionState =
   | { status: "idle" }
@@ -15,11 +23,12 @@ export type LeadListUploadActionState =
   | { status: "success"; added: number; duplicates: number; disqualified: number; repeated: boolean };
 
 export async function uploadLeadListAction(
+  scope: WorkViewScope,
   _previousState: LeadListUploadActionState,
   formData: FormData,
 ): Promise<LeadListUploadActionState> {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.research");
+    const ctx = await leadContext(scope, "leads.research");
     const file = formData.get("leadList");
     if (!(file instanceof File) || !file.size || file.size > LEAD_LIST_MAX_BYTES) {
       throw new AppError("invalid_input", "Choose a CSV of up to 256 KB.");
@@ -32,6 +41,7 @@ export async function uploadLeadListAction(
     }
     const result = await saveLeadListUpload(ctx, csv, formData.get("authorized") === "yes");
     revalidatePath("/leads");
+    revalidatePath("/overview");
     revalidatePath("/work");
     revalidatePath("/analytics");
     return { status: "success", added: result.added, duplicates: result.duplicates, disqualified: result.disqualified, repeated: result.repeated };
@@ -61,20 +71,21 @@ function formList(formData: FormData, key: string): string[] {
   return formText(formData, key).split(/[\n,]/).map((value) => value.trim()).filter(Boolean);
 }
 
-export async function saveTargetingAction(input: unknown) {
+export async function saveTargetingAction(scope: WorkViewScope, input: unknown, displayed: Targeting) {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.research");
-    await saveTargeting(ctx, input);
+    const ctx = await leadContext(scope, "leads.research");
+    if (!displayed) throw new AppError("conflict", TARGETING_CHANGED);
+    const saved = await saveTargeting(ctx, input, displayed);
     revalidatePath("/leads");
-    return { ok: true as const };
+    return { ok: true as const, data: saved };
   } catch (err) {
     return actionError(err);
   }
 }
 
-export async function createResearchAction(prompt: string, campaignType: "business" | "influencer", intent: "save" | "run" = "save") {
+export async function createResearchAction(scope: WorkViewScope, prompt: string, campaignType: "business" | "influencer", intent: "save" | "run" = "save") {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.research");
+    const ctx = await leadContext(scope, "leads.research");
     if (campaignType !== "business" && campaignType !== "influencer") throw new AppError("invalid_input", "Unknown campaign type.");
     if (intent !== "save" && intent !== "run") throw new AppError("invalid_input", "Choose whether to save or start research.");
     // The Leads workspace is a capability surface of the single client-facing Partner.
@@ -87,9 +98,9 @@ export async function createResearchAction(prompt: string, campaignType: "busine
   }
 }
 
-export async function retryResearchAction(requestId: string) {
+export async function retryResearchAction(scope: WorkViewScope, requestId: string) {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.research");
+    const ctx = await leadContext(scope, "leads.research");
     await retryResearchRequest(ctx, requestId, { fromPortal: true });
     revalidatePath("/leads");
     return { ok: true as const };
@@ -98,11 +109,12 @@ export async function retryResearchAction(requestId: string) {
   }
 }
 
-export async function reviewLeadsAction(ids: string[], decision: "approve" | "reject") {
+export async function reviewLeadsAction(scope: WorkViewScope, ids: string[], decision: "approve" | "reject") {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.review");
+    const ctx = await leadContext(scope, "leads.review");
     const n = await reviewLeads(ctx, ids, decision);
     revalidatePath("/leads");
+    revalidatePath("/overview");
     return { ok: true as const, data: { updated: n } };
   } catch (err) {
     return actionError(err);
@@ -115,12 +127,13 @@ export type LeadCompanyEvidenceActionState =
   | { status: "error"; message: string };
 
 export async function addLeadCompanyEvidenceAction(
+  scope: WorkViewScope,
   leadId: string,
   _previousState: LeadCompanyEvidenceActionState,
   formData: FormData,
 ): Promise<LeadCompanyEvidenceActionState> {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.review");
+    const ctx = await leadContext(scope, "leads.review");
     const { qualificationState } = await addLeadCompanyEvidence(ctx, {
       leadId, url: formText(formData, "companyPage"), summary: formText(formData, "companyEvidence"),
       confirmed: formData.get("firstPartyConfirmed") === "yes",
@@ -134,12 +147,14 @@ export async function addLeadCompanyEvidenceAction(
   }
 }
 
-export async function requestCrmImportAction(ids: string[]) {
+export async function requestCrmImportAction(scope: WorkViewScope, ids: string[]) {
   try {
-    const ctx = await requireOrgContextOrThrow("leads.review");
+    const ctx = await leadContext(scope, "leads.review");
     const id = await requestCrmImport(ctx, ids);
     revalidatePath("/leads");
     revalidatePath("/approvals");
+    revalidatePath("/work");
+    revalidatePath("/overview");
     return { ok: true as const, data: { approvalId: id } };
   } catch (err) {
     return actionError(err);

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { CheckCircle2, ChevronDown, Circle, CircleAlert, Clock, Hourglass, Loader2, MinusCircle, XCircle } from "lucide-react";
 import { dismissCalendarNoticeAction, getLaunchReadinessAction, runLaunchIntentAction } from "@/app/actions/launch-readiness";
 import { pollIntervalMs, updatedAgoText, useLiveLaunch } from "@/components/setup/use-live-launch";
+import { canActOnLaunchItem, canOpenLaunchLink, type LaunchPermissions } from "@/components/setup/launch-access";
 import { Badge, Select } from "@/components/ui/primitives";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { ITEM_STATE_LABEL, actionKind, type ItemOwner, type ItemState, type LaunchAction, type LaunchControl, type LaunchIntent, type LaunchIntentParams, type LaunchItem, type LaunchReadiness, type LaunchStage, type LaunchState, type LaunchStep, type StageState, type StepState } from "@/lib/launch-readiness";
@@ -68,19 +69,29 @@ function StageIcon({ state }: { state: StageState }) {
 type Notice = { ok: boolean; text: string };
 type Audience = "client" | "agency";
 
+// Match the launch judge’s definition of a blocking check. Optional choices and work still in progress
+// must never look like a customer’s obligation, even when the customer owns the next step.
+type DisplayItem = LaunchItem & { restricted?: boolean };
+function needsClient(item: DisplayItem) {
+  return !item.restricted && item.required && item.owner === "you" && (item.state === "action_required" || item.state === "failed");
+}
+
 /**
  * `preview` is for the design preview page only: the buttons say so and run nothing. `calendarNotice` is the one-time message a Google or Microsoft sign-in left for this page; it
  * is shown once and the server is told to forget it, so reloading the page does not show it again. `audience` is who is looking: the client (the default) gets the buttons that run a
  * step; iAcquire's staff get a read-only view with only the links that are theirs. A null `readiness` is a read that failed: the panel says so and offers to try again.
  */
-export function LaunchReadinessPanel({ readiness, preview = false, calendarNotice = null, audience = "client" }: { readiness: LaunchReadiness | null; preview?: boolean; calendarNotice?: Notice | null; audience?: Audience }) {
+export function LaunchReadinessPanel({ readiness, preview = false, calendarNotice = null, audience = "client", permissions }: { readiness: LaunchReadiness | null; preview?: boolean; calendarNotice?: Notice | null; audience?: Audience; permissions?: LaunchPermissions }) {
   const router = useRouter();
   const [pending, startTransition] = React.useTransition();
   const [running, setRunning] = React.useState<LaunchIntent | null>(null);
+  const [mineOnly, setMineOnly] = React.useState(false);
   const [notice, setNotice] = React.useState<Notice | null>(calendarNotice);
   const hadCalendarNotice = calendarNotice !== null;
   React.useEffect(() => {
-    if (hadCalendarNotice && !preview) void dismissCalendarNoticeAction();
+    if (hadCalendarNotice && !preview) void Promise.resolve(dismissCalendarNoticeAction()).catch(() => {
+      // Losing the connection while clearing a one-time notice should not break the checklist.
+    });
   }, [hadCalendarNotice, preview]);
 
   // The state is read again by itself (never estimated from elapsed time) and drawn from the hook's state, so the rest of the page is not re-run. A staff member looking at a client has no
@@ -97,11 +108,17 @@ export function LaunchReadinessPanel({ readiness, preview = false, calendarNotic
     setRunning(intent);
     setNotice(null);
     startTransition(async () => {
-      const res = await runLaunchIntentAction(intent, params);
-      setNotice(res.ok ? { ok: res.data.ok, text: res.data.message } : { ok: false, text: res.error });
-      setRunning(null);
-      void live.refresh();
-      router.refresh();
+      try {
+        const res = await runLaunchIntentAction(intent, params);
+        setNotice(res.ok ? { ok: res.data.ok, text: res.data.message } : { ok: false, text: res.error });
+      } catch {
+        // The server may already have completed the step. Refresh evidence without replaying the action.
+        setNotice({ ok: false, text: "We couldn’t confirm the result. Check the latest status before trying again." });
+      } finally {
+        setRunning(null);
+        void live.refresh();
+        router.refresh();
+      }
     });
   }
 
@@ -109,17 +126,27 @@ export function LaunchReadinessPanel({ readiness, preview = false, calendarNotic
 
   const tone = STATE_TONE[current.state];
   const done = current.state === "ready_to_launch";
+  // Apply the same permission checks after a live refresh as on the initial render.
+  const steps = audience === "client" && permissions ? current.steps.map((step) => ({
+    ...step,
+    items: step.items.map((item): DisplayItem => canActOnLaunchItem(item, permissions)
+      ? item
+      : { ...item, restricted: true, action: undefined, hostChoices: undefined }),
+  })) : current.steps;
+  const focusSteps = steps.map((step) => ({ ...step, items: step.items.filter(needsClient) })).filter((step) => step.items.length);
+  const actionCount = focusSteps.reduce((count, step) => count + step.items.length, 0);
+  const focused = audience === "client" && mineOnly;
   return (
-    <section aria-labelledby="launch-readiness-title" data-state={current.state} data-audience={audience} className="mx-auto mb-6 max-w-6xl overflow-hidden rounded-[26px] border border-line bg-surface p-5 shadow-sm sm:p-7">
+    <section aria-labelledby="launch-readiness-title" data-state={current.state} data-audience={audience} className="mx-auto mb-6 max-w-6xl overflow-hidden rounded-[22px] border border-line bg-surface p-4 shadow-sm sm:p-6">
       <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
         <div className="min-w-0">
-          <p className="text-[12px] font-semibold uppercase tracking-[.16em] text-primary">Launch readiness</p>
+          <p className="text-[12px] font-semibold uppercase tracking-[.16em] text-primary-ink">Launch readiness</p>
           <h2 id="launch-readiness-title" className="mt-1 text-[23px] font-semibold tracking-tight text-ink">{current.headline}</h2>
           <p className="mt-1 max-w-2xl text-[14px] leading-relaxed text-muted">{current.detail}</p>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 sm:block sm:text-right">
-          <Badge tone={tone}>{current.label}</Badge>
-          <div className="sm:mt-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:grid sm:justify-items-end sm:text-right">
+          {current.label !== current.headline && <Badge tone={tone}>{current.label}</Badge>}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 sm:block">
             <p className="text-[28px] font-semibold leading-none tracking-tight text-ink">{current.percent}%</p>
             <p className="mt-1 text-[12px] text-muted">{current.passed} of {current.total} checks passed</p>
           </div>
@@ -133,13 +160,26 @@ export function LaunchReadinessPanel({ readiness, preview = false, calendarNotic
       <div role="status" aria-live="polite" className={cn("mt-3 text-[14px] leading-relaxed", notice ? (notice.ok ? "text-success-ink" : "text-warning-ink") : "sr-only")}>{notice?.text ?? ""}</div>
       <div data-testid="launch-announcement" aria-live="polite" aria-atomic="true" className="sr-only">{live.announcement}</div>
 
-      <div className="mt-5 grid gap-3">
-        {current.steps.map((step) => (
-          <StepCard key={step.key} step={step} audience={audience} busy={pending} running={running} onRun={run} />
+      {audience === "client" && (actionCount > 0 || focused) && (
+        <div role="group" aria-label="Filter launch checks" className="mt-4 inline-flex max-w-full gap-1 rounded-xl border border-line bg-surface-2 p-1">
+          <Button type="button" size="sm" variant={focused ? "ghost" : "secondary"} aria-pressed={!focused} onClick={() => setMineOnly(false)} className="rounded-lg px-2.5 text-[13px]">
+            All checks
+          </Button>
+          <Button type="button" size="sm" variant={focused ? "secondary" : "ghost"} aria-pressed={focused} onClick={() => setMineOnly(true)} className="rounded-lg px-2.5 text-[13px]">
+            Your actions <span className="rounded-md bg-primary-soft px-1.5 text-[12px] font-semibold tabular-nums text-primary-ink">{actionCount}</span>
+          </Button>
+        </div>
+      )}
+      <div className="mt-4 grid gap-3">
+        {focused && actionCount === 0 && (
+          <p aria-live="polite" className="rounded-xl bg-surface-2 p-4 text-[14px] text-ink-2">No required actions for you right now. Select All checks to review the rest of setup.</p>
+        )}
+        {(focused ? focusSteps : steps).map((step) => (
+          <StepCard key={step.key} step={step} focused={focused} audience={audience} busy={pending} running={running} onRun={run} />
         ))}
       </div>
 
-      {current.controls && current.controls.length > 0 && <ControlsCard controls={current.controls} ready={done} audience={audience} />}
+      {current.controls && current.controls.length > 0 && <ControlsCard controls={current.controls} ready={done} audience={audience} permissions={permissions} />}
     </section>
   );
 }
@@ -206,13 +246,13 @@ function LiveStatus({ syncedAt, connection, polling }: { syncedAt: number; conne
 
 type RunIntent = (intent: LaunchIntent, params?: LaunchIntentParams) => void;
 
-function StepCard({ step, audience, busy, running, onRun }: { step: LaunchStep; audience: Audience; busy: boolean; running: LaunchIntent | null; onRun: RunIntent }) {
+function StepCard({ step, focused, audience, busy, running, onRun }: { step: LaunchStep; focused: boolean; audience: Audience; busy: boolean; running: LaunchIntent | null; onRun: RunIntent }) {
   const needsLook = step.state === "action_required" || step.state === "in_progress" || step.state === "awaiting_review";
   // A step the person opened stays open however its state moves while they read it. A step they closed stays closed only in the state they closed it in: once it changes, the default
   // applies again, so a step that comes to need them is never left hidden.
-  const [chosen, setChosen] = React.useState<{ open: boolean; at: StepState } | null>(null);
-  if (chosen && !chosen.open && chosen.at !== step.state) setChosen(null);
-  const open = chosen ? chosen.open : needsLook;
+  const [chosen, setChosen] = React.useState<{ open: boolean; at: StepState; focused: boolean } | null>(null);
+  if (chosen && ((!chosen.open && chosen.at !== step.state) || chosen.focused !== focused)) setChosen(null);
+  const open = chosen?.open ?? (focused || needsLook);
   return (
     <details
       open={open}
@@ -220,14 +260,14 @@ function StepCard({ step, audience, busy, running, onRun }: { step: LaunchStep; 
       data-state={step.state}
       onToggle={(e) => {
         const now = e.currentTarget.open;
-        if (now !== open) setChosen({ open: now, at: step.state });
+        if (now !== open) setChosen({ open: now, at: step.state, focused });
       }}
-      className="group rounded-2xl border border-line bg-surface-2/40 p-4"
+      className="group rounded-2xl border border-line bg-surface-2/40 p-3 sm:p-4"
     >
       <summary className="flex min-h-11 cursor-pointer list-none flex-wrap items-center justify-between gap-2 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
         <span className="min-w-0">
           <span className="block text-[14px] font-semibold text-ink">{step.title}</span>
-          <span className="block text-[12px] text-muted">{step.summary}</span>
+          <span className="block text-[12px] text-muted">{focused ? `${step.items.length} required action${step.items.length === 1 ? "" : "s"}` : step.summary}</span>
         </span>
         <span className="flex items-center gap-2">
           <Badge tone={STEP_TONE[step.state]}>{STEP_LABEL[step.state]}</Badge>
@@ -319,7 +359,7 @@ function StageStepper({ label, stages }: { label: string; stages: LaunchStage[] 
   );
 }
 
-function ItemRow({ item, audience, busy, running, onRun }: { item: LaunchItem; audience: Audience; busy: boolean; running: LaunchIntent | null; onRun: RunIntent }) {
+function ItemRow({ item, audience, busy, running, onRun }: { item: DisplayItem; audience: Audience; busy: boolean; running: LaunchIntent | null; onRun: RunIntent }) {
   const action = item.action;
   // A line that is not required and is waiting on a choice is information, not work: it never reads as "Action required" and never counts as such.
   const optionalOpen = !item.required && item.state === "action_required";
@@ -340,7 +380,9 @@ function ItemRow({ item, audience, busy, running, onRun }: { item: LaunchItem; a
             {item.guidance.map((line) => <li key={line}>{line}</li>)}
           </ul>
         )}
-        {item.state !== "done" && item.state !== "not_applicable" && !(item.state === "in_progress" && item.owner === "you") && <p className="mt-0.5 text-[12px] text-muted">Next move: {OWNER_LABEL[item.owner]}</p>}
+        {item.state !== "done" && item.state !== "not_applicable" && !(item.state === "in_progress" && item.owner === "you") && (
+          <p className="mt-0.5 text-[12px] text-muted">{item.restricted && item.owner === "you" ? "Ask a workspace owner or manager to handle this step." : `Next move: ${OWNER_LABEL[item.owner]}`}</p>
+        )}
       </div>
       {action && (
         <div className="col-start-2 flex min-w-0 flex-wrap gap-2 empty:hidden sm:col-start-auto">
@@ -356,7 +398,7 @@ function ItemRow({ item, audience, busy, running, onRun }: { item: LaunchItem; a
  * The customer-facing switches and the screen where each one is flipped. They are links and nothing else: no button here turns anything on, and every one that is off says it stays off
  * until the person turns it on. Staff see the same list read-only.
  */
-function ControlsCard({ controls, ready, audience }: { controls: LaunchControl[]; ready: boolean; audience: Audience }) {
+function ControlsCard({ controls, ready, audience, permissions }: { controls: LaunchControl[]; ready: boolean; audience: Audience; permissions?: LaunchPermissions }) {
   return (
     <section aria-labelledby="launch-controls-title" data-ready={ready} className="mt-5 rounded-2xl border border-line bg-surface-2/40 p-4">
       <h3 id="launch-controls-title" className="text-[14px] font-semibold text-ink">Customer-facing switches</h3>
@@ -373,7 +415,7 @@ function ControlsCard({ controls, ready, audience }: { controls: LaunchControl[]
               </div>
               <p className="mt-0.5 text-[13px] leading-relaxed text-muted">{c.detail}</p>
             </div>
-            {audience === "client" && <ActionLink href={c.href} label="Open" name={`Open ${c.label}`} />}
+            {audience === "client" && (!permissions || canOpenLaunchLink(c.href, permissions)) && <ActionLink href={c.href} label="Open" name={`Open ${c.label}`} />}
           </li>
         ))}
       </ul>

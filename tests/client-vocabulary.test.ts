@@ -162,7 +162,13 @@ describe("client vocabulary ratchet", () => {
   });
 
   it("renders Overview, Performance Reporting and the sidebar for one partner with disabled legacy rows", () => {
-    const overview = React.createElement(PartnerOverviewCard, { state: { status: "configured", currentVersion: 3 }, hasEnabledLegacyProfile: false, canConfigure: true });
+    const overview = React.createElement(PartnerOverviewCard, {
+      state: {
+        status: "configured", currentVersion: 3, conversationId: "conversation",
+        runtimeAgentInstanceId: "partner", runtimeEnabled: true, runtimeHealthOk: true, runtimeStatus: "online",
+      },
+      hasEnabledLegacyProfile: false, canConfigure: true, connectionVerified: true,
+    });
     const analytics = React.createElement(AnalyticsView, {
       data: analyticsData,
       leadsByDay: [],

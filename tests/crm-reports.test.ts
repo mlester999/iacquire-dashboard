@@ -46,6 +46,7 @@ import { archiveReportAction, pinReportAction, saveReportAction, updateReportAct
 import { GET as exportRoute } from "@/app/api/crm/reports/export/route";
 import { getDashboard, nativeCrmOwners, sourceAvailability } from "@/server/queries/dashboard";
 import { getAnalytics } from "@/server/queries/analytics";
+import { getAppointments, getSalesPipeline } from "@/server/queries/business";
 import { crmDeliveryHealth, getSystemHealth } from "@/server/admin/health";
 import {
   REPORT_SECTIONS, addDays, customRangeIssue, ignoredFilters, parseReportParams, reportSearch, resolveDates, todayIn, visibleSections, type ReportFilters,
@@ -802,7 +803,7 @@ describe("agency CRM operations", () => {
 // ---------------------------------------------------------------------------
 
 describe("native-aware dashboard and analytics", () => {
-  it("counts native deals and appointments for an iAcquire CRM workspace, and leaves GoHighLevel workspaces exactly as before", async () => {
+  it("keeps deals and appointments tied to the active provider after a switch or a partial handback", async () => {
     const c = await crmOrg();
     const ctx = ctxFor(c.people.owner, c.org, "owner");
     const won = await createOpportunity(c.actor("owner"), { name: "Won this week", value: 100, currency: "EUR" });
@@ -831,7 +832,22 @@ describe("native-aware dashboard and analytics", () => {
     expect(analytics.sales?.stages.reduce((n, s) => n + s.n, 0)).toBe(1);
     expect(analytics.appointments).toMatchObject({ booked: 0 });
 
-    // The same workspace on GoHighLevel: nothing counts until the connection is verified, then every synced row counts as it always did.
+    // Native records remain in the database after switching back to GHL. The earlier
+    // booking must not become the next GHL meeting, or inflate the GHL reports.
+    const calendar = await createCalendar(c.actor("owner"), { name: "Previous bookings", public: false, members: [{ userId: c.people.owner.id }] });
+    const type = await createAppointmentType(c.actor("owner"), calendar.id, { name: "Native meeting", durationMinutes: 60 });
+    await withSystem((db) => db.query(
+      `insert into appointment_refs (org_id, provider, calendar_ref, appointment_type_id, title, status, start_at, end_at, booked_via, assigned_user_id)
+       values ($1, 'native', $2, $3, 'Earlier booking', 'confirmed', now() + interval '1 hour', now() + interval '2 hours', 'staff', $4),
+              ($1, 'native', $2, $3, 'Previous visit', 'showed', now() - interval '2 days', now() - interval '47 hours', 'staff', $4)`,
+      [c.org.id, calendar.id, type.id, c.people.owner.id],
+    ));
+    const earlier = await getDashboard(ctx);
+    expect(earlier.kpis.appointmentsBooked.value).toBe(1);
+    expect(earlier.kpis.upcomingMeetings.value).toBe(1);
+    expect((await getAppointments(ctx)).appointments.map((a) => a.title)).toEqual(["Previous visit", "Earlier booking"]);
+
+    // Nothing counts until GoHighLevel is connected. Then only its copies are active.
     await withSystem((db) => db.query("update crm_workspaces set mode = 'ghl' where org_id = $1", [c.org.id]));
     const ghl = await getDashboard(ctx);
     expect(ghl.sources).toMatchObject({ crm: false, calendar: false, native: { opportunities: false, appointments: false } });
@@ -839,10 +855,19 @@ describe("native-aware dashboard and analytics", () => {
     expect(ghl.setup.find((s) => s.key === "crm")).toMatchObject({ label: "CRM connected by iAcquire", done: false });
     await withSystem((db) => db.query("insert into integration_status (org_id, provider, status) values ($1, 'ghl', 'connected'), ($1, 'ghl_calendar', 'connected')", [c.org.id]));
     const connected = await getDashboard(ctx);
-    expect(connected.kpis.activeOpportunities).toEqual({ value: 2, available: true });
+    expect(connected.kpis.activeOpportunities).toEqual({ value: 1, available: true });
+    expect(connected.kpis.wonDeals.value).toBe(1);
+    expect(connected.kpis.appointmentsBooked.value).toBe(0);
     expect(connected.kpis.upcomingMeetings).toEqual({ value: 1, available: true });
+    const connectedCalendar = await getAppointments(ctx);
+    expect(connectedCalendar.appointments.map((a) => a.title)).toEqual(["GHL"]);
+    expect(connected.nextMeetingAt).toBe(new Date(connectedCalendar.appointments[0].start_at).toISOString());
+    expect((await getSalesPipeline(ctx)).opportunities.filter((deal) => deal.status === "open")).toHaveLength(connected.kpis.activeOpportunities.value!);
     const ghlAnalytics = await getAnalytics(ctx, range);
     expect(ghlAnalytics.sales).not.toHaveProperty("wonValues");
+    expect(ghlAnalytics.sales?.stages.reduce((n, s) => n + s.n, 0)).toBe(1);
+    expect(ghlAnalytics.sales?.won).toBe(1);
+    expect(ghlAnalytics.appointments?.booked).toBe(0);
     expect((await withUser(c.people.owner.id, (db) => sourceAvailability(db, c.org.id, false))).crm).toBe(true);
 
     // Hybrid: each capability follows its own owner.
@@ -854,6 +879,8 @@ describe("native-aware dashboard and analytics", () => {
     const hybrid = await getDashboard(ctx);
     expect(hybrid.kpis.activeOpportunities).toEqual({ value: 1, available: true });
     expect(hybrid.kpis.upcomingMeetings).toEqual({ value: 1, available: true });
+    expect(hybrid.nextMeetingAt).toBe(connected.nextMeetingAt);
+    expect(hybrid.kpis.appointmentsBooked.value).toBe(0);
   });
 
   it("treats a person who can't see the workspace's CRM settings, or a workspace with none, as not native", async () => {

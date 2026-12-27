@@ -34,21 +34,22 @@ export function BrainFactEditor({
   baseVersion: number;
 }) {
   const router = useRouter();
-  const [editing, setEditing] = React.useState(false);
+  const [editingVersion, setEditingVersion] = React.useState<number | null>(null);
   const [value, setValue] = React.useState(() => editableValue(fact));
   const [error, setError] = React.useState<string | null>(null);
   const [saving, setSaving] = React.useState(false);
 
   async function save() {
+    if (saving || editingVersion !== baseVersion) return;
     setSaving(true);
     setError(null);
     try {
-      const result = await saveGrowthPartnerBusinessBrainFactAction({ baseVersion, section, key: factKey, valueText: value });
+      const result = await saveGrowthPartnerBusinessBrainFactAction({ baseVersion: editingVersion, section, key: factKey, valueText: value });
       if (!result.ok) {
         setError(result.error);
         return;
       }
-      setEditing(false);
+      setEditingVersion(null);
       router.refresh();
     } catch {
       setError("This detail could not be saved. Try again.");
@@ -57,9 +58,9 @@ export function BrainFactEditor({
     }
   }
 
-  if (!editing) {
+  if (editingVersion === null) {
     return (
-      <Button type="button" variant="ghost" size="sm" className="mt-2 !h-9 px-2 text-[13px]" onClick={() => { setValue(editableValue(fact)); setEditing(true); }}>
+      <Button type="button" variant="ghost" size="sm" className="mt-2 px-2 text-[13px]" onClick={() => { setValue(editableValue(fact)); setEditingVersion(baseVersion); }}>
         Edit detail
       </Button>
     );
@@ -71,6 +72,7 @@ export function BrainFactEditor({
       <Textarea
         id={`brain-${section}-${factKey}`}
         value={value}
+        disabled={saving}
         onChange={(event) => setValue(event.target.value)}
         maxLength={16_000}
         rows={Array.isArray(fact.value) || (typeof fact.value === "object" && fact.value !== null) ? 5 : 3}
@@ -78,9 +80,10 @@ export function BrainFactEditor({
       />
       <p id={`brain-${section}-${factKey}-hint`} className="text-[12px] text-muted">{hintFor(fact)} Saving creates a new draft version for review.</p>
       {error && <p role="alert" className="text-[13px] text-danger-ink">{error}</p>}
+      {editingVersion !== baseVersion && <p role="alert" className="text-[13px] text-warning-ink">A newer version is available. Copy your draft if needed, then cancel and review the latest details.</p>}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" loading={saving} onClick={() => void save()}>Save as draft</Button>
-        <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => { setEditing(false); setError(null); }}>Cancel</Button>
+        <Button type="button" size="sm" loading={saving} disabled={editingVersion !== baseVersion} onClick={() => void save()}>Save as draft</Button>
+        <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => { setEditingVersion(null); setError(null); }}>Cancel</Button>
       </div>
     </div>
   );

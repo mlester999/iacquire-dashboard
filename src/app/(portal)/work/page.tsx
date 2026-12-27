@@ -1,5 +1,6 @@
 import { requireWorkforceContext } from "@/server/workforce/workspace-access";
 import { listAgents } from "@/server/workforce/service";
+import { boardAbilities } from "@/server/workforce/board-abilities";
 import { listWorkBoardJobs, workBoardSummary, type WorkBoardFilter } from "@/server/workforce/work-board";
 import { listSchedules, schedulesOperatorEnabled } from "@/server/workforce/schedules";
 import { listTriggers, triggersOperatorEnabled } from "@/server/workforce/triggers";
@@ -21,7 +22,7 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
   const canUse = ctx.can("agents.use");
   const canManage = ctx.can("agents.configure");
   const canViewReports = ctx.can("activity.view");
-  const [jobs, summary, legacyAgents, partner, schedules, triggers, reports, monitoring] = await Promise.all([
+  const [jobs, summary, legacyAgents, partner, schedules, triggers, reports, monitoring, abilities] = await Promise.all([
     listWorkBoardJobs(ctx, filter),
     workBoardSummary(ctx),
     listAgents(ctx.user.id, ctx.org.orgId).catch(() => null),
@@ -32,6 +33,7 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
     // Schedule and trigger rows require agents.configure under RLS. A restricted read would
     // otherwise return zero rows and incorrectly claim the workspace has no monitoring.
     canViewReports && canManage ? getProactiveMonitoringStatus(ctx).catch(() => null) : undefined,
+    canUse ? boardAbilities(ctx).catch(() => null) : null,
   ]);
   const agents = [
     ...(legacyAgents ?? []),
@@ -58,12 +60,20 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
       if (partner === undefined) return "AI Growth Partner status could not be loaded.";
       if (partner?.status === "paused") return "AI Growth Partner is paused.";
       if (partner?.status === "migration_required") return "AI Growth Partner needs migration before it can run.";
+      if (partner?.runtimeCheck === "sync_pending") return "Wait for the latest Partner settings to sync before starting work.";
+      // Reviews use saved workspace records. Only live research needs a provider connection.
+      if (capability === "lead_research" && partner?.runtimeCheck === "unverified" && partner.runtimeEnabled && partner.runtimeStatus && canChat(partner.runtimeStatus)) {
+        return "Check your AI Growth Partner connection before starting work.";
+      }
     } else if (legacyAgents === null) return "Profile status could not be loaded.";
     const agent = agents.find((row) => row.role_key === role);
     if (!agent) return `${name} isn't set up in this workspace.`;
     if (!agent.enabled || ("mode" in agent && agent.mode === "paused")) return `${name} is paused.`;
     if (agent.config_version === null) return `${name} needs an applied configuration first.`;
     if (!canChat(agent.status)) return `${name} is not available yet (${agent.status.replaceAll("_", " ")}).`;
+    const allowed = abilities?.get(role);
+    if (!allowed) return "Allowed actions could not be checked. Refresh the Work Board before starting work.";
+    if (!allowed.has(definition.key)) return "A required action is switched off. Ask an owner to review Allowed actions for this profile.";
     return null;
   }
 
@@ -97,6 +107,9 @@ export default async function WorkPage({ searchParams }: { searchParams: Promise
 
   return (
     <WorkBoard
+      key={`${ctx.org.orgId}:${ctx.user.id}:${typeof schedule === "string" && UUID.test(schedule) ? schedule : "board"}`}
+      scope={{ workspaceId: ctx.org.orgId, viewerId: ctx.user.id }}
+      canUsePartner={canUse && ctx.org.kind === "client"}
       jobs={jobs}
       employeeNames={employeeNames}
       summary={summary}

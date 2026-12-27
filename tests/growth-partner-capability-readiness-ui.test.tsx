@@ -178,7 +178,7 @@ describe("Growth Partner capability readiness UI", () => {
     expect(within(section).getByText(/check the connection status to see when the AI Growth Partner has received this version/i)).toBeTruthy();
     expect(screen.getByText("Sync pending")).toBeTruthy();
     expect(screen.getByText("Online")).toBeTruthy();
-    expect(screen.getByText("The runtime passed its latest health check.")).toBeTruthy();
+    expect(screen.getByText("Your Partner passed its latest connection check.")).toBeTruthy();
 
     view.rerender(<GrowthPartnerControlCenter {...props} state={{
       ...state,

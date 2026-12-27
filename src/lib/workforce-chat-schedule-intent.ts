@@ -2,6 +2,7 @@ import type { WorkforceRoleKey } from "@/lib/agents";
 import { CAPABILITY_KEYS, capabilityDefinition, type CapabilityKey } from "@/lib/workforce-capabilities";
 import type { Weekday } from "@/lib/messaging";
 import { parseResearchAssignment } from "@/lib/research-intent";
+import { hasReputationTopic } from "@/lib/workforce-chat-assignment";
 import type { WorkforceScheduleRule } from "@/lib/workforce-schedule-recurrence";
 
 export type WorkforceScheduleCadence = "hourly" | "daily" | "weekly";
@@ -159,7 +160,7 @@ function capabilityFor(role: WorkforceRoleKey, task: string): { capability: Capa
     if (/\b(?:crm|records?|duplicates?|data quality|contacts?|companies)\b/i.test(task)) return { capability: "crm_quality_review", payload: {} };
     if (/\b(?:social|social media|posts?|engagement|tracked leads?)\b/i.test(task)) return { capability: "social_performance_review", payload: {} };
     if (/\b(?:receivables|invoices?|payments?|refunds?|overdue)\b/i.test(task)) return { capability: "receivables_review", payload: {} };
-    if (/\b(?:reputation|reviews?|ratings?)\b/i.test(task)) return { capability: "reputation_review", payload: {} };
+    if (hasReputationTopic(task)) return { capability: "reputation_review", payload: {} };
     if (/\b(?:performance|metrics?|kpis?|results?|trends?|report)\b/i.test(task)) return { capability: "performance_snapshot", payload: /\b(?:this month|month to date|monthly)\b/i.test(task) ? { period: "current_month" } : {} };
     return null;
   }

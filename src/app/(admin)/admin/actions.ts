@@ -24,6 +24,7 @@ import {
 } from "@/server/admin/tenants";
 import { connectHermesProfile, decideHeldVersion, runHealthCheck } from "@/server/workforce/service";
 import { decideHeldDocument, decideHeldKnowledge } from "@/server/knowledge/service";
+import { clientContentAccess, CONTENT_WITHHELD_NOTICE } from "@/server/admin/client-content-policy";
 import { decideHeldEmployeeNote } from "@/server/workforce/knowledge";
 import {
   connectAgencyHermesProfile,
@@ -265,10 +266,17 @@ export async function decideHeldVersionAction(orgId: string, versionId: string, 
 
 // The three held-content decisions share one shape: the agency permission for THIS client is checked first, then the decision, its audit row and the client's
 // notification run in one transaction (see decideHeldKnowledge, decideHeldEmployeeNote and decideHeldDocument).
-export async function decideHeldKnowledgeAction(orgId: string, section: string, approve: boolean) {
+export async function decideHeldKnowledgeAction(orgId: string, section: string, approve: boolean, expectedReview: string) {
   try {
     const user = await requireAgencyOrgPermissionOrThrow(orgId, "agency.workforce.manage");
-    await withSystem((db) => decideHeldKnowledge(db, { orgId, section, approve, agencyUserId: user.id }));
+    if (typeof approve !== "boolean") throw new AppError("invalid_input", "Choose Approve or Reject.");
+    await withSystem(async (db) => {
+      // A previously visible proposal can outlive the reviewer's access to the client content.
+      const { rows } = await db.query<{ allowed: boolean }>("select app.user_has_agency_permission($1, 'agency.workforce.view') as allowed", [user.id]);
+      if (!rows[0]?.allowed) throw new AppError("forbidden", "You no longer have access to these reviews.");
+      if (!(await clientContentAccess(db, user.id, orgId)).permitted) throw new AppError("forbidden", CONTENT_WITHHELD_NOTICE);
+      await decideHeldKnowledge(db, { orgId, section, approve, agencyUserId: user.id, expectedReview });
+    });
     revalidatePath(`/admin/clients/${orgId}`);
     revalidatePath("/knowledge");
     return { ok: true as const };

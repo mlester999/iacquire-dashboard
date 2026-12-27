@@ -19,15 +19,30 @@ function serializeCursor(cursor: { createdAt: Date | string; id: string } | null
   };
 }
 
-function requireClientWorkspace(kind: string) {
-  if (kind !== "client") throw new AppError("forbidden", "The AI Growth Partner is available in client workspaces.");
+const scopeSchema = z.object({
+  workspaceId: z.string().uuid(),
+  viewerId: z.string().uuid(),
+  conversationId: z.string().uuid(),
+}).strict();
+
+export type ConversationReadScope = z.infer<typeof scopeSchema>;
+
+// The active account or workspace can change in another tab. The displayed
+// identity is a consistency check only, never a source of authorization.
+async function requireDisplayedWorkspace(scope: ConversationReadScope) {
+  const ctx = await requireOrgContext();
+  if (ctx.org.kind !== "client") throw new AppError("forbidden", "The AI Growth Partner is available in client workspaces.");
+  const expected = scopeSchema.safeParse(scope);
+  if (!expected.success || ctx.org.orgId !== expected.data.workspaceId || ctx.user.id !== expected.data.viewerId) {
+    throw new AppError("conflict", "The workspace or account changed. Reload this page before continuing.");
+  }
+  return ctx;
 }
 
-export async function refreshGrowthPartnerConversationAction() {
+export async function refreshGrowthPartnerConversationAction(scope: ConversationReadScope) {
   try {
-    const ctx = await requireOrgContext();
-    requireClientWorkspace(ctx.org.kind);
-    const data = await getGrowthPartnerConversationPage(ctx);
+    const ctx = await requireDisplayedWorkspace(scope);
+    const data = await getGrowthPartnerConversationPage(ctx, undefined, scope.conversationId);
     if (!data) throw new AppError("not_found", "The permanent AI Growth Partner conversation is not connected.");
     return {
       ok: true as const,
@@ -47,10 +62,9 @@ export async function refreshGrowthPartnerConversationAction() {
   }
 }
 
-export async function loadOlderGrowthPartnerMessagesAction(before: string | { createdAt: string; id: string }) {
+export async function loadOlderGrowthPartnerMessagesAction(before: string | { createdAt: string; id: string }, scope: ConversationReadScope) {
   try {
-    const ctx = await requireOrgContext();
-    requireClientWorkspace(ctx.org.kind);
+    const ctx = await requireDisplayedWorkspace(scope);
     const parsedBefore = beforeSchema.safeParse(before);
     if (!parsedBefore.success) {
       throw new AppError("invalid_input", "That message page is invalid.");
@@ -58,7 +72,7 @@ export async function loadOlderGrowthPartnerMessagesAction(before: string | { cr
     const cursor = typeof parsedBefore.data === "string"
       ? new Date(parsedBefore.data)
       : { createdAt: parsedBefore.data.createdAt, id: parsedBefore.data.id };
-    const data = await getGrowthPartnerConversationPage(ctx, cursor);
+    const data = await getGrowthPartnerConversationPage(ctx, cursor, scope.conversationId);
     if (!data) throw new AppError("not_found", "The permanent AI Growth Partner conversation is not connected.");
     return {
       ok: true as const,
@@ -73,12 +87,11 @@ export async function loadOlderGrowthPartnerMessagesAction(before: string | { cr
   }
 }
 
-export async function searchGrowthPartnerConversationAction(query: string) {
+export async function searchGrowthPartnerConversationAction(query: string, scope: ConversationReadScope) {
   try {
-    const ctx = await requireOrgContext();
-    requireClientWorkspace(ctx.org.kind);
+    const ctx = await requireDisplayedWorkspace(scope);
     if (typeof query !== "string") throw new AppError("invalid_input", "Enter text to search the conversation.");
-    const rows = await searchGrowthPartnerConversation(ctx, query);
+    const rows = await searchGrowthPartnerConversation(ctx, query, scope.conversationId);
     return {
       ok: true as const,
       data: rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString() })),

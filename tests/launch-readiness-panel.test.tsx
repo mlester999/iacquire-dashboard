@@ -197,7 +197,62 @@ describe("accessibility", () => {
   });
 });
 
+describe("focused client actions", () => {
+  it("filters mandatory client blockers without changing the overall counts or hiding optional checks permanently", () => {
+    const readiness = panelOf([
+      line({ key: "profile.timezone", label: "Time zone", action: { label: "Set time zone", href: "/onboarding" } }),
+      line({ key: "test.retry", label: "Check failed", state: "failed", action: { label: "Check again", intent: "run_checks" } }),
+      line({ key: "test.working", label: "Working in background", state: "in_progress" }),
+      line({ key: "test.staff", label: "Team review", owner: "iacquire" }),
+      line({ key: "test.optional", label: "Optional choice", required: false }),
+    ]);
+    render(<LaunchReadinessPanel readiness={readiness} permissions={["workspace.manage_profile", "agents.use"]} />);
+    const toggle = screen.getByRole("button", { name: "Your actions 2" });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("link", { name: "Set time zone: Time zone" }).getAttribute("href")).toBe("/onboarding?question=a.timezone&return=/setup");
+    expect(screen.getByRole("button", { name: "Check again: Check failed" })).toBeTruthy();
+    expect(screen.queryByText("Working in background")).toBeNull();
+    expect(screen.queryByText("Team review")).toBeNull();
+    expect(screen.queryByText("Optional choice")).toBeNull();
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
+    fireEvent.click(screen.getByRole("button", { name: "All checks" }));
+    expect(screen.getByText("Optional choice")).toBeTruthy();
+    expect(screen.getByText("Team review")).toBeTruthy();
+    expect(actions.runLaunchIntentAction).not.toHaveBeenCalled();
+  });
+
+  it("keeps the checklist visible without offering unavailable destinations, host choices or actions", () => {
+    const readiness = panelOf([
+      line({ key: "profile.timezone", label: "Time zone", action: { label: "Set time zone", href: "/onboarding" } }),
+      line({ key: "knowledge.approved", label: "Business knowledge", action: { label: "Add knowledge", href: "/knowledge" } }),
+      line({ key: "calendar.host", label: "Host", hostChoices: [{ id: "host-id", name: "Taylor" }], action: { label: "Change host", intent: "assign_host" } }),
+      line({ key: "test.verify", label: "Final checks", action: { label: "Run final checks", intent: "run_checks" } }),
+    ]);
+    render(<LaunchReadinessPanel readiness={readiness} permissions={["knowledge.view"]} />);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Your actions|Change host|Run final checks/ })).toBeNull();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.getByText("Business knowledge")).toBeTruthy();
+    expect(screen.getAllByText("Ask a workspace owner or manager to handle this step.")).toHaveLength(4);
+  });
+});
+
 describe("running a step", () => {
+  it("refreshes evidence without replaying an action when the connection drops", async () => {
+    const readiness = panelOf([line({ label: "Final checks", action: { label: "Run final checks", intent: "run_checks" } })]);
+    actions.runLaunchIntentAction.mockRejectedValueOnce(new Error("sensitive implementation detail"));
+    actions.getLaunchReadinessAction.mockResolvedValueOnce(answer(readiness));
+    render(<LaunchReadinessPanel readiness={readiness} />);
+    const button = screen.getByRole("button", { name: "Run final checks: Final checks" });
+    fireEvent.click(button);
+    await screen.findByText(/couldn’t confirm the result/);
+    expect(screen.queryByText(/sensitive implementation detail/)).toBeNull();
+    await waitFor(() => expect(button.hasAttribute("aria-disabled")).toBe(false));
+    expect(actions.runLaunchIntentAction).toHaveBeenCalledOnce();
+    expect(actions.getLaunchReadinessAction).toHaveBeenCalledOnce();
+  });
+
   it("runs the step the button names, shows the result in the live region, and asks for the state again", async () => {
     const f = facts({ verification: AGENT_ROLE_KEYS.map((role) => ({ role, state: "none" as const })) });
     const readiness = deriveLaunchReadiness(f);

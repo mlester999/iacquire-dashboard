@@ -1,5 +1,6 @@
 
 import Link from "next/link";
+import { partnerLaunchStatus } from "./partner-launch";
 import { ArrowRight } from "lucide-react";
 import type { LaunchReadiness } from "@/lib/launch-readiness";
 import type { Permission } from "@/lib/permissions";
@@ -12,9 +13,7 @@ export function GrowthPartnerNextSteps({ partner, readiness, can, scheduledWorkE
   scheduledWorkEnabled: boolean;
   paymentCleared?: boolean;
 }) {
-  const runtimeVerified = readiness?.steps.some((step) =>
-    step.items.some((item) => item.key === "growth_partner.runtime" && item.state === "done"));
-  const ready = partner.status === "configured" && Boolean(partner.conversationId) && runtimeVerified && paymentCleared !== false;
+  const { ready } = partnerLaunchStatus(partner, readiness, paymentCleared);
   const calendarReady = readiness?.steps.some((step) => step.key === "calendar" && step.state === "done");
   const prompt = ready
     ? calendarReady && can("appointments.view")
@@ -78,7 +77,7 @@ export function GrowthPartnerNextSteps({ partner, readiness, can, scheduledWorkE
               <p className="mt-1 text-[13px] leading-relaxed text-muted">{detail}</p>
               {question && <p className="mt-2 text-[14px] font-medium text-ink">{question}</p>}
             </div>
-            <Link href={href} className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold text-primary-ink hover:bg-primary-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+            <Link href={href} prefetch={false} className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold text-primary-ink hover:bg-primary-soft focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
               {label}<ArrowRight className="size-3.5 shrink-0" aria-hidden />
             </Link>
           </li>

@@ -15,6 +15,12 @@ export type ChatStreamEvent =
 
 type Listener = (event: ChatStreamEvent) => void;
 
+// A single account can switch workspaces while a response is still streaming.
+interface ChannelOwner {
+  user: { id: string };
+  org: { orgId: string };
+}
+
 interface Channel {
   ready: Extract<ChatStreamEvent, { type: "ready" }> | null;
   content: string;
@@ -23,6 +29,7 @@ interface Channel {
   listeners: Set<Listener>;
   abort: AbortController | null;
   ownerUserId: string;
+  orgId: string;
   finishedAt: number | null;
 }
 
@@ -32,17 +39,27 @@ const RETAIN_MS = 10 * 60 * 1000;
 
 function sweep() {
   const now = Date.now();
-  for (const [id, ch] of channels) if (ch.finishedAt && now - ch.finishedAt > RETAIN_MS) channels.delete(id);
+  for (const [id, ch] of channels) if (ch.finishedAt !== null && now - ch.finishedAt >= RETAIN_MS) channels.delete(id);
 }
 
-export function openChannel(runId: string, ownerUserId: string, abort: AbortController) {
+function ownedChannel(runId: string, owner: ChannelOwner) {
+  const ch = channels.get(runId);
+  if (!ch || ch.ownerUserId !== owner.user.id || ch.orgId !== owner.org.orgId) return null;
+  if (ch.finishedAt !== null && Date.now() - ch.finishedAt >= RETAIN_MS) {
+    channels.delete(runId);
+    return null;
+  }
+  return ch;
+}
+
+export function openChannel(runId: string, owner: ChannelOwner, abort: AbortController) {
   sweep();
-  channels.set(runId, { ready: null, content: "", activity: null, terminal: null, listeners: new Set(), abort, ownerUserId, finishedAt: null });
+  channels.set(runId, { ready: null, content: "", activity: null, terminal: null, listeners: new Set(), abort, ownerUserId: owner.user.id, orgId: owner.org.orgId, finishedAt: null });
 }
 
 export function publish(runId: string, event: ChatStreamEvent) {
   const ch = channels.get(runId);
-  if (!ch) return;
+  if (!ch || ch.terminal) return;
   if (event.type === "ready") ch.ready = event;
   if (event.type === "delta") ch.content += event.text;
   if (event.type === "activity") ch.activity = event.label;
@@ -59,12 +76,17 @@ export function publish(runId: string, event: ChatStreamEvent) {
       /* listener errors never break the run */
     }
   }
+  if (ch.terminal) ch.listeners.clear();
 }
 
-/** Subscribes to a run, replaying the current state first. Only the run's owner may attach. */
-export function subscribe(runId: string, userId: string, listener: Listener): (() => void) | null {
-  const ch = channels.get(runId);
-  if (!ch || ch.ownerUserId !== userId) return null;
+/** Subscribes to a run, replaying the current state first. Only its owner in the same workspace may attach. */
+export function subscribe(runId: string, owner: ChannelOwner, listener: Listener): (() => void) | null {
+  const ch = ownedChannel(runId, owner);
+  if (!ch) return null;
+  return attach(ch, listener);
+}
+
+function attach(ch: Channel, listener: Listener) {
   if (ch.ready) listener(ch.ready);
   if (ch.content) listener({ type: "snapshot", content: ch.content });
   if (ch.activity && !ch.terminal) listener({ type: "activity", label: ch.activity });
@@ -76,11 +98,21 @@ export function subscribe(runId: string, userId: string, listener: Listener): ((
   return () => ch.listeners.delete(listener);
 }
 
-export function abortChannel(runId: string): boolean {
-  const ch = channels.get(runId);
+export function abortChannel(runId: string, owner: ChannelOwner): boolean {
+  const ch = ownedChannel(runId, owner);
   if (!ch?.abort) return false;
   ch.abort.abort(new Error("stopped_by_user"));
   return true;
+}
+
+/** Drop retained replies immediately when the owner removes their private conversation. */
+export function forgetConversationChannels(conversationId: string, owner: ChannelOwner) {
+  for (const [runId, ch] of channels) {
+    if (ch.ready?.conversationId !== conversationId || ch.ownerUserId !== owner.user.id || ch.orgId !== owner.org.orgId) continue;
+    ch.abort?.abort(new Error("stopped_by_user"));
+    publish(runId, { type: "cancelled", content: "" });
+    channels.delete(runId);
+  }
 }
 
 export function isChannelActive(runId: string) {
@@ -89,7 +121,9 @@ export function isChannelActive(runId: string) {
 }
 
 /** Server-sent events encoding for the browser. */
-export function sseStream(runId: string, userId: string): ReadableStream<Uint8Array> | null {
+export function sseStream(runId: string, owner: ChannelOwner): ReadableStream<Uint8Array> | null {
+  const ch = ownedChannel(runId, owner);
+  if (!ch) return null;
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | null = null;
   let keepAlive: ReturnType<typeof setInterval> | null = null;
@@ -112,13 +146,9 @@ export function sseStream(runId: string, userId: string): ReadableStream<Uint8Ar
           });
         }
       };
-      unsubscribe = subscribe(runId, userId, send);
-      if (!unsubscribe) {
-        controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ type: "error", code: "not_found", message: "This response is no longer streaming. Refresh to see the saved result.", retryable: false })}\n\n`));
-        controller.close();
-        closed = true;
-        return;
-      }
+      unsubscribe = attach(ch, send);
+      // A replay can finish synchronously, before there is a keepalive timer to clear.
+      if (closed) return;
       keepAlive = setInterval(() => {
         if (!closed) controller.enqueue(encoder.encode(": keepalive\n\n"));
       }, 15000);

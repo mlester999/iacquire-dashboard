@@ -7,12 +7,13 @@ import { Panel } from "@/components/overview/panel";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/primitives";
 import { LEAD_LIST_HEADERS, LEAD_LIST_MAX_ROWS } from "@/lib/lead-list-upload";
+import type { WorkViewScope } from "@/lib/work-view-scope";
 
 const initialState: LeadListUploadActionState = { status: "idle" };
 const template = `data:text/csv;charset=utf-8,${encodeURIComponent(`${LEAD_LIST_HEADERS.join(",")}\r\n`)}`;
 
-export function LeadListUploadForm({ openReview }: { openReview: () => void }) {
-  const [state, formAction, pending] = useActionState(uploadLeadListAction, initialState);
+export function LeadListUploadForm({ scope, openReview }: { scope: WorkViewScope; openReview: () => void }) {
+  const [state, formAction, pending] = useActionState(uploadLeadListAction.bind(null, scope), initialState);
   return (
     <Panel icon={<Upload />} tone="primary" title="Upload a company list" description="Add companies your workspace is authorized to use. Every candidate starts in the review queue." bodyClassName="space-y-4">
       <form action={formAction} className="max-w-xl space-y-4" aria-busy={pending}>

@@ -216,7 +216,11 @@ export async function startMockHermes(profiles: Record<string, MockProfile>): Pr
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
       const input = String(body.input ?? "");
       const id = `run_${crypto.randomBytes(6).toString("hex")}`;
-      runs.set(id, { id, profile: profile!, script: (p.respond ?? defaultScript)(input), status: "running", stopped: false, approvalResolved: null, body, headers: req.headers });
+      const script = (p.respond ?? defaultScript)(input);
+      // The default script normally exercises a memory tool. Honor the advertised restricted scope
+      // unless the test supplied its own script to simulate a non-compliant gateway.
+      if (!p.respond && body.iacquire_tool_scope === "no_tools") script.steps = script.steps.filter((step) => !("tool" in step));
+      runs.set(id, { id, profile: profile!, script, status: "running", stopped: false, approvalResolved: null, body, headers: req.headers });
       return send(202, { run_id: id, status: "started" });
     }
     const runMatch = pathname.match(/^\/v1\/runs\/([^/]+)(\/events|\/stop|\/approval)?$/);

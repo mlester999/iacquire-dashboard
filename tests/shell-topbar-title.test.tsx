@@ -73,4 +73,19 @@ describe("the top bar breadcrumb", () => {
     expect(screen.queryByText("Ask iAcquire Operations Manager")).toBeNull();
     expect(screen.queryByText("Ask your AI team")).toBeNull();
   });
+
+  it("offers a single Partner destination only to members with access and outside the conversation", () => {
+    breadcrumbAt("/overview");
+    expect(screen.queryByRole("link", { name: "My AI Growth Partner" })).toBeNull();
+    cleanup();
+    const enabled: ShellData = { ...shell, permissions: ["agents.use"] };
+    const bar = () => <ShellProvider value={enabled}><TooltipProvider><Topbar onOpenMenu={() => {}} /></TooltipProvider></ShellProvider>;
+    const view = render(bar());
+    const links = screen.getAllByRole("link", { name: "My AI Growth Partner" });
+    expect(links).toHaveLength(2);
+    expect(links.every((link) => link.getAttribute("href") === "/growth-partner/conversation")).toBe(true);
+    path.current = "/growth-partner/conversation";
+    view.rerender(bar());
+    expect(screen.queryByRole("link", { name: "My AI Growth Partner" })).toBeNull();
+  });
 });

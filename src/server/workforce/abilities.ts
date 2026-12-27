@@ -28,6 +28,10 @@ export async function employeeAbilities(db: Queryable, orgId: string, agentId: s
   );
   const row = rows[0];
   if (!row) return null;
+  return enabledAbilities(row);
+}
+
+export function enabledAbilities(row: { default_tools: unknown; disabled: unknown }): ReadonlySet<string> {
   const names = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
   const off = new Set(names(row.disabled));
   return new Set(names(row.default_tools).filter((tool) => !off.has(tool)));

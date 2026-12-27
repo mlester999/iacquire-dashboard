@@ -5,7 +5,8 @@ import { withServiceRole, withSystem, withUser, type Queryable } from "@/server/
 import { AppError } from "@/server/errors";
 import { recordAudit } from "@/server/audit";
 import { readinessExtrasFor } from "@/server/workforce/readiness-facts";
-import { isRuntimeOnline, runtimeReadySql } from "@/lib/employee-runtime";
+import { isRuntimeOnline, partnerRuntimeReadySql } from "@/lib/employee-runtime";
+import { attachCredentialReadiness } from "@/server/workforce/credential-readiness";
 import { growthPartnerRuntimeSummary } from "@/lib/integrations/growth-partner-runtime-summary";
 import { jobGate } from "@/server/automation/job-gate";
 import { jobAbilityRefusal } from "@/server/workforce/abilities";
@@ -155,22 +156,6 @@ const AGENT_SELECT = `
   join agent_roles r on r.key = a.role_key
   left join agent_config_versions v on v.id = a.active_config_version_id`;
 
-async function attachCredentialReadiness<T extends { id: string }>(agents: T[]): Promise<Array<T & { credential_ready: boolean }>> {
-  if (!agents.length) return [];
-  const { rows } = await withServiceRole((db) => db.query<{ agent_id: string; credential_ready: boolean }>(
-    `select a.id as agent_id,
-            (cred.id is not null and cred.revoked_at is null and
-             (cred.credential_reference_id is null or (cred_ref.id is not null and cred_ref.revoked_at is null))) as credential_ready
-       from agent_instances a
-       left join integration_credentials cred on cred.id=a.credential_id and cred.org_id=a.org_id and cred.provider='hermes'
-       left join credential_references cred_ref on cred_ref.id=cred.credential_reference_id and cred_ref.org_id=a.org_id and cred_ref.provider='hermes'
-       where a.id=any($1::uuid[])`,
-    [agents.map((agent) => agent.id)],
-  ));
-  const stateById = new Map(rows.map((row) => [row.agent_id, row.credential_ready]));
-  return agents.map((agent) => ({ ...agent, credential_ready: stateById.get(agent.id) === true }));
-}
-
 async function attachReadinessExtras(agents: AgentInstanceRow[]): Promise<AgentInstanceRow[]> {
   if (!agents.length) return agents;
   const byOrg = new Map<string, AgentInstanceRow[]>();
@@ -223,7 +208,7 @@ async function partnerConnection(ctx: OrgContext) {
     id: string; enabled: boolean; status: AgentStatus; mode: string; partner_status: string | null; verified: boolean;
   }>(
     `select a.id, a.enabled, a.status, a.mode, p.status as partner_status,
-            (${runtimeReadySql("a")} and a.last_health_check_at is not null and a.hermes_profile is not null
+            (${partnerRuntimeReadySql("a")}
              and p.current_version is not null
              and exists (select 1 from chat_conversations c where c.org_id = p.org_id
                          and c.growth_partner_id = p.id and c.agent_instance_id = a.id and c.deleted_at is null)) as verified
@@ -1538,6 +1523,7 @@ export async function runHealthCheck(
   }
   let observation: HealthObservation | null = null;
   let announced = { alerted: false, recovered: false };
+  let partnerHeld = false;
   await withSystem(async (db) => {
     const { rows } = await db.query<{ status: AgentStatus }>("select status from agent_instances where id = $1", [agentId]);
     const previous = rows[0]?.status;
@@ -1574,6 +1560,17 @@ export async function runHealthCheck(
         [agentId],
       );
       if (roleKey === AI_GROWTH_PARTNER_ROLE_KEY) {
+        // A health pass describes the runtime. It must never release a workspace
+        // hold, including a hold applied while the network check was in flight.
+        const partner = await db.query<{ held: boolean }>(
+          `select p.status in ('paused', 'migration_required') or a.mode = 'paused' as held
+           from ai_growth_partners p join agent_instances a on a.id = p.runtime_agent_instance_id and a.org_id = p.org_id
+           where p.org_id = $1 and p.runtime_agent_instance_id = $2 for update of p`,
+          [orgId, agentId],
+        );
+        partnerHeld = partner.rows[0]?.held !== false;
+      }
+      if (roleKey === AI_GROWTH_PARTNER_ROLE_KEY && !partnerHeld) {
         await db.query(
           `insert into chat_conversations (org_id, agent_instance_id, user_id, title, hermes_session_id, growth_partner_id)
            select p.org_id, p.runtime_agent_instance_id, null, 'AI Growth Partner', $3, p.id
@@ -1598,7 +1595,7 @@ export async function runHealthCheck(
       [orgId, result.ok ? "connected" : conn ? "error" : "not_configured", result.detail],
     );
     if (result.ok || opts.countFailure !== false) observation = await recordHealthObservation(db, { agentId, ok: result.ok, source: opts.scheduled ? "scheduled" : "manual", now: opts.now });
-    if (!opts.scheduled && previous && previous !== result.status && (previous === "online" || result.status === "online")) {
+    if (!partnerHeld && !opts.scheduled && previous && previous !== result.status && (previous === "online" || result.status === "online")) {
       const name = workforceRoleShortName(roleKey);
       await notifyOrgRoles(db, orgId, ["owner", "admin"], {
         kind: result.ok ? "agent_status" : "integration_disconnected",
@@ -1608,7 +1605,7 @@ export async function runHealthCheck(
         link: roleKey === AI_GROWTH_PARTNER_ROLE_KEY ? "/growth-partner" : `/employees/${workforceRoleSlug(roleKey)}`,
       });
     }
-    if (observation) {
+    if (observation && !partnerHeld) {
       announced = await announceHealthObservation(db, { orgId, agentId, role: roleKey, observation, detail: result.detail });
     }
     // A scheduled pass that leaves the employee exactly as it was is not worth an audit row.
@@ -1636,7 +1633,7 @@ export async function runHealthCheck(
   });
   // An employee that just passed is the moment it may become ready for authorized work, so its final read-only check starts by itself (never failing the health check, and also from
   // the scheduled probe, which skips the setup sync below).
-  if (result.ok) {
+  if (result.ok && !partnerHeld) {
     try {
       const { sweepLaunchVerificationAfter } = await import("@/server/setup/launch-sweep");
       await sweepLaunchVerificationAfter(orgId, "a passing health check");

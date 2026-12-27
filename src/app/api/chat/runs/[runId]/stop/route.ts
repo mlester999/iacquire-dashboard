@@ -11,7 +11,7 @@ export async function POST(_req: Request, { params }: { params: Promise<{ runId:
     await assertSameOrigin();
     const ctx = await requireWorkforceContextOrThrow("agents.use");
     const { runId } = await params;
-    if (!/^[0-9a-f-]{36}$/i.test(runId)) return NextResponse.json({ error: "Not found." }, { status: 404 });
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) return NextResponse.json({ error: "Not found." }, { status: 404 });
     await stopChatRun(ctx, runId);
     return NextResponse.json({ ok: true });
   } catch (err) {

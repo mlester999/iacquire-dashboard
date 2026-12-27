@@ -25,7 +25,10 @@ import { AI_GROWTH_PARTNER_ROLE_KEY, type WorkforceRoleKey } from "@/lib/agents"
 import { withSystem } from "@/server/db";
 import { createConfigVersion } from "@/server/workforce/service";
 import { defaultSettings } from "@/server/workforce/compiler";
-import { startReviewAction } from "@/app/actions/work";
+import {
+  acknowledgeReportAction, createFindingTaskAction, deleteScheduleAction, deleteTriggerAction, saveScheduleAction,
+  saveTriggerAction, setScheduleEnabledAction, setTriggerEnabledAction, startReviewAction,
+} from "@/app/actions/work";
 import { createGrowthPartnerOnlyTenant, createLegacySixRoleTenant } from "./support/growth-partner-tenant";
 
 beforeEach(() => {
@@ -33,6 +36,48 @@ beforeEach(() => {
 });
 
 describe("Work Board Start review in Partner-only workspaces", () => {
+  it("rejects Work Board writes from a tab with a stale account or workspace before mutating anything", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant({ name: "Partner stale tab" });
+    const ctx = tenant.ownerCtx;
+    state.ctx = ctx;
+    const valid = { workspaceId: ctx.org.orgId, viewerId: ctx.user.id };
+    const recordId = "ab020212-b58e-47a6-9e40-93576f217253";
+    for (const stale of [{ ...valid, workspaceId: "old-workspace" }, { ...valid, viewerId: "old-viewer" }]) {
+      const writes = await Promise.all([
+        startReviewAction("proactive_review", stale),
+        saveScheduleAction("proactive_review", "daily", {}, undefined, undefined, null, stale),
+        setScheduleEnabledAction(recordId, true, stale),
+        deleteScheduleAction(recordId, stale),
+        saveTriggerAction("appointment.cancelled", stale),
+        setTriggerEnabledAction(recordId, true, stale),
+        deleteTriggerAction(recordId, stale),
+        acknowledgeReportAction(recordId, stale),
+        createFindingTaskAction(recordId, "integration_attention", stale),
+      ]);
+      for (const result of writes) expect(result).toMatchObject({ ok: false, code: "conflict", error: expect.stringMatching(/workspace changed/) });
+    }
+    const result = await startReviewAction("proactive_review", valid);
+    expect(result).toMatchObject({ ok: true, data: { agentId: tenant.runtimeAgentId } });
+  });
+
+  it("keeps a creation request without a preview from pausing an existing trigger or schedule", async () => {
+    const tenant = await createGrowthPartnerOnlyTenant({ name: "Partner stale creates" });
+    state.ctx = tenant.ownerCtx;
+    const schedule = await saveScheduleAction("proactive_review", "daily");
+    const trigger = await saveTriggerAction("appointment.cancelled");
+    if (!schedule.ok || !trigger.ok) throw new Error("Could not prepare schedule and trigger");
+    expect(await setScheduleEnabledAction(schedule.data.id, true)).toMatchObject({ ok: true });
+    expect(await setTriggerEnabledAction(trigger.data.id, true)).toMatchObject({ ok: true });
+    expect(await saveScheduleAction("proactive_review", "hourly")).toMatchObject({ ok: false, code: "conflict" });
+    expect(await saveTriggerAction("appointment.cancelled")).toMatchObject({ ok: false, code: "conflict" });
+    const current = await withSystem((db) => db.query(
+      `select s.cadence, s.enabled as schedule_on, t.enabled as trigger_on
+         from ai_work_schedules s join ai_work_triggers t on t.org_id = s.org_id
+        where s.id = $1 and t.id = $2 and s.org_id = $3`, [schedule.data.id, trigger.data.id, tenant.org.id],
+    ));
+    expect(current.rows).toEqual([{ cadence: "daily", schedule_on: true, trigger_on: true }]);
+  });
+
   it("dispatches every Work Board review to the bound Growth Partner runtime", async () => {
     const tenant = await createGrowthPartnerOnlyTenant({ name: "Partner Start Review" });
     state.ctx = tenant.ownerCtx;

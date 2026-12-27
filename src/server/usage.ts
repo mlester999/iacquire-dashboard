@@ -98,12 +98,12 @@ export async function recordUsage(
   db: Queryable,
   e: { orgId: string; userId?: string | null; agentId?: string | null; kind: UsageKind; quantity?: number; inputTokens?: number | null; outputTokens?: number | null },
 ) {
-  await db.query(
+  const { rows } = await db.query<{ id: string }>(
     `insert into usage_events (org_id, user_id, agent_instance_id, kind, quantity, input_tokens, output_tokens)
-     values ($1, $2, $3, $4, $5, $6, $7)`,
+     values ($1, $2, $3, $4, $5, $6, $7) returning id`,
     [e.orgId, e.userId ?? null, e.agentId ?? null, e.kind, e.quantity ?? 1, e.inputTokens ?? null, e.outputTokens ?? null],
   );
-  if (e.kind !== "agent_message") return;
+  if (e.kind !== "agent_message") return rows[0].id;
   // Warn once per month when crossing the configured threshold.
   const s = await usageSummary(db, e.orgId);
   const pct = s.limits.monthly_agent_messages > 0 ? (s.agentMessages / s.limits.monthly_agent_messages) * 100 : 0;
@@ -119,4 +119,5 @@ export async function recordUsage(
     await notifyOrgRoles(db, e.orgId, ["owner", "admin"], n);
     await notifyAgency(db, e.orgId, { ...n, link: `/admin/clients/${e.orgId}` });
   }
+  return rows[0].id;
 }

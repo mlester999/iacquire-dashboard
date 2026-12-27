@@ -51,6 +51,7 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
   const needsYou = p.counts.waiting_for_client;
   const allDone = p.total > 0 && p.completed === p.total;
   const hasGrowthPartner = data.tasks.some((task) => task.title.includes("AI Growth Partner"));
+  const Heading = preview ? "h1" : "h2";
 
   if (accessLost) return <Card role="alert" className="mx-auto max-w-3xl"><EmptyState icon={<AlertTriangle className="size-5" />} title="Setup access changed" description={error} action={<Button variant="secondary" onClick={() => window.location.reload()}><RefreshCw className="size-3.5" /> Refresh access</Button>} /></Card>;
 
@@ -69,10 +70,10 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
         <div className="relative flex flex-col items-center gap-6 text-center sm:flex-row sm:items-center sm:gap-8 sm:text-left">
           <ProgressRing percent={p.percent} caption={p.percent === null ? "Not started" : "iAcquire's preparation"} />
           <div className="min-w-0 flex-1">
-            <p className="text-[13px] font-semibold uppercase tracking-wider text-primary">Setup center<span className="text-muted"> · </span><span className="break-words normal-case tracking-normal text-ink-2">{data.orgName}</span></p>
-            <h1 className="mt-1 text-[26px] font-semibold leading-tight tracking-[-0.02em] text-ink sm:text-[30px]">
+            <p className="text-[13px] font-semibold uppercase tracking-wider text-primary-ink">Team checklist<span className="text-muted"> · </span><span className="break-words normal-case tracking-normal text-ink-2">{data.orgName}</span></p>
+            <Heading className="mt-1 text-[26px] font-semibold leading-tight tracking-[-0.02em] text-ink sm:text-[30px]">
               {data.state === "activated" ? `${firstName}, your system is approved` : hasGrowthPartner ? "Your AI Growth Partner is taking shape." : "Your AI setup is taking shape."}
-            </h1>
+            </Heading>
             <p className="mt-1.5 max-w-xl text-[14.5px] leading-relaxed text-muted">
               {data.state !== "activated" && <span className="font-medium text-ink-2">Welcome, {firstName}. </span>}
               {data.state === "activated"
@@ -83,7 +84,7 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
                     ? "We're preparing your AI Growth Partner, CRM, automations, and business integrations. Track progress and complete the few steps that need your attention."
                     : "We're preparing your AI runtime, CRM, automations, and business integrations. Track progress and complete the few steps that need your attention."}
             </p>
-            <p className="mt-2 text-[13px] text-muted">{p.total > 0 && `${p.completed} of ${p.total} of iAcquire's preparation steps are complete. `}This percentage is iAcquire&apos;s own preparation checklist, not your launch readiness, which is shown in the launch checklist above. Technical steps are completed after verification. Final activation needs a separate agency review.</p>
+            <p className="mt-2 text-[13px] leading-relaxed text-muted">{p.total > 0 && `${p.completed} of ${p.total} preparation steps are complete. `}This percentage tracks the iAcquire team’s work. Launch checks and final approval are separate.</p>
 
             <dl className="mt-4 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
               <Chip label="Completed" value={p.counts.completed} tone="success" />
@@ -369,12 +370,19 @@ function ResponseDialog({ task, onClose, onSent, preview }: { task: ClientTaskVi
   };
 
   const submit = async () => {
-    if (!task || !action || preview) return;
+    if (!task || !action || preview || pending) return;
     setPending(true);
     setError(null);
     const decision = action.type === "provide_info" ? undefined : action.type === "approve" ? "approve" : action.type === "external" ? "confirm" : choice;
-    const res = await respondToSetupAction(task.id, { decision, message });
-    setPending(false);
+    let res: Awaited<ReturnType<typeof respondToSetupAction>>;
+    try {
+      res = await respondToSetupAction(task.id, { decision, message });
+    } catch {
+      setError("We couldn’t confirm your response. Your text is still here. Check the latest task status before sending it again.");
+      return;
+    } finally {
+      setPending(false);
+    }
     if (!res.ok) {
       setError(res.error);
       return;
@@ -390,7 +398,7 @@ function ResponseDialog({ task, onClose, onSent, preview }: { task: ClientTaskVi
   return (
     <Dialog
       open={Boolean(task)}
-      onOpenChange={(o) => !o && close()}
+      onOpenChange={(o) => !o && !pending && close()}
       title={action?.label ?? "Respond"}
       description={task?.title}
       footer={
@@ -400,7 +408,7 @@ function ResponseDialog({ task, onClose, onSent, preview }: { task: ClientTaskVi
               <Headset className="size-4" /> Ask the team
             </Button>
           )}
-          <Button variant="secondary" onClick={close}>
+          <Button variant="secondary" onClick={close} disabled={pending}>
             Cancel
           </Button>
           <Button variant="brand" loading={pending} onClick={submit} disabled={preview}>
@@ -443,7 +451,7 @@ function ResponseDialog({ task, onClose, onSent, preview }: { task: ClientTaskVi
               htmlFor="setup-response"
               optional={action.type === "approve" || action.type === "external"}
             >
-              <Textarea id="setup-response" value={message} onChange={(e) => setMessage(e.target.value)} maxLength={2000} rows={4} placeholder="Type here…" />
+              <Textarea id="setup-response" value={message} disabled={pending} onChange={(e) => setMessage(e.target.value)} maxLength={2000} rows={4} placeholder="Type here…" />
             </Field>
           )}
           {error && (

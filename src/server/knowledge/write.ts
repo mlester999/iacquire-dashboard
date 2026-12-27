@@ -1,8 +1,13 @@
 import "server-only";
 import type { Queryable } from "@/server/db";
+import { AppError } from "@/server/errors";
 import { detectRiskFlags } from "@/server/workforce/compiler";
 
 export type KnowledgeWriteSource = "client" | "onboarding" | "agency" | "restore";
+
+// A held edit can advance the history without changing the approved version.
+// Resolving it can change the review state without advancing the history.
+export type KnowledgeVersion = { revision: number; held: boolean };
 
 export interface KnowledgeWriteInput {
   orgId: string;
@@ -12,6 +17,7 @@ export interface KnowledgeWriteInput {
   /** The person responsible for the text; null for a system write that has no person. */
   userId: string | null;
   source: KnowledgeWriteSource;
+  expected?: KnowledgeVersion;
   restoredFromVersion?: number | null;
   /** Set by the onboarding seeder: the hash that marks a section as still holding the seeded text (a clean write stores it; a held one leaves it alone). */
   seededHash?: string | null;
@@ -42,7 +48,7 @@ export async function writeKnowledgeTextTx(db: Queryable, input: KnowledgeWriteI
   // One writer per section at a time, so the version number below cannot be handed out twice.
   await db.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`knowledge:${orgId}:${section}`]);
   const { rows } = await db.query<{ content: string; version: number; review_status: string; had_pending: boolean }>(
-    "select content, version, review_status, (pending_content is not null) as had_pending from company_knowledge where org_id = $1 and section = $2",
+    "select content, version, review_status, (pending_content is not null) as had_pending from company_knowledge where org_id = $1 and section = $2 for update",
     [orgId, section],
   );
   const existing = rows[0];
@@ -50,6 +56,11 @@ export async function writeKnowledgeTextTx(db: Queryable, input: KnowledgeWriteI
     "select coalesce(max(version), 0)::int as top, count(*)::int as total from company_knowledge_revisions where org_id = $1 and section = $2",
     [orgId, section],
   );
+  const latest = Math.max(existing?.version ?? 0, history[0].top);
+  const awaitingReview = existing?.had_pending === true || existing?.review_status === "pending_agency_review";
+  if (input.expected && (input.expected.revision !== latest || input.expected.held !== awaitingReview)) {
+    throw new AppError("conflict", "This section changed while you were editing. Check its latest version before saving again.");
+  }
   // The first edit after history began keeps what was there, so the person can always go back to it.
   if (existing && history[0].total === 0 && existing.content !== "" && existing.review_status === "approved") {
     await db.query(
@@ -58,7 +69,7 @@ export async function writeKnowledgeTextTx(db: Queryable, input: KnowledgeWriteI
       [orgId, section, existing.version, existing.content],
     );
   }
-  const version = Math.max(existing?.version ?? 0, history[0].top) + 1;
+  const version = latest + 1;
   if (held) {
     await db.query(
       `insert into company_knowledge (org_id, section, content, version, updated_by, pending_content, pending_flags, seeded_hash)

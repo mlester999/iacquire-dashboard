@@ -9,6 +9,7 @@ import { internalAcknowledgementIsCurrent, internalIdentityIsCurrent } from "@/l
 import { redactReviewText, type ReviewVersionView } from "@/lib/config-review";
 import { ensureAgencyWorkforceRegistry } from "@/server/workforce/agency-registry";
 import { listHeldConfigReviewsForOrg } from "@/server/workforce/reviews";
+import { listHeldKnowledge, type HeldKnowledge } from "@/server/knowledge/service";
 import { listClientPayments, type AgencyPaymentView } from "@/server/billing/payments-view";
 import { runtimeReadySql } from "@/lib/employee-runtime";
 import { clientContentAccess, CONTENT_WITHHELD_NOTICE } from "@/server/admin/client-content-policy";
@@ -151,7 +152,7 @@ export interface TenantDetail {
   growthPartnerOperations: GrowthPartnerOperations | null;
   heldVersions: ReviewVersionView[];
   /** A waiting section edit (content is the waiting text; the approved text is untouched and still in use) or text held by the older code. */
-  heldKnowledge: Array<{ section: string; content: string; risk_flags: string[]; updated_at: Date }>;
+  heldKnowledge: HeldKnowledge[];
   /** Employee notes held for review, and flagged documents with the text that is held out of every prompt. Both are content, so the D70 rule hides them too. */
   heldNotes: Array<{ id: string; agent_id: string; agent_role: AgentRoleKey; title: string; content: string; risk_flags: string[]; updated_at: Date }>;
   heldDocuments: Array<{ id: string; filename: string; scope: "shared" | "assigned"; agent_role: AgentRoleKey | null; held_text: string | null; risk_flags: string[]; created_at: Date }>;
@@ -310,12 +311,7 @@ export async function getTenantDetail(user: SessionUser, orgId: string): Promise
           [orgId, AGENT_ROLE_KEYS],
         )
       : null;
-    const heldKnowledge = await db.query<TenantDetail["heldKnowledge"][number]>(
-      `select section, coalesce(pending_content, content) as content,
-              case when pending_content is not null then pending_flags else risk_flags end as risk_flags, updated_at
-       from company_knowledge where org_id = $1 and (pending_content is not null or review_status = 'pending_agency_review') order by section`,
-      [orgId],
-    );
+    const heldKnowledge = await listHeldKnowledge(db, orgId, user.id);
     const heldNotes = await db.query<TenantDetail["heldNotes"][number]>(
       `select e.id, e.agent_instance_id as agent_id, a.role_key as agent_role, e.title, e.content, e.risk_flags, e.updated_at
        from employee_knowledge_entries e join agent_instances a on a.id = e.agent_instance_id
@@ -415,7 +411,7 @@ export async function getTenantDetail(user: SessionUser, orgId: string): Promise
     // row-level security. It withholds them unless the person has an active support session on this client (the same condition the database applies), and keeps
     // the counts so the screen can say what it is not showing instead of looking empty.
     const contentAccess = access.workforce ? await clientContentAccess(db, user.id, orgId) : { sessionRequired: false, hasSession: false, permitted: true };
-    const heldKnowledgeHidden = !contentAccess.permitted ? heldKnowledge.rows.length + heldNotes.rows.length + heldDocuments.rows.length : 0;
+    const heldKnowledgeHidden = !contentAccess.permitted ? heldKnowledge.length + heldNotes.rows.length + heldDocuments.rows.length : 0;
     const hiddenRunDetails = !contentAccess.permitted ? failedRuns.rows.filter((r) => r.error_message).length : 0;
     return {
       access,
@@ -435,7 +431,7 @@ export async function getTenantDetail(user: SessionUser, orgId: string): Promise
       migrationInventory: canViewPartnerAdministration ? migrationInventory?.rows[0] ?? null : null,
       heldVersions,
       heldKnowledge: access.workforce && contentAccess.permitted
-        ? heldKnowledge.rows.map((item) => ({ ...item, content: redactReviewText(item.content) }))
+        ? heldKnowledge.map((item) => ({ ...item, content: redactReviewText(item.content) }))
         : [],
       heldNotes: access.workforce && contentAccess.permitted
         ? heldNotes.rows.map((item) => ({ ...item, content: redactReviewText(item.content) }))

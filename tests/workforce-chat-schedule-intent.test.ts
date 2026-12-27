@@ -11,6 +11,15 @@ describe("AI workforce chat schedule intent", () => {
     });
   });
 
+  it.each([
+    ["Review my active Business Brain and goals", { kind: "clarification" }],
+    ["Review our performance report", { kind: "proposal", capability: "performance_snapshot" }],
+    ["Check our latest customer review", { kind: "proposal", capability: "reputation_review" }],
+    ["Review our ratings", { kind: "proposal", capability: "reputation_review" }],
+  ] as const)("uses the subject of “%s” for the Partner schedule", (prompt, expected) => {
+    expect(parseWorkforceChatScheduleIntent("growth_partner", `${prompt} every Monday at 9 AM`)).toMatchObject(expected);
+  });
+
   it("requires a complete, role-scoped Lead Hunter assignment before proposing research", () => {
     expect(parseWorkforceChatScheduleIntent("lead_hunter", "Research 10 dental clinics in Austin every weekday at 9 AM")).toMatchObject({
       kind: "proposal",

@@ -61,6 +61,25 @@ describe("workforce calendar endpoint", () => {
     });
   });
 
+  it("refuses a calendar for a stale viewer, a different workspace or a partial scope", async () => {
+    const url = `${BASE}?from=2027-03-14T00:00:00Z&to=2027-03-15T00:00:00Z`;
+    const headers = { "x-work-workspace": org.id, "x-work-viewer": owner.id };
+    const valid = await GET(new Request(url, { headers }));
+    expect(valid.status).toBe(200);
+    for (const invalid of [
+      { ...headers, "x-work-viewer": "old-viewer" },
+      { ...headers, "x-work-workspace": "old-workspace" },
+      { "x-work-workspace": org.id },
+    ] satisfies Record<string, string>[]) {
+      const stale = await GET(new Request(url, { headers: new Headers(Object.entries(invalid)) }));
+      expect(stale.status).toBe(409);
+      expect(stale.headers.get("Cache-Control")).toBe("private, no-store");
+      const body = await stale.json();
+      expect(body.code).toBe("conflict");
+      expect(body.calendar).toBeUndefined();
+    }
+  });
+
   it("keeps authentication and the server-side maximum range in force", async () => {
     routeState.ctx = null;
     const unauthenticated = await GET(new Request(`${BASE}?from=2027-03-14T00:00:00Z&to=2027-03-15T00:00:00Z`));

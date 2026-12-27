@@ -3,7 +3,8 @@ import { z } from "zod";
 import { assertSameOrigin } from "@/server/auth/session";
 import { requireWorkforceContextOrThrow } from "@/server/workforce/workspace-access";
 import { cancelWorkJob, getWorkJobView, retryWorkJobForUser } from "@/server/workforce/jobs";
-import { toPublicError } from "@/server/errors";
+import { AppError, toPublicError } from "@/server/errors";
+import { matchesWorkViewHeaders, WORK_VIEW_CHANGED } from "@/lib/work-view-scope";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -14,6 +15,7 @@ const actionSchema = z.object({ action: z.enum(["cancel", "retry"]) });
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const ctx = await requireWorkforceContextOrThrow();
+    if (!matchesWorkViewHeaders(req.headers, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     const { id } = await params;
     if (!uuid.test(id)) return NextResponse.json({ error: "Not found." }, { status: 404 });
     const after = new URL(req.url).searchParams.get("after");
@@ -22,7 +24,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
     return NextResponse.json({ job }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     const e = toPublicError(err);
-    return NextResponse.json({ error: e.message, code: e.code }, { status: e.status });
+    return NextResponse.json({ error: e.message, code: e.code }, { status: e.status, headers: { "Cache-Control": "private, no-store" } });
   }
 }
 
@@ -30,6 +32,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   try {
     await assertSameOrigin();
     const ctx = await requireWorkforceContextOrThrow();
+    if (!matchesWorkViewHeaders(req.headers, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     const { id } = await params;
     if (!uuid.test(id)) return NextResponse.json({ error: "Not found." }, { status: 404 });
     const parsed = actionSchema.safeParse(await req.json().catch(() => null));
@@ -42,6 +45,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     return NextResponse.json({ ok: true, result: "queued" });
   } catch (err) {
     const e = toPublicError(err);
-    return NextResponse.json({ error: e.message, code: e.code }, { status: e.status });
+    return NextResponse.json({ error: e.message, code: e.code }, { status: e.status, headers: { "Cache-Control": "private, no-store" } });
   }
 }

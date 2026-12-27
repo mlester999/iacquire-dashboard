@@ -255,10 +255,107 @@ describe("who can decide", () => {
     expect(await audits("knowledge.document_review_approved", doc.id)).toHaveLength(1);
   });
 
+  it("refuses stale or unversioned decisions without releasing, discarding or notifying about a replacement edit", async () => {
+    as(admin);
+    const reader = agencyUser(admin, "agency_super_admin");
+    const current = async () => (await getTenantDetail(reader, org.id)).heldKnowledge.find((row) => row.section === "customer_service")!;
+    await saveKnowledgeSection(ctx, "customer_service", "Contact the team during office hours.");
+    await saveKnowledgeSection(ctx, "customer_service", `${FLAGGED} REVIEW-FIRST`);
+    const displayed = await current();
+    await saveKnowledgeSection(ctx, "customer_service", `${FLAGGED} REVIEW-REPLACEMENT`);
+    const replacement = await current();
+    expect(replacement.review_version).not.toBe(displayed.review_version);
+    expect(replacement.content).toContain("REVIEW-REPLACEMENT");
+    const before = await told(owner.id, "%");
+    // Even another authorized reviewer must decide from a card loaded for their own account.
+    as(await createUser({ platformRole: "agency_super_admin" }));
+    expect(await decideHeldKnowledgeAction(org.id, "customer_service", true, replacement.review_version)).toMatchObject({ ok: false, code: "conflict" });
+    as(admin);
+    for (const approve of [true, false]) {
+      for (const version of [displayed.review_version, ""]) {
+        expect(await decideHeldKnowledgeAction(org.id, "customer_service", approve, version)).toMatchObject({ ok: false, code: "conflict" });
+      }
+    }
+    expect(await current()).toEqual(replacement);
+    expect((await getKnowledge(ctx)).sections.find((row) => row.section === "customer_service")?.content).toBe("Contact the team during office hours.");
+    expect(await told(owner.id, "%")).toBe(before);
+    expect(await audits("knowledge.review_approved", "customer_service")).toHaveLength(0);
+    expect(await audits("knowledge.review_rejected", "customer_service")).toHaveLength(0);
+    expect(await decideHeldKnowledgeAction(org.id, "customer_service", true, replacement.review_version)).toEqual({ ok: true });
+    expect((await getKnowledge(ctx)).sections.find((row) => row.section === "customer_service")?.content).toContain("REVIEW-REPLACEMENT");
+    expect(await audits("knowledge.review_approved", "customer_service")).toHaveLength(1);
+    expect(await told(owner.id, "%")).toBe(before + 1);
+  });
+
+  it("detects a changed legacy proposal even without revision history or a modified timestamp", async () => {
+    as(admin);
+    const reader = agencyUser(admin, "agency_super_admin");
+    const current = async () => (await getTenantDetail(reader, org.id)).heldKnowledge.find((row) => row.section === "business_hours")!;
+    await withSystem((db) => db.query(
+      "insert into company_knowledge (org_id, section, content, review_status) values ($1, 'business_hours', 'Earlier hours', 'pending_agency_review')", [org.id],
+    ));
+    const displayed = await current();
+    await withSystem((db) => db.query(
+      "update company_knowledge set content = 'New hours' where org_id = $1 and section = 'business_hours'", [org.id],
+    ));
+    for (const approve of [true, false]) {
+      expect(await decideHeldKnowledgeAction(org.id, "business_hours", approve, displayed.review_version)).toMatchObject({ ok: false, code: "conflict" });
+    }
+    const replacement = await current();
+    expect(replacement.content).toBe("New hours");
+    expect(await decideHeldKnowledgeAction(org.id, "business_hours", false, replacement.review_version)).toEqual({ ok: true });
+    expect(await current()).toBeUndefined();
+  });
+
+  it("refuses a manager whose workforce view was revoked after loading a review even while their manage permission remains", async () => {
+    const manager = await createUser({ platformRole: "agency_manager" });
+    as(manager);
+    const reader = agencyUser(manager, "agency_manager");
+    await saveKnowledgeSection(ctx, "approved_pricing", `${FLAGGED} MANAGER-REVIEW`);
+    const displayed = (await getTenantDetail(reader, org.id)).heldKnowledge.find((row) => row.section === "approved_pricing")!;
+    await withSystem((db) => db.query(
+      "insert into agency_user_permission_overrides (user_id, permission, effect, updated_by) values ($1, 'agency.workforce.view', 'deny', $2)", [manager.id, admin.id],
+    ));
+    expect((await getTenantDetail(reader, org.id)).access).toMatchObject({ workforce: false, workforceManage: true });
+    expect(await decideHeldKnowledgeAction(org.id, "approved_pricing", true, displayed.review_version)).toMatchObject({ ok: false, code: "forbidden" });
+    expect((await getKnowledge(ctx)).sections.find((row) => row.section === "approved_pricing")?.pending_content).toContain("MANAGER-REVIEW");
+  });
+
+  it("requires the reviewer's active support session when the content policy is on, including after the card was opened", async () => {
+    as(admin);
+    const reader = agencyUser(admin, "agency_super_admin");
+    await saveKnowledgeSection(ctx, "brand_voice", `${FLAGGED} SUPPORT-REVIEW`);
+    await withSystem((db) => db.query("insert into agency_policy_switches (key, enabled) values ('client_content_needs_support_session', true) on conflict (key) do update set enabled = true"));
+    const openSession = () => withSystem((db) => db.query(
+      "insert into crm_support_sessions (org_id, user_id, mode, reason, expires_at) values ($1, $2, 'read', 'Review a flagged company section', now() + interval '30 minutes')",
+      [org.id, admin.id],
+    ));
+    const endSession = () => withSystem((db) => db.query(
+      "update crm_support_sessions set ended_at = now() where org_id = $1 and user_id = $2 and ended_at is null", [org.id, admin.id],
+    ));
+    try {
+      await openSession();
+      const displayed = (await getTenantDetail(reader, org.id)).heldKnowledge.find((row) => row.section === "brand_voice")!;
+      await endSession();
+      for (const approve of [true, false]) {
+        expect(await decideHeldKnowledgeAction(org.id, "brand_voice", approve, displayed.review_version)).toMatchObject({ ok: false, code: "forbidden" });
+      }
+      expect((await getTenantDetail(reader, org.id)).heldKnowledge).toEqual([]);
+      await openSession();
+      const current = (await getTenantDetail(reader, org.id)).heldKnowledge.find((row) => row.section === "brand_voice")!;
+      expect(current.content).toContain("SUPPORT-REVIEW");
+      expect(await decideHeldKnowledgeAction(org.id, "brand_voice", false, current.review_version)).toEqual({ ok: true });
+    } finally {
+      await endSession();
+      await withSystem((db) => db.query("update agency_policy_switches set enabled = false where key = 'client_content_needs_support_session'"));
+    }
+  });
+
   it("refuses a client user, an agency person who is not assigned to the client, and an agency manager scoped to another client; nothing changes", async () => {
     const note = await saveEmployeeKnowledgeEntry(ctx, sales, { title: "Guarded note", content: `${FLAGGED} GUARDED-NOTE-TOKEN` });
     const doc = await uploadKnowledgeDocument(ctx, { name: "guarded-hostile.txt", ...txt(`${FLAGGED} GUARDED-DOC-TOKEN`) });
     await saveKnowledgeSection(ctx, "policies", `${FLAGGED} GUARDED-SECTION-TOKEN`);
+    const displayed = (await getTenantDetail(agencyUser(admin, "agency_super_admin"), org.id)).heldKnowledge.find((row) => row.section === "policies")!;
 
     const staff = await createUser({ platformRole: "agency_staff" });
     const scopedManager = await createUser({ platformRole: "agency_manager" });
@@ -277,7 +374,7 @@ describe("who can decide", () => {
       for (const result of [
         await decideHeldEmployeeNoteAction(org.id, note.id, true),
         await decideHeldDocumentAction(org.id, doc.id, true),
-        await decideHeldKnowledgeAction(org.id, "policies", true),
+        await decideHeldKnowledgeAction(org.id, "policies", true, displayed.review_version),
       ]) {
         expect({ label, ok: result.ok, code: result.ok ? null : result.code }).toEqual({ label, ok: false, code: "forbidden" });
       }

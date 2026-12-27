@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { requireWorkforceContextOrThrow } from "@/server/workforce/workspace-access";
+import { matchesWorkView, WORK_VIEW_CHANGED, type WorkViewScope } from "@/lib/work-view-scope";
 import { withSystem } from "@/server/db";
 import { AI_GROWTH_PARTNER_ROLE_KEY } from "@/lib/agents";
 import { actionError, AppError } from "@/server/errors";
@@ -19,9 +20,10 @@ const UUID = /^[0-9a-f-]{36}$/i;
  * Starts one reviewed, read-only capability from the Work Board. Lead research is deliberately
  * not startable here because it needs a target, location and quantity from the person first.
  */
-export async function startReviewAction(capability: string) {
+export async function startReviewAction(capability: string, scope?: WorkViewScope) {
   try {
     const ctx = await requireWorkforceContextOrThrow("agents.use");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     const definition = capabilityDefinition(capability);
     if (!definition || !definition.workBoardAction) throw new AppError("invalid_input", "That review is not available from the work board.");
     const partner = definition.allowedRoles.includes(AI_GROWTH_PARTNER_ROLE_KEY)
@@ -49,13 +51,16 @@ export async function saveScheduleAction(
   payload?: unknown,
   recurrenceRule?: unknown,
   expectedExistingSchedule?: { id: string; updatedAt: string } | null,
+  scope?: WorkViewScope,
 ) {
   try {
     if (expectedExistingSchedule && (!UUID.test(expectedExistingSchedule.id) || !Number.isFinite(Date.parse(expectedExistingSchedule.updatedAt)))) {
       throw new AppError("invalid_input", "The schedule version is invalid. Refresh and try again.");
     }
     const ctx = await requireWorkforceContextOrThrow("agents.configure");
-    const saved = await saveSchedule(ctx, { capability, cadence, enabled: false, businessHours, payload, recurrenceRule, expectedExistingSchedule });
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
+    // A tab without an explicit version may create a schedule, never replace one.
+    const saved = await saveSchedule(ctx, { capability, cadence, enabled: false, businessHours, payload, recurrenceRule, expectedExistingSchedule: expectedExistingSchedule ?? null });
     revalidatePath("/work");
     revalidatePath("/work/calendar");
     return { ok: true as const, data: saved };
@@ -64,10 +69,11 @@ export async function saveScheduleAction(
   }
 }
 
-export async function setScheduleEnabledAction(scheduleId: string, enabled: boolean) {
+export async function setScheduleEnabledAction(scheduleId: string, enabled: boolean, scope?: WorkViewScope) {
   try {
     if (!UUID.test(scheduleId)) throw new AppError("not_found", "Schedule not found.");
     const ctx = await requireWorkforceContextOrThrow("agents.configure");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     await setScheduleEnabled(ctx, scheduleId, enabled);
     revalidatePath("/work");
     revalidatePath("/work/calendar");
@@ -77,10 +83,11 @@ export async function setScheduleEnabledAction(scheduleId: string, enabled: bool
   }
 }
 
-export async function createFindingTaskAction(jobId: string, findingKey: string) {
+export async function createFindingTaskAction(jobId: string, findingKey: string, scope?: WorkViewScope) {
   try {
     if (!UUID.test(jobId)) throw new AppError("not_found", "Work job not found.");
     const ctx = await requireWorkforceContextOrThrow("tasks.manage");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     const result = await createFindingTask(ctx, { jobId, findingKey: findingKey.slice(0, 80) });
     revalidatePath("/work");
     revalidatePath("/crm/tasks");
@@ -90,10 +97,11 @@ export async function createFindingTaskAction(jobId: string, findingKey: string)
   }
 }
 
-export async function acknowledgeReportAction(reportId: string) {
+export async function acknowledgeReportAction(reportId: string, scope?: WorkViewScope) {
   try {
     if (!UUID.test(reportId)) throw new AppError("not_found", "Report not found.");
     const ctx = await requireWorkforceContextOrThrow("activity.view");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     const result = await acknowledgeProactiveReport(ctx, reportId);
     revalidatePath("/work");
     return { ok: true as const, data: result };
@@ -102,10 +110,11 @@ export async function acknowledgeReportAction(reportId: string) {
   }
 }
 
-export async function saveTriggerAction(eventType: string) {
+export async function saveTriggerAction(eventType: string, scope?: WorkViewScope) {
   try {
     const ctx = await requireWorkforceContextOrThrow("agents.configure");
-    const saved = await saveTrigger(ctx, { eventType, enabled: false });
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
+    const saved = await saveTrigger(ctx, { eventType, enabled: false, createOnly: true });
     revalidatePath("/work");
     return { ok: true as const, data: saved };
   } catch (err) {
@@ -113,10 +122,11 @@ export async function saveTriggerAction(eventType: string) {
   }
 }
 
-export async function setTriggerEnabledAction(triggerId: string, enabled: boolean) {
+export async function setTriggerEnabledAction(triggerId: string, enabled: boolean, scope?: WorkViewScope) {
   try {
     if (!UUID.test(triggerId)) throw new AppError("not_found", "Trigger not found.");
     const ctx = await requireWorkforceContextOrThrow("agents.configure");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     await setTriggerEnabled(ctx, triggerId, enabled);
     revalidatePath("/work");
     return { ok: true as const };
@@ -125,10 +135,11 @@ export async function setTriggerEnabledAction(triggerId: string, enabled: boolea
   }
 }
 
-export async function deleteTriggerAction(triggerId: string) {
+export async function deleteTriggerAction(triggerId: string, scope?: WorkViewScope) {
   try {
     if (!UUID.test(triggerId)) throw new AppError("not_found", "Trigger not found.");
     const ctx = await requireWorkforceContextOrThrow("agents.configure");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     await deleteTrigger(ctx, triggerId);
     revalidatePath("/work");
     return { ok: true as const };
@@ -137,10 +148,11 @@ export async function deleteTriggerAction(triggerId: string) {
   }
 }
 
-export async function deleteScheduleAction(scheduleId: string) {
+export async function deleteScheduleAction(scheduleId: string, scope?: WorkViewScope) {
   try {
     if (!UUID.test(scheduleId)) throw new AppError("not_found", "Schedule not found.");
     const ctx = await requireWorkforceContextOrThrow("agents.configure");
+    if (!matchesWorkView(scope, ctx)) throw new AppError("conflict", WORK_VIEW_CHANGED);
     await deleteSchedule(ctx, scheduleId);
     revalidatePath("/work");
     return { ok: true as const };

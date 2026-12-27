@@ -6,6 +6,7 @@ import { PAYMENT_REQUIRED_SENTENCE } from "@/lib/billing-clearance";
 import type { AgentInstanceRow } from "@/server/workforce/service";
 import type { GrowthPartnerControlState } from "@/server/ai-growth-partner/service";
 import { growthPartnerPrimaryAction } from "@/lib/ai-growth-partner-navigation";
+import { partnerLaunchStatus } from "./partner-launch";
 
 export interface EmployeeProvisioningState {
   role: AgentRoleKey;
@@ -67,26 +68,33 @@ export function OnboardedBanner({ nativeCrm, crmGuide, agents = [], provisioning
     return { role, label: "Action required", detail: employee.description, ready: false };
   });
   if (growthPartner) {
-    const primaryAction = growthPartnerPrimaryAction(growthPartner);
+    const { ready, verified } = partnerLaunchStatus(growthPartner, readiness, paymentCleared);
+    const paused = growthPartner.status === "paused";
+    const primaryAction = growthPartnerPrimaryAction(ready ? growthPartner : { conversationId: null });
     return (
       <section role="status" aria-label="AI Growth Partner setup" className="mx-auto mb-6 max-w-6xl overflow-hidden rounded-[26px] border border-line bg-surface p-5 shadow-sm sm:p-7">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <p className="text-[12px] font-semibold uppercase tracking-[.16em] text-primary">Company information saved</p>
-            <h2 className="mt-1 text-[23px] font-semibold tracking-tight text-ink">Your AI Growth Partner is being prepared</h2>
-            <p className="mt-1 max-w-2xl text-[14px] leading-relaxed text-muted">Your answers have been organized into one Business Brain. Suggested or missing details remain unconfirmed. iAcquire checks the dedicated runtime and its permitted tools before the partner is ready.</p>
+            <h2 className="mt-1 text-[23px] font-semibold tracking-tight text-ink">{ready ? "Start a conversation with your AI Growth Partner" : paused ? "Your AI Growth Partner is paused" : "Your AI Growth Partner is being prepared"}</h2>
+            <p className="mt-1 max-w-2xl text-[14px] leading-relaxed text-muted">{ready
+              ? "Try asking what your Partner knows about your business. Check the answer against the details you supplied."
+              : "Your company answers are saved. Review the remaining checks before asking your Partner to start work."}</p>
           </div>
           {growthPartner.currentVersion !== null && <span className="rounded-full border border-success/20 bg-success-soft px-3 py-1.5 text-[12px] font-semibold text-success-ink">Business Brain v{growthPartner.currentVersion} active</span>}
         </div>
         <div className="mt-5 grid gap-3 sm:grid-cols-3">
           <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Business Brain</p><p className="mt-1 text-[14px] font-semibold text-ink">{growthPartner.currentVersion ? `Active version ${growthPartner.currentVersion}` : growthPartner.draftVersion ? `Draft version ${growthPartner.draftVersion}` : "Preparation needed"}</p></div>
-          <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Dedicated runtime</p><p className="mt-1 text-[14px] font-semibold text-ink">{growthPartner.runtimeAgentInstanceId ? "Linked · connection verification required" : "Not linked yet"}</p></div>
-          <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Permanent conversation</p><p className="mt-1 text-[14px] font-semibold text-ink">{growthPartner.conversationId ? "Ready" : "Opens after the runtime passes its checks"}</p></div>
+          <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Partner connection</p><p className="mt-1 text-[14px] font-semibold text-ink">{paused ? "Paused" : verified ? "Checks passed" : growthPartner.runtimeAgentInstanceId ? "Verification needed" : "Not linked yet"}</p></div>
+          <div className="rounded-2xl border border-line bg-surface-2/40 p-4"><p className="text-[12px] font-medium uppercase tracking-wide text-muted">Permanent conversation</p><p className="mt-1 text-[14px] font-semibold text-ink">{ready ? "Ready" : growthPartner.conversationId ? "History available" : "Waiting for setup"}</p></div>
         </div>
         <p className="mt-4 text-[12px] leading-relaxed text-muted">{nativeCrm ? "The iAcquire team applies your industry Blueprint to your CRM." : "The iAcquire team links your CRM."} Calendar availability and customer messaging each require their own verified connections and approvals.
           {crmGuide && <> <Link href="/crm/setup" className="font-semibold text-primary underline underline-offset-2">Open your CRM setup guide</Link></>}
         </p>
-        <Link href={primaryAction.href} className="mt-4 inline-flex min-h-10 items-center rounded-xl bg-primary px-4 text-[13px] font-semibold text-white">{primaryAction.label}</Link>
+        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Link href={primaryAction.href} prefetch={false} className="inline-flex min-h-11 items-center rounded-xl bg-primary px-4 text-[13px] font-semibold text-primary-on">{primaryAction.label}</Link>
+          {!ready && growthPartner.conversationId && <Link href="/growth-partner/conversation" prefetch={false} className="inline-flex min-h-11 items-center text-[13px] font-semibold text-primary-ink hover:underline">View conversation history</Link>}
+        </div>
       </section>
     );
   }

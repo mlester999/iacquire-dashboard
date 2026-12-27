@@ -10,6 +10,8 @@ import { EmptyState } from "@/components/ui/primitives";
 import { Switch } from "@/components/ui/overlays";
 import { PageHero } from "@/components/ui/workspace";
 import { StatusPill } from "@/components/ui/status";
+import { workViewArgs } from "./use-work-action";
+import { WORK_VIEW_CHANGED, workViewHeaders, type WorkViewScope } from "@/lib/work-view-scope";
 import { setScheduleEnabledAction } from "@/app/actions/work";
 import { AGENT_BY_KEY, AI_GROWTH_PARTNER_ROLE_KEY, type WorkforceActivityFilter, type WorkforceRoleKey, workforceActivityMatchesFilter, workforceIdentityLabel } from "@/lib/agents";
 import {
@@ -214,7 +216,7 @@ function SelectedItem({
         {job.resultCount > 0 && <p className="mt-2 text-[12px] text-ink-2">{job.resultCount} result{job.resultCount === 1 ? "" : "s"} recorded</p>}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
           <span className="text-[12px] text-ink-2">Created {calendarTimestampLabel(job.createdAt, timeZone)}</span>
-          <Link href={`/work?job=${job.id}`} className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Open work details<ExternalLink className="size-3" aria-hidden /></Link>
+          <Link prefetch={false} href={`/work?job=${job.id}`} className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Open work details<ExternalLink className="size-3" aria-hidden /></Link>
         </div>
       </section>
     );
@@ -253,18 +255,24 @@ function SelectedItem({
         <div className="rounded-lg border border-line p-2.5"><dt className="text-ink-2">Last actual run</dt><dd className="mt-1 font-semibold text-ink-2">{schedule.lastRunAt ? calendarTimestampLabel(schedule.lastRunAt, timeZone) : "No run recorded"}</dd></div>
         <div className="rounded-lg border border-line p-2.5"><dt className="text-ink-2">Worker job</dt><dd className="mt-1 font-semibold text-ink-2">{schedule.lastJobId ? "Recorded separately" : "None for this occurrence"}</dd></div>
       </dl>
-      {canManageSchedules && <Link href={`/work?schedule=${schedule.id}#scheduled-work`} className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Edit schedule<ExternalLink className="size-3" aria-hidden /></Link>}
-      {schedule.lastJobId && <Link href={`/work?job=${schedule.lastJobId}`} className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Open last recorded job<ExternalLink className="size-3" aria-hidden /></Link>}
+      {canManageSchedules && <Link prefetch={false} href={`/work?schedule=${schedule.id}#scheduled-work`} className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Edit schedule<ExternalLink className="size-3" aria-hidden /></Link>}
+      {schedule.lastJobId && <Link prefetch={false} href={`/work?job=${schedule.lastJobId}`} className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Open last recorded job<ExternalLink className="size-3" aria-hidden /></Link>}
     </section>
   );
 }
 
 export function WorkforceCalendar({
+  scope,
+  canViewActivity = false,
+  canViewApprovals = false,
   initialData,
   initialDateKey,
   referenceTime,
   canManageSchedules,
 }: {
+  scope?: WorkViewScope;
+  canViewActivity?: boolean;
+  canViewApprovals?: boolean;
   initialData: WorkforceCalendarData;
   initialDateKey: string;
   referenceTime: string;
@@ -283,6 +291,9 @@ export function WorkforceCalendar({
   const range = React.useMemo(() => getWorkforceCalendarRange(dateKey, view), [dateKey, view]);
   const rangeKey = `${range.from.toISOString()}|${range.to.toISOString()}`;
   const data = loaded.data;
+  const workspaceId = scope?.workspaceId;
+  const viewerId = scope?.viewerId;
+  const scheduleRequest = React.useRef(false);
   const error = requestError?.key === rangeKey && requestError.retryCount === retryCount ? requestError.message : null;
   const loading = loaded.key !== rangeKey && error === null;
   const today = initialDateKey;
@@ -291,19 +302,26 @@ export function WorkforceCalendar({
     if (loaded.key === rangeKey) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ from: range.from.toISOString(), to: range.to.toISOString() });
-    void fetch(`/api/workforce/calendar?${params.toString()}`, { cache: "no-store", signal: controller.signal })
+    void fetch(`/api/workforce/calendar?${params.toString()}`, {
+      cache: "no-store", signal: controller.signal,
+      headers: workViewHeaders(workspaceId && viewerId ? { workspaceId, viewerId } : undefined),
+    })
       .then(async (response) => {
         const body = await response.json().catch(() => null) as { calendar?: WorkforceCalendarData; error?: string } | null;
-        if (!response.ok || !body?.calendar) throw new Error(body?.error ?? "The calendar could not be refreshed.");
+        if (controller.signal.aborted) return;
+        if (response.status === 409) throw new Error(WORK_VIEW_CHANGED);
+        if (!response.ok || !body?.calendar || body.calendar.from !== range.from.toISOString() || body.calendar.to !== range.to.toISOString()) {
+          throw new Error("The calendar could not be refreshed.");
+        }
         setLoaded({ key: rangeKey, data: body.calendar });
         setRequestError(null);
       })
       .catch((reason: unknown) => {
-        if (reason instanceof Error && reason.name === "AbortError") return;
-        setRequestError({ key: rangeKey, retryCount, message: reason instanceof Error ? reason.message : "The calendar could not be refreshed." });
+        if (controller.signal.aborted) return;
+        setRequestError({ key: rangeKey, retryCount, message: reason instanceof Error && reason.message === WORK_VIEW_CHANGED ? WORK_VIEW_CHANGED : "The calendar could not be refreshed." });
       });
     return () => controller.abort();
-  }, [rangeKey, range.from, range.to, loaded.key, retryCount]);
+  }, [rangeKey, range.from, range.to, loaded.key, retryCount, workspaceId, viewerId]);
 
   const visibleDays = React.useMemo(() => calendarDateKeys(range.visibleFrom, range.visibleTo), [range.visibleFrom, range.visibleTo]);
   const allItems = React.useMemo(() => makeItems(data, range.visibleFrom, range.visibleTo), [data, range.visibleFrom, range.visibleTo]);
@@ -333,27 +351,31 @@ export function WorkforceCalendar({
   };
 
   const selectItem = (item: CalendarItem) => {
-    setDateKey(itemDate(item, data.timezone));
+    // Selecting a result should not shift the 30-day agenda to start on that item.
+    if (view !== "agenda") setDateKey(itemDate(item, data.timezone));
     setSelectedKey(item.key);
   };
 
   const retry = () => setRetryCount((current) => current + 1);
 
   const toggleSchedule = async (scheduleId: string, enabled: boolean) => {
-    if (scheduleBusy !== null) return;
+    if (!canManageSchedules || scheduleRequest.current || loading || error) return;
+    scheduleRequest.current = true;
     setScheduleBusy(scheduleId);
     try {
-      const result = await setScheduleEnabledAction(scheduleId, enabled);
+      const result = await setScheduleEnabledAction(scheduleId, enabled, ...workViewArgs(scope));
       if (!result.ok) return toast.error(result.error);
       toast.success(enabled ? "Schedule enabled" : "Schedule paused", {
         description: enabled && !data.operatorEnabled
-          ? "The schedule row is enabled, but the operator switch is off, so no job will be created."
+          ? "The schedule is enabled. Work stays paused until scheduling is enabled for the workspace."
           : "The change is recorded in the audit trail.",
       });
       setLoaded((current) => ({ ...current, key: `stale:${Date.now()}` }));
     } catch {
-      toast.error("Could not update this schedule. Try again.");
+      toast.error("Schedule change unconfirmed. Check the refreshed schedule before trying again.");
+      setLoaded((current) => ({ ...current, key: `stale:${Date.now()}` }));
     } finally {
+      scheduleRequest.current = false;
       setScheduleBusy(null);
     }
   };
@@ -368,46 +390,48 @@ export function WorkforceCalendar({
       <PageHero
         eyebrow="Work Board"
         title="Schedules & Calendar"
-        description={<>See scheduled work alongside recorded jobs. Times are displayed in <strong className="font-semibold text-ink-2">{data.timezone}</strong>.</>}
+        description={<>Compare planned work with recorded jobs. Times use <strong className="font-semibold text-ink-2 [overflow-wrap:anywhere]">{data.timezone}</strong>.</>}
         icon={<CalendarDays />}
         tone="neutral"
         action={canManageSchedules ? <ButtonLink href="/work#scheduled-work" variant="brand"><Plus className="size-4" aria-hidden />New schedule</ButtonLink> : undefined}
       />
 
       <nav className="flex flex-wrap items-center gap-1 rounded-xl border border-primary/10 bg-primary-soft/50 p-1.5" aria-label="Work Board sections">
-        <Link href="/work" className="rounded-lg px-3 py-2 text-[12px] font-medium text-ink-2 hover:bg-surface hover:text-ink">Work Board</Link>
-        <Link href="/work/calendar" aria-current="page" className="rounded-lg bg-surface px-3 py-2 text-[12px] font-semibold text-primary-ink shadow-soft">Schedules & Calendar</Link>
-        <Link href="/activity" className="rounded-lg px-3 py-2 text-[12px] font-medium text-ink-2 hover:bg-surface hover:text-ink">Activity</Link>
-        <Link href="/approvals" className="rounded-lg px-3 py-2 text-[12px] font-medium text-ink-2 hover:bg-surface hover:text-ink">Approvals</Link>
+        <Link prefetch={false} href="/work" className="rounded-lg px-3 py-2 text-[12px] font-medium text-ink-2 hover:bg-surface hover:text-ink">Work Board</Link>
+        <Link prefetch={false} href="/work/calendar" aria-current="page" className="rounded-lg bg-surface px-3 py-2 text-[12px] font-semibold text-primary-ink shadow-soft">Schedules & Calendar</Link>
+        {canViewActivity && <Link prefetch={false} href="/activity" className="rounded-lg px-3 py-2 text-[12px] font-medium text-ink-2 hover:bg-surface hover:text-ink">Activity</Link>}
+        {canViewApprovals && <Link prefetch={false} href="/approvals" className="rounded-lg px-3 py-2 text-[12px] font-medium text-ink-2 hover:bg-surface hover:text-ink">Approvals</Link>}
         <span className="ml-auto hidden px-2 text-[12px] font-semibold uppercase tracking-[.1em] text-ink-2 md:block">{data.timezone}</span>
       </nav>
 
       <section className="space-y-3" aria-label="Schedules & Calendar">
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface p-3 shadow-soft">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex h-9 items-center gap-1 rounded-xl border border-line bg-surface-2/60 p-1">
-              <button type="button" aria-label={`Previous ${view}`} onClick={() => navigate(-1)} className="flex size-7 items-center justify-center rounded-lg text-ink-2 hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ArrowLeft className="size-3.5" aria-hidden /></button>
-              <span className="min-w-[150px] px-1 text-center text-[12px] font-semibold text-ink">{label}</span>
-              <button type="button" aria-label={`Next ${view}`} onClick={() => navigate(1)} className="flex size-7 items-center justify-center rounded-lg text-ink-2 hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ArrowRight className="size-3.5" aria-hidden /></button>
+            <div className="flex min-h-11 w-full min-w-0 items-center gap-1 rounded-xl border border-line bg-surface-2/60 p-1 sm:w-auto">
+              <button type="button" aria-label={`Previous ${view}`} onClick={() => navigate(-1)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-ink-2 hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ArrowLeft className="size-3.5" aria-hidden /></button>
+              <span className="min-w-0 flex-1 px-1 text-center text-[12px] font-semibold text-ink sm:min-w-[150px]">{label}</span>
+              <button type="button" aria-label={`Next ${view}`} onClick={() => navigate(1)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-ink-2 hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ArrowRight className="size-3.5" aria-hidden /></button>
             </div>
             <Button variant="secondary" size="sm" className="h-9" onClick={() => { setDateKey(today); setSelectedKey(null); }}>Today</Button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {loading && <span role="status" className="inline-flex items-center gap-1.5 text-[12px] text-ink-2"><RefreshCw className="size-3.5 animate-spin" aria-hidden />Updating calendar</span>}
-            <div className="flex h-9 items-center rounded-xl border border-line bg-surface-2/60 p-1" role="group" aria-label="Calendar view">
-              {VIEWS.map((option) => <button key={option.key} type="button" aria-label={option.label} title={option.label} aria-pressed={view === option.key} onClick={() => { setView(option.key); setSelectedKey(null); }} className={cn("inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] font-medium", view === option.key ? "bg-surface text-primary-ink shadow-soft" : "text-ink-2 hover:text-ink")}><option.icon className="size-3.5" aria-hidden /><span className="hidden sm:inline">{option.label}</span></button>)}
+            <div className="grid w-full grid-cols-4 items-center rounded-xl border border-line bg-surface-2/60 p-1 sm:flex sm:w-auto" role="group" aria-label="Calendar view">
+              {VIEWS.map((option) => <button key={option.key} type="button" aria-label={option.label} title={option.label} aria-pressed={view === option.key} onClick={() => { setView(option.key); setSelectedKey(null); }} className={cn("inline-flex min-h-10 flex-col items-center justify-center gap-1 rounded-lg px-1 text-[12px] font-medium sm:min-h-8 sm:flex-row sm:px-2", view === option.key ? "bg-surface text-primary-ink shadow-soft" : "text-ink-2 hover:text-ink")}><option.icon className="size-3.5" aria-hidden /><span>{option.label}</span></button>)}
             </div>
           </div>
         </div>
 
-        {error && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/20 bg-danger-soft px-3.5 py-2.5 text-[12px] text-danger-ink" role="alert"><span className="inline-flex items-center gap-2"><AlertTriangle className="size-4 shrink-0" aria-hidden />{error}</span><Button size="sm" variant="secondary" onClick={retry}>Retry</Button></div>}
+        {error && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/20 bg-danger-soft px-3.5 py-2.5 text-[12px] text-danger-ink" role="alert"><span className="inline-flex items-center gap-2"><AlertTriangle className="size-4 shrink-0" aria-hidden />{error}</span>{error === WORK_VIEW_CHANGED ? <a href="/work/calendar" className="font-semibold underline">Reload calendar</a> : <Button size="sm" variant="secondary" onClick={retry}>Retry</Button>}</div>}
+        {loading && <div className="min-h-60 rounded-2xl border border-line bg-surface p-4" aria-hidden><div className="h-7 rounded-lg bg-surface-2" /><div className="mt-4 grid grid-cols-7 gap-2">{Array.from({ length: 21 }, (_, i) => <div key={i} className="h-12 rounded-lg bg-surface-2 motion-safe:animate-pulse" />)}</div></div>}
+        {!loading && !error && <>
         {data.jobsTruncated && <p className="rounded-xl border border-warning/25 bg-warning-soft/50 px-3.5 py-2.5 text-[12px] leading-relaxed text-warning-ink">More than 1,000 jobs match this period. The calendar shows the latest 1,000 matching records; use Week or Day to narrow the range.</p>}
 
         <div className={cn("flex flex-wrap items-center gap-2 rounded-xl border px-3.5 py-2.5", data.operatorEnabled ? "border-success/20 bg-success-soft/60" : "border-warning/30 bg-warning-soft/70")} role="status">
           <AlertTriangle className={cn("size-4 shrink-0", data.operatorEnabled ? "text-success-ink" : "text-warning-ink")} aria-hidden />
           <p className={cn("text-[12px] leading-relaxed", data.operatorEnabled ? "text-success-ink" : "text-warning-ink")}>
             <strong>{data.operatorEnabled ? "Operator switch on." : "Operator switch off."}</strong>{" "}
-            {data.operatorEnabled ? "Enabled schedules may create jobs after AI runtime readiness and safety checks; a calendar occurrence alone is never a job." : "Future occurrences are visible, but no schedule creates a job while the operator switch is off. New schedules save paused."}
+            {data.operatorEnabled ? "Enabled schedules still need to pass readiness and safety checks." : "Planned dates are visible. No scheduled work will start."}
           </p>
         </div>
 
@@ -417,7 +441,7 @@ export function WorkforceCalendar({
             {hasPartnerWork && <button type="button" aria-pressed={workSourceFilter === "growth_partner"} onClick={() => setWorkSourceFilter("growth_partner")} className={cn("inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium", workSourceFilter === "growth_partner" ? "border-primary/20 bg-primary-soft text-primary-ink" : "border-line bg-surface text-ink-2 hover:bg-surface-2")}><span className="flex size-5 items-center justify-center rounded-md bg-primary-soft text-[12px] font-bold text-primary-ink">GP</span>AI Growth Partner</button>}
             {hasPreviousProfileWork && <button type="button" aria-pressed={workSourceFilter === "previous_profiles"} onClick={() => setWorkSourceFilter("previous_profiles")} className={cn("h-8 shrink-0 rounded-full border px-3 text-[12px] font-medium", workSourceFilter === "previous_profiles" ? "border-primary/20 bg-primary-soft text-primary-ink" : "border-line bg-surface text-ink-2 hover:bg-surface-2")}>Previous profile activity</button>}
           </div>
-          <span className="text-[12px] text-ink-2">{items.length} item{items.length === 1 ? "" : "s"} · times use {data.timezone}</span>
+          <span className="text-[12px] text-ink-2" aria-live="polite">{items.length} item{items.length === 1 ? "" : "s"} in this period</span>
         </div>
 
         <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
@@ -428,13 +452,17 @@ export function WorkforceCalendar({
                 {visibleDays.map((day, index) => {
                   const dayItems = byDay.get(day) ?? [];
                   const outside = day.slice(0, 7) !== currentMonth;
-                  return <div key={day} role="group" aria-label={`${dateHeading(day)}${dayItems.length ? `, ${dayItems.length} item${dayItems.length === 1 ? "" : "s"}` : ""}`} className={cn("min-h-[104px] border-b border-r border-line p-1.5 sm:min-h-[118px] sm:p-2", index % 7 === 6 && "border-r-0", outside && "bg-surface-2/25", day === dateKey && "bg-primary-soft/30")}>
-                    <button type="button" onClick={() => { setDateKey(day); setSelectedKey(null); }} aria-current={day === today ? "date" : undefined} aria-pressed={day === dateKey} className={cn("flex size-6 items-center justify-center rounded-full text-[12px] font-medium", outside ? "text-ink-2" : "text-ink-2", day === today && "bg-primary-soft text-primary-ink", day === dateKey && day !== today && "ring-1 ring-primary/40")}>{formatCalendarDateKey(day, { day: "numeric" })}</button>
-                    <div className="mt-1.5 space-y-1">{dayItems.slice(0, 3).map((item) => <EventButton key={item.key} item={item} timeZone={data.timezone} selected={selectedKey === item.key} onClick={() => selectItem(item)} />)}{dayItems.length > 3 && <button type="button" onClick={() => { setDateKey(day); setView("day"); setSelectedKey(null); }} className="px-1 text-[12px] font-semibold text-primary hover:underline">+{dayItems.length - 3} more</button>}</div>
+                  return <div key={day} role="group" aria-label={`${dateHeading(day)}${dayItems.length ? `, ${dayItems.length} item${dayItems.length === 1 ? "" : "s"}` : ""}`} className={cn("min-h-[54px] min-w-0 border-b border-r border-line p-0.5 sm:min-h-[118px] sm:p-2", index % 7 === 6 && "border-r-0", outside && "bg-surface-2/25", day === dateKey && "bg-primary-soft/30")}>
+                    <button type="button" aria-label={`${dateHeading(day)}${dayItems.length ? `, ${dayItems.length} scheduled or recorded` : ""}`} onClick={() => { setDateKey(day); setSelectedKey(null); }} aria-current={day === today ? "date" : undefined} aria-pressed={day === dateKey} className={cn("flex min-h-11 w-full flex-col items-center justify-center gap-0.5 rounded-lg text-[12px] font-medium sm:min-h-7 sm:w-7", outside ? "text-muted" : "text-ink-2", day === today && "bg-primary-soft text-primary-ink", day === dateKey && day !== today && "ring-1 ring-primary/40")}>{formatCalendarDateKey(day, { day: "numeric" })}{dayItems.length > 0 && <span aria-hidden className="rounded-full bg-primary-soft px-1.5 text-[11px] font-semibold text-primary-ink sm:hidden">{dayItems.length}</span>}</button>
+                    <div className="mt-1.5 hidden space-y-1 sm:block">{dayItems.slice(0, 3).map((item) => <EventButton key={item.key} item={item} timeZone={data.timezone} selected={selectedKey === item.key} onClick={() => selectItem(item)} />)}{dayItems.length > 3 && <button type="button" onClick={() => { setDateKey(day); setView("day"); setSelectedKey(null); }} className="px-1 text-[12px] font-semibold text-primary hover:underline">+{dayItems.length - 3} more</button>}</div>
                   </div>;
                 })}
               </div>
-              <div className="flex flex-wrap gap-x-4 gap-y-2 border-t border-line px-4 py-3 text-[12px] text-ink-2"><span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-primary" />Scheduled occurrence · not a job</span><span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-success" />Recorded job result</span><span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-warning" />Needs attention</span></div>
+              {currentItems.length > 0 && <div className="space-y-2 border-t border-line px-3 py-3 sm:hidden">
+                <h2 className="text-[13px] font-semibold text-ink">{dateHeading(dateKey)}</h2>
+                {renderEventList(currentItems, true)}
+              </div>}
+              <div className="hidden flex-wrap gap-x-4 gap-y-2 border-t border-line px-4 py-3 text-[12px] text-ink-2 sm:flex"><span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-primary" />Scheduled occurrence · not a job</span><span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-success" />Recorded job result</span><span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-warning" />Needs attention</span></div>
             </section>}
 
             {view === "week" && <section aria-label={`${label} calendar`} className="overflow-x-auto rounded-2xl border border-line bg-surface shadow-soft"><div className="grid min-w-[800px] grid-cols-7">{visibleDays.map((day, index) => { const dayItems = byDay.get(day) ?? []; return <div key={day} className={cn("min-h-[360px] border-r border-line p-2", index === 6 && "border-r-0", day === dateKey && "bg-primary-soft/20")}><button type="button" onClick={() => { setDateKey(day); setView("day"); setSelectedKey(null); }} className="mb-2 block w-full rounded-lg p-1.5 text-left hover:bg-surface-2"><span className="block text-[12px] font-semibold uppercase tracking-wide text-ink-2">{formatCalendarDateKey(day, { weekday: "short" })}</span><span className={cn("mt-1 inline-flex size-7 items-center justify-center rounded-full text-[12px] font-semibold", day === today ? "bg-primary-soft text-primary-ink" : "text-ink")}>{formatCalendarDateKey(day, { day: "numeric" })}</span></button>{renderEventList(dayItems, true)}</div>; })}</div></section>}
@@ -444,8 +472,8 @@ export function WorkforceCalendar({
             {view === "agenda" && <section aria-label="Calendar agenda" className="overflow-hidden rounded-2xl border border-line bg-surface shadow-soft"><div className="border-b border-line px-4 py-3"><h2 className="text-[14px] font-semibold text-ink">Agenda</h2><p className="mt-0.5 text-[12px] text-ink-2">Items are grouped by their local date in {data.timezone}.</p></div><div className="divide-y divide-line">{visibleDays.map((day) => { const dayItems = byDay.get(day) ?? []; if (!dayItems.length) return null; return <div key={day} className="grid gap-2 px-4 py-3 sm:grid-cols-[140px_minmax(0,1fr)]"><div><p className="text-[12px] font-semibold text-ink">{dateHeading(day)}</p><p className="mt-0.5 text-[12px] text-ink-2">{dayItems.length} item{dayItems.length === 1 ? "" : "s"}</p></div>{renderEventList(dayItems, true)}</div>; })}{items.length === 0 && <div className="px-4 py-8"><EmptyState icon={<CalendarDays className="size-5" />} title="Nothing in this period" description="No recorded jobs or projected schedule occurrences match this calendar view." compact /></div>}</div></section>}
           </div>
 
-          <aside className="space-y-3">
-            {selectedOrDayItem ? <SelectedItem item={selectedOrDayItem} data={data} timeZone={data.timezone} canManageSchedules={canManageSchedules} scheduleBusy={scheduleBusy} referenceTime={referenceTime} onToggleSchedule={toggleSchedule} /> : <section className="rounded-2xl border border-line bg-surface p-4 shadow-soft"><p className="text-[12px] font-semibold uppercase tracking-[.12em] text-primary-ink">Selected day</p><h2 className="mt-1 text-[14px] font-semibold text-ink">{dateHeading(dateKey)}</h2><p className="mt-2 text-[12px] leading-relaxed text-ink-2">Nothing is recorded or scheduled for this date.</p>{canManageSchedules && <Link href="/work#scheduled-work" className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Create a schedule<ArrowRight className="size-3.5" aria-hidden /></Link>}</section>}
+          <aside className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
+            {selectedOrDayItem ? <SelectedItem item={selectedOrDayItem} data={data} timeZone={data.timezone} canManageSchedules={canManageSchedules} scheduleBusy={scheduleBusy} referenceTime={referenceTime} onToggleSchedule={toggleSchedule} /> : <section className="rounded-2xl border border-line bg-surface p-4 shadow-soft"><p className="text-[12px] font-semibold uppercase tracking-[.12em] text-primary-ink">Selected day</p><h2 className="mt-1 text-[14px] font-semibold text-ink">{dateHeading(dateKey)}</h2><p className="mt-2 text-[12px] leading-relaxed text-ink-2">Nothing is recorded or scheduled for this date.</p>{canManageSchedules && <Link prefetch={false} href="/work#scheduled-work" className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-primary-ink hover:bg-primary-soft/60">Create a schedule<ArrowRight className="size-3.5" aria-hidden /></Link>}</section>}
 
             <section className="rounded-2xl border border-line bg-surface p-4 shadow-soft" aria-labelledby="calendar-upcoming-heading">
               <div className="flex items-start justify-between gap-2"><div><h2 id="calendar-upcoming-heading" className="text-[14px] font-semibold text-ink">Work in this period</h2><p className="mt-0.5 text-[12px] text-ink-2">Projected occurrences and recorded jobs</p></div><span className="rounded-full bg-surface-2 px-2 py-1 text-[12px] font-medium text-ink-2">{data.timezone}</span></div>
@@ -454,9 +482,10 @@ export function WorkforceCalendar({
 
             {invalidSchedules.length > 0 && <section className="rounded-2xl border border-warning/25 bg-warning-soft/50 p-3.5" role="status"><p className="flex items-center gap-2 text-[12px] font-semibold text-warning-ink"><AlertTriangle className="size-3.5" aria-hidden />{invalidSchedules.length} schedule{invalidSchedules.length === 1 ? " has" : "s have"} a recurrence or time-zone issue</p><p className="mt-1 text-[12px] leading-relaxed text-warning-ink">Those schedules are omitted from projected calendar entries until their settings are corrected.</p></section>}
 
-            <p className="flex items-start gap-2 px-1 text-[12px] leading-relaxed text-ink-2"><ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden />Calendar entries do not prove that a job ran. Actual execution is linked to a persisted job with its own status and recorded results.</p>
+            <p className="flex items-start gap-2 px-1 text-[12px] leading-relaxed text-ink-2"><ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden />Only recorded jobs have results. Select a job to review its activity.</p>
           </aside>
         </div>
+        </>}
       </section>
     </div>
   );

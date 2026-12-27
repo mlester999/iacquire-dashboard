@@ -10,12 +10,15 @@ export default async function KnowledgePage() {
   const data = await getKnowledge(ctx);
   return (
     <KnowledgeCenter
+      key={`${ctx.org.orgId}:${ctx.user.id}`}
+      scope={{ workspaceId: ctx.org.orgId, viewerId: ctx.user.id }}
       sections={KNOWLEDGE_SECTIONS.map((s) => {
         const row = data.sections.find((r) => r.section === s.key);
         return {
           ...s,
           content: row?.content ?? "",
           version: row?.version ?? 0,
+          revision: row?.revision ?? row?.version ?? 0,
           updatedAt: row ? new Date(row.updated_at).toISOString() : null,
           appliedAt: row?.applied_at ? new Date(row.applied_at).toISOString() : null,
           held: row?.review_status === "pending_agency_review",

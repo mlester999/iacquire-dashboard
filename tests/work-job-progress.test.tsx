@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import * as React from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { WorkJobPanel, type WorkJob } from "@/components/work/job-progress";
+import { WorkViewContext } from "@/components/work/use-work-action";
 import { createFindingTaskAction } from "@/app/actions/work";
 
 vi.mock("@/app/actions/work", () => ({
@@ -23,6 +24,7 @@ beforeAll(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -66,6 +68,60 @@ function stubJob(value: WorkJob) {
 }
 
 describe("WorkJobPanel", () => {
+  it("resumes polling after retry and reports the new status without replaying the write", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const response = (item: WorkJob) => ({ ok: true, json: async () => ({ job: item }) });
+    const request = vi.fn()
+      .mockResolvedValueOnce(response(job({ status: "failed", statusLabel: "Failed", canCancel: false, canRetry: true })))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true, result: "queued" }) })
+      .mockResolvedValueOnce(response(job({ attempts: 2 })))
+      .mockResolvedValueOnce(response(job({ attempts: 2, status: "completed", statusLabel: "Completed", canCancel: false })));
+    vi.stubGlobal("fetch", request);
+    const onStatusChange = vi.fn();
+    const scope = { workspaceId: "workspace", viewerId: "viewer" };
+    await act(async () => {
+      render(<WorkViewContext.Provider value={scope}><WorkJobPanel jobId="job-1" onStatusChange={onStatusChange} /></WorkViewContext.Provider>);
+    });
+    const retry = screen.getByRole("button", { name: "Retry" });
+    await act(async () => { fireEvent.click(retry); fireEvent.click(retry); });
+    expect(screen.getByText("Working")).toBeTruthy();
+    expect(request.mock.calls[0][1].headers).toEqual({ "x-work-workspace": "workspace", "x-work-viewer": "viewer" });
+    expect(request.mock.calls[1][1]).toMatchObject({ method: "POST", headers: request.mock.calls[0][1].headers, body: JSON.stringify({ action: "retry" }) });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByText("Completed")).toBeTruthy();
+    expect(onStatusChange.mock.calls.map(([status]) => status)).toEqual(["failed", "running", "completed"]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it("removes the stale details and stops polling when the account has changed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ job: job() }) })
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ error: "private detail" }) });
+    vi.stubGlobal("fetch", request);
+    await act(async () => { render(<WorkJobPanel jobId="job-1" />); });
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByRole("alert").textContent).toContain("Your account or workspace changed");
+    expect(screen.queryByText(/private detail|Miami/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps proposed drafts distinct from completed CRM writes", async () => {
+    stubJob(job({ capability: "pipeline_followup_drafts", status: "completed", statusLabel: "Ready for review", canCancel: false, evidence: { v: 1, class: "proposed_change" } }));
+    render(<WorkJobPanel jobId="job-1" />);
+    expect(await screen.findByText("Ready for review")).toBeTruthy();
+    expect(screen.queryByText(/Saved with execution evidence|Work completed/)).toBeNull();
+    cleanup();
+    stubJob(job({ capability: "crm_lead_import", status: "completed", statusLabel: "Imported to CRM", canCancel: false, evidence: { v: 1, class: "approved_write" } }));
+    render(<WorkJobPanel jobId="job-1" />);
+    expect(await screen.findByText("The approved import was saved to the CRM.")).toBeTruthy();
+    expect(screen.queryByText(/Nothing was changed/)).toBeNull();
+  });
+
   it("shows recorded activity and its tooltip in the workspace time zone even when the browser differs", async () => {
     const recorded = job();
     stubJob({ ...recorded, events: recorded.events.slice(0, 1) });
@@ -332,7 +388,7 @@ describe("WorkJobPanel", () => {
       canCancel: true,
     }));
     render(<WorkJobPanel jobId="job-1" />);
-    expect(await screen.findByText(/Queued. The worker has not started this work yet./i)).toBeTruthy();
+    expect(await screen.findByText(/Queued. This job is waiting to start./i)).toBeTruthy();
     expect(screen.queryByText(/search queries/i)).toBeNull();
     expect(screen.queryByText(/source pages reviewed/i)).toBeNull();
   });
@@ -345,7 +401,7 @@ describe("WorkJobPanel", () => {
     }));
     render(<WorkJobPanel jobId="job-1" />);
     expect(await screen.findByText("Recovery pending")).toBeTruthy();
-    expect(screen.getByText(/waiting for recovery; no completion has been recorded/i)).toBeTruthy();
+    expect(screen.getByText(/Progress stopped updating. This job is waiting for recovery/i)).toBeTruthy();
     expect(screen.queryByText(/completion time is uncertain/i)).toBeNull();
     expect(screen.queryByText(/42m elapsed/)).toBeNull();
     expect(screen.queryByText("Working")).toBeNull();

@@ -68,8 +68,8 @@ describe("owner-reviewed company citations for directory leads", () => {
     form.set("companyEvidence", input.summary);
     form.set("firstPartyConfirmed", "yes");
     const [first, second] = await Promise.all([
-      addLeadCompanyEvidenceAction(leadId, { status: "idle" }, form),
-      addLeadCompanyEvidenceAction(leadId, { status: "idle" }, form),
+      addLeadCompanyEvidenceAction({ workspaceId: context.org.orgId, viewerId: context.user.id }, leadId, { status: "idle" }, form),
+      addLeadCompanyEvidenceAction({ workspaceId: context.org.orgId, viewerId: context.user.id }, leadId, { status: "idle" }, form),
     ]);
     expect([first.status, second.status].sort()).toEqual(["error", "success"]);
     expect(requireContext).toHaveBeenCalledWith("leads.review");
@@ -232,7 +232,7 @@ describe("workspace CSV lead intake", () => {
     const form = new FormData();
     form.set("leadList", new File([CSV], "test.csv", { type: "text/csv" }));
     form.set("authorized", "yes");
-    expect(await uploadLeadListAction(INITIAL, form)).toEqual({ status: "success", added: 2, duplicates: 2, disqualified: 1, repeated: false });
+    expect(await uploadLeadListAction({ workspaceId: context.org.orgId, viewerId: context.user.id }, INITIAL, form)).toEqual({ status: "success", added: 2, duplicates: 2, disqualified: 1, repeated: false });
     expect(requireContext).toHaveBeenCalledWith("leads.research");
     expect(revalidate).toHaveBeenCalledWith("/leads");
 
@@ -323,7 +323,7 @@ describe("workspace CSV lead intake", () => {
     const invalidUtf8 = new FormData();
     invalidUtf8.set("leadList", new File([Uint8Array.of(0xff, 0xff)], "test.csv"));
     invalidUtf8.set("authorized", "yes");
-    expect(await uploadLeadListAction(INITIAL, invalidUtf8)).toMatchObject({ status: "error", message: expect.stringContaining("UTF-8") });
+    expect(await uploadLeadListAction({ workspaceId: other.context.org.orgId, viewerId: other.context.user.id }, INITIAL, invalidUtf8)).toMatchObject({ status: "error", message: expect.stringContaining("UTF-8") });
     expect(await listResearchRequests(other.context)).toHaveLength(1);
   });
 

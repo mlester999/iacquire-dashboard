@@ -5,12 +5,13 @@ import WorkPage from "@/app/(portal)/work/page";
 import * as capabilities from "@/lib/workforce-capabilities";
 
 const mock = vi.hoisted(() => ({
-  context: vi.fn(), agents: vi.fn(), partner: vi.fn(), schedules: vi.fn(), triggers: vi.fn(),
+  context: vi.fn(), agents: vi.fn(), partner: vi.fn(), schedules: vi.fn(), triggers: vi.fn(), abilities: vi.fn(),
   reports: vi.fn(), monitoring: vi.fn(), refresh: vi.fn(), pause: vi.fn(),
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mock.refresh }) }));
 vi.mock("@/server/workforce/workspace-access", () => ({ requireWorkforceContext: mock.context }));
 vi.mock("@/server/workforce/service", () => ({ listAgents: mock.agents }));
+vi.mock("@/server/workforce/board-abilities", () => ({ boardAbilities: mock.abilities }));
 vi.mock("@/server/ai-growth-partner/service", () => ({ getGrowthPartnerControlState: mock.partner }));
 vi.mock("@/server/workforce/work-board", () => ({
   listWorkBoardJobs: async () => [],
@@ -46,6 +47,7 @@ const disabled = (name: string, role = "button") => screen.getByRole(role, { nam
 beforeEach(() => {
   mock.agents.mockResolvedValue([]);
   mock.partner.mockResolvedValue(partner);
+  mock.abilities.mockResolvedValue(new Map([["growth_partner", new Set(capabilities.CAPABILITY_KEYS)]]));
   mock.schedules.mockResolvedValue([schedule]);
   mock.triggers.mockResolvedValue([trigger]);
   mock.reports.mockResolvedValue([]);
@@ -59,6 +61,27 @@ afterEach(() => {
 });
 
 describe("Work Board availability", () => {
+  it("explains a missing CRM ability without disabling unrelated saved-data reviews", async () => {
+    mock.abilities.mockResolvedValue(new Map([["growth_partner", new Set(["lead_generation_review"])]]));
+    await showBoard();
+    const selector = screen.getByRole("combobox", { name: "Review to run" });
+    expect(disabled("Start review")).toBe(false);
+    fireEvent.change(selector, { target: { value: "crm_quality_review" } });
+    expect(disabled("Start review")).toBe(true);
+    expect(document.getElementById("work-review-help")?.textContent).toMatch(/review Allowed actions/i);
+    expect(disabled("Enable Appointment review schedule", "switch")).toBe(true);
+    fireEvent.change(selector, { target: { value: "lead_generation_review" } });
+    expect(disabled("Start review")).toBe(false);
+  });
+
+  it("keeps history visible and refuses a new review if Allowed actions cannot be read", async () => {
+    mock.abilities.mockRejectedValue(new Error("private database failure"));
+    await showBoard();
+    expect(disabled("Start review")).toBe(true);
+    expect(document.getElementById("work-review-help")?.textContent).toMatch(/could not be checked/);
+    expect(document.body.textContent).not.toContain("private database failure");
+  });
+
   it("respects a logical pause even with an online runtime and still lets a manager stop existing work", async () => {
     mock.partner.mockResolvedValue({ ...partner, status: "paused" });
     mock.schedules.mockResolvedValue([schedule, { ...schedule, id: "running", enabled: true }]);
@@ -70,7 +93,7 @@ describe("Work Board availability", () => {
     expect(disabled("Enable Appointment cancelled trigger", "switch")).toBe(true);
     expect(screen.getAllByText(/AI Growth Partner is paused/).length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole("switch", { name: "Pause Appointment review schedule" }));
-    expect(mock.pause).toHaveBeenCalledWith("running", false);
+    expect(mock.pause).toHaveBeenCalledWith("running", false, { workspaceId: "workspace", viewerId: "viewer" });
     await waitFor(() => expect(mock.refresh).toHaveBeenCalledOnce());
   });
 
