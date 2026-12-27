@@ -251,11 +251,20 @@ describe("the launch sweep for a Growth-Partner-only workspace", () => {
     await withSystem((db) => db.query("update organizations set onboarding_completed_at = now() where id = $1", [tenant.org.id]));
     await makeRuntimeReady(tenant.runtimeAgentId, tenant.org.id, tenant.owner.id);
 
+    const membership = { ...tenant.ownerCtx.org, onboardingCompletedAt: new Date().toISOString() };
+    const ctx = { ...tenant.ownerCtx, org: membership, memberships: [membership] };
+    // Generic runtime evidence alone does not prove the dedicated Partner profile is linked.
+    expect(itemOf((await getLaunchReadiness(ctx))!, "growth_partner.runtime").state).toBe("in_progress");
+    await withSystem((db) => db.query(
+      `update agent_instances set hermes_profile = $3, hermes_profile_config_version_id = active_config_version_id
+       where id = $1 and org_id = $2`,
+      [tenant.runtimeAgentId, tenant.org.id, `c-test-${tenant.org.id}`],
+    ));
+
     const result = await sweepLaunchVerification(tenant.org.id);
     expect(result.queued).toEqual([]);
     expect(await checkJobs(tenant.org.id)).toBe(0);
-    const membership = { ...tenant.ownerCtx.org, onboardingCompletedAt: new Date().toISOString() };
-    const readiness = await getLaunchReadiness({ ...tenant.ownerCtx, org: membership, memberships: [membership] });
+    const readiness = await getLaunchReadiness(ctx);
     expect(itemOf(readiness!, "growth_partner.runtime").state).toBe("done");
     await expectNoLegacyEmployeeRows(tenant.org.id);
   });

@@ -12,6 +12,7 @@ import { consumeRateLimit, RATE_LIMITS } from "@/server/security/rate-limit";
 import { assertWithinLimits, recordUsage, reserveUsage } from "@/server/usage";
 import { notifyOrgRoles } from "@/server/notifications";
 import { canChat, AGENT_BY_KEY, isAgentRoleKey, isWorkforceRoleKey, type AgentStatus, type WorkforceRoleKey, workforceRoleShortName } from "@/lib/agents";
+import { RUNTIME_ONLINE_STATUSES } from "@/lib/employee-runtime";
 import {
   getCapabilities,
   getRunStatus,
@@ -4119,11 +4120,11 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
              last_health_detail = 'The gateway did not allow a tool-free Partner reply. Verify no-tools support and check the connection again.'
            from agent_runs r where r.id = $1 and r.org_id = $2 and a.id = $3 and a.org_id = r.org_id
              and r.agent_instance_id = a.id and a.role_key = 'growth_partner' and a.enabled
-             and a.status in ('online', 'busy') and a.last_health_check_at <= r.started_at
+             and a.status = any($8::text[]) and a.last_health_check_at <= r.started_at
              and a.active_config_version_id = r.config_version_id and a.credential_id = $4
              and a.hermes_base_url = $5 and a.hermes_profile is not distinct from $6
              and a.tool_inventory_digest = $7`,
-          [r.runId, r.orgId, r.agentId, r.conn.credentialId, r.conn.baseUrl, r.conn.profile, r.conn.expectedToolInventoryDigest],
+          [r.runId, r.orgId, r.agentId, r.conn.credentialId, r.conn.baseUrl, r.conn.profile, r.conn.expectedToolInventoryDigest, [...RUNTIME_ONLINE_STATUSES]],
         );
         if (usageEventId) {
           // A different gateway replica may decline an otherwise valid reservation at POST.
@@ -4361,8 +4362,8 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
                 `select id from agent_instances where id = $1 and org_id = $2 and role_key = 'growth_partner'
                    and credential_id = $3 and active_config_version_id = $4 and tool_inventory_digest = $5
                    and hermes_base_url = $6 and hermes_profile is not distinct from $7
-                   and enabled and status in ('online', 'busy') and last_health_ok is true for no key update`,
-                [r.agentId, r.orgId, r.conn.credentialId, r.configVersionId, r.conn.expectedToolInventoryDigest, r.conn.baseUrl, r.conn.profile],
+                   and enabled and status = any($8::text[]) and last_health_ok is true for no key update`,
+                [r.agentId, r.orgId, r.conn.credentialId, r.configVersionId, r.conn.expectedToolInventoryDigest, r.conn.baseUrl, r.conn.profile, [...RUNTIME_ONLINE_STATUSES]],
               );
               if (!current.rows.length) throw new PartnerChatUnavailable("partner_changed");
             }

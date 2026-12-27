@@ -84,7 +84,7 @@ export function SetupCenter({ initial, firstName, timeZone, preview = false }: {
                     ? "We're preparing your AI Growth Partner, CRM, automations, and business integrations. Track progress and complete the few steps that need your attention."
                     : "We're preparing your AI runtime, CRM, automations, and business integrations. Track progress and complete the few steps that need your attention."}
             </p>
-            <p className="mt-2 text-[13px] leading-relaxed text-muted">{p.total > 0 && `${p.completed} of ${p.total} preparation steps are complete. `}This percentage tracks the iAcquire team’s work. Launch checks and final approval are separate.</p>
+            <p className="mt-2 text-[13px] leading-relaxed text-muted">{p.total > 0 && `${p.completed} of ${p.total} preparation steps are complete. `}{p.percent !== null && "This is not your launch readiness score. "}Launch checks and final approval are separate.</p>
 
             <dl className="mt-4 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
               <Chip label="Completed" value={p.counts.completed} tone="success" />

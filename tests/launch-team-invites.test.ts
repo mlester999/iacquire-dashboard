@@ -178,10 +178,16 @@ describe("send_team_invitations", () => {
     const approved = fresh("Approved");
     const c = await teamClient("Unapproved Roofing", approved);
     await markSubmitted(c.org.id);
+    expect((await withSystem((db) => readPendingAnswerChanges(db, c.org.id))).pending).toBe(false);
     // The client edits the team list after approving: the new list is not what was approved.
     const edited = fresh("Edited");
-    await withSystem((db) => db.query("update onboarding_answers set value = $2::jsonb, updated_at = now() + interval '1 minute' where org_id = $1 and question_id = 'd.team'", [c.org.id, JSON.stringify(edited)]));
-    expect((await withSystem((db) => readPendingAnswerChanges(db, c.org.id))).pending).toBe(true);
+    await withSystem(async (db) => {
+      // The answers trigger always stamps now(). Place the previous approval a minute earlier
+      // so the two events are distinct even on a runner that completes both in one millisecond.
+      await db.query("update onboarding_responses set submitted_at = now() - interval '1 minute' where org_id = $1", [c.org.id]);
+      await db.query("update onboarding_answers set value = $2::jsonb where org_id = $1 and question_id = 'd.team'", [c.org.id, JSON.stringify(edited)]);
+    });
+    expect(await withSystem((db) => readPendingAnswerChanges(db, c.org.id))).toMatchObject({ pending: true, editedIds: ["d.team"] });
     expect((await loadLaunchFacts(c.ctx))!.team).toBeUndefined();
     expect(await runLaunchIntent(c.ctx, "send_team_invitations")).toMatchObject({ ok: false });
     expect(await invitations(c.org.id)).toHaveLength(0);
