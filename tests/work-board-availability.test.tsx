@@ -132,6 +132,7 @@ describe("Work Board availability", () => {
   it("retains the assigned profile on existing work and refuses an unrecognized trigger", async () => {
     mock.partner.mockResolvedValue({ ...partner, status: "paused" });
     mock.agents.mockResolvedValue([{ role_key: "appointment_setter", display_name: "Appointments", enabled: true, status: "online", config_version: 1 }]);
+    mock.abilities.mockResolvedValue(new Map([["appointment_setter", new Set(["appointment_review"])]]));
     mock.schedules.mockResolvedValue([{ ...schedule, employeeRole: "appointment_setter" }]);
     mock.triggers.mockResolvedValue([{ ...trigger, employeeRole: "appointment_setter", eventType: "other.event" }]);
     await showBoard();
