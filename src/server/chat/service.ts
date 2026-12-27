@@ -4034,6 +4034,7 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
   const timeout = setTimeout(() => r.abort.abort(new Error("timeout")), env().HERMES_RUN_TIMEOUT_MS);
   const growthPartnerRun = r.agentRole === "growth_partner" && r.conn.orgKind === "client";
   let usageEventId = r.usageEventId;
+  let scopeRefused = false;
   let warnOnAcceptance: Awaited<ReturnType<typeof reserveUsage>>["warn"];
   let content = "";
   let lastPersist = Date.now();
@@ -4067,6 +4068,33 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
           opts.usage?.inputTokens ?? null, opts.usage?.outputTokens ?? null, opts.usage?.totalTokens ?? null, r.orgId, r.assistantMessageId,
         ],
       );
+      // A definitive refusal never consumed a model turn, even if Stop already won
+      // on this or another server. Keep the cancellation and settle the reservation.
+      let failureRecorded = false;
+      if (scopeRefused && !hermesRunId) {
+        // An old turn must not take a freshly checked or reconnected profile offline.
+        await db.query(
+          `update agent_instances a set status = 'offline', last_health_ok = false, last_health_check_at = now(),
+             last_health_detail = 'The gateway did not allow a tool-free Partner reply. Verify no-tools support and check the connection again.'
+           from agent_runs r where r.id = $1 and r.org_id = $2 and a.id = $3 and a.org_id = r.org_id
+             and r.agent_instance_id = a.id and a.role_key = 'growth_partner' and a.enabled
+             and a.status in ('online', 'busy') and a.last_health_check_at <= r.started_at
+             and a.active_config_version_id = r.config_version_id and a.credential_id = $4
+             and a.hermes_base_url = $5 and a.hermes_profile is not distinct from $6
+             and a.tool_inventory_digest = $7`,
+          [r.runId, r.orgId, r.agentId, r.conn.credentialId, r.conn.baseUrl, r.conn.profile, r.conn.expectedToolInventoryDigest],
+        );
+        if (usageEventId) {
+          // A different gateway replica may decline an otherwise valid reservation at POST.
+          const converted = await db.query(
+            `update usage_events set kind = 'agent_run_failed'
+             where id = $1 and org_id = $2 and agent_instance_id = $3 and user_id = $4 and kind = 'agent_message'
+               and input_tokens is null and output_tokens is null`,
+            [usageEventId, r.orgId, r.agentId, r.userId],
+          );
+          failureRecorded = converted.rowCount > 0;
+        }
+      }
       if (!updated.rowCount) {
         const { rows } = await db.query<{ status: string }>("select status from agent_runs where id = $1 and org_id = $2", [r.runId, r.orgId]);
         return rows[0]?.status === "cancelled" ? "cancelled" : "interrupted";
@@ -4111,31 +4139,7 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
           [usageEventId, opts.usage.inputTokens, opts.usage.outputTokens, r.orgId, r.agentId, r.userId],
         );
       }
-      if (growthPartnerRun && opts.errorCode === "partner_connection_required" && !hermesRunId) {
-        // An old turn must not take a freshly checked or reconnected profile offline.
-        await db.query(
-          `update agent_instances a set status = 'offline', last_health_ok = false, last_health_check_at = now(),
-             last_health_detail = 'The gateway did not allow a tool-free Partner reply. Verify no-tools support and check the connection again.'
-           from agent_runs r where r.id = $1 and r.org_id = $2 and a.id = $3 and a.org_id = r.org_id
-             and r.agent_instance_id = a.id and a.role_key = 'growth_partner' and a.enabled
-             and a.status in ('online', 'busy') and a.last_health_check_at <= r.started_at
-             and a.active_config_version_id = r.config_version_id and a.credential_id = $4
-             and a.hermes_base_url = $5 and a.hermes_profile is not distinct from $6
-             and a.tool_inventory_digest = $7`,
-          [r.runId, r.orgId, r.agentId, r.conn.credentialId, r.conn.baseUrl, r.conn.profile, r.conn.expectedToolInventoryDigest],
-        );
-        if (usageEventId) {
-          // A different gateway replica may decline an otherwise valid reservation at POST.
-          const converted = await db.query(
-            `update usage_events set kind = 'agent_run_failed'
-             where id = $1 and org_id = $2 and agent_instance_id = $3 and user_id = $4 and kind = 'agent_message'
-               and input_tokens is null and output_tokens is null`,
-            [usageEventId, r.orgId, r.agentId, r.userId],
-          );
-          if (converted.rowCount) return "saved";
-        }
-      }
-      if (status !== "completed" && status !== "cancelled") {
+      if (!failureRecorded && status !== "completed" && status !== "cancelled") {
         await recordUsage(db, { orgId: r.orgId, userId: r.userId, agentId: r.agentId, kind: "agent_run_failed" });
       }
       return "saved";
@@ -4351,6 +4355,8 @@ export async function executeRun(r: ExecuteRunInput): Promise<void> {
       startedRunId = started.runId;
       hermesRunId = startedRunId;
     } catch (err) {
+      scopeRefused = growthPartnerRun && err instanceof AgentRunNotReadyError
+        && err.reason === "tool_scope_unavailable" && err.scopeCheck === "unsupported";
       if (r.abort.signal.aborted) throw err;
       if (err instanceof PartnerChatUnavailable) {
         await finish("failed", { errorCode: err.reason });

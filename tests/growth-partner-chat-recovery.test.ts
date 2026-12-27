@@ -177,6 +177,40 @@ describe("First Partner connection", () => {
     expect(await countsForPartner()).toMatchObject({ agentMessages: before.agentMessages + 1, failedRuns: before.failedRuns + 1 });
   });
 
+  it.each(["local", "remote"])("keeps a %s Stop and restores the final reserved message on an explicit refusal", async (origin) => {
+    const before = await countsForPartner();
+    const admin = await createUser({ platformRole: "agency_super_admin" });
+    const original = globalThis.fetch;
+    if (origin === "remote") vi.spyOn(hub, "abortChannel").mockReturnValueOnce(false);
+    const pending = Promise.withResolvers<Response>();
+    let submitted = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === `${mock.url}/p/${PROFILE}/v1/runs` && init?.method === "POST") {
+        submitted = true;
+        return pending.promise;
+      }
+      return original(input, init);
+    });
+    const runId = await ask();
+    try {
+      await vi.waitFor(() => expect(submitted).toBe(true), { timeout: 6000 });
+      expect((await countsForPartner()).agentMessages).toBe(before.agentMessages + 1);
+      await stopChatRun(tenant.ownerCtx, runId);
+    } finally {
+      pending.resolve(Response.json({ error: { code: "run_tool_scope_unavailable" } }, { status: 409 }));
+    }
+    try {
+      expect(await read(runId)).toContain("event: cancelled");
+      expect(await stored(runId)).toMatchObject({ status: "cancelled", run_status: "cancelled" });
+      expect(await countsForPartner()).toMatchObject({ agentMessages: before.agentMessages, failedRuns: before.failedRuns + 1 });
+      expect((await getGrowthPartnerConversationPage(tenant.ownerCtx))?.conversation.sendBlocker).toBe("connection");
+    } finally {
+      vi.restoreAllMocks();
+      mock.setRunToolScopeNoTools(PROFILE, true);
+      expect(await runHealthCheck(tenant.runtimeAgentId, { userId: admin.id, kind: "agency" }, { skipSetupSync: true })).toMatchObject({ ok: true });
+    }
+  });
+
   it("does not override a newer healthy connection check with a stale replica refusal", async () => {
     const admin = await createUser({ platformRole: "agency_super_admin" });
     const original = globalThis.fetch;

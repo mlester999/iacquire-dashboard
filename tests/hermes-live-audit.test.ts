@@ -93,7 +93,11 @@ describe("Hermes runtime audit gate", () => {
       await connectHermesProfile({ agentId: tenant.runtimeAgentId, gatewayId, profile: PROFILE, apiKey: KEY, agencyUserId: admin.id });
       const start = isolated.requests.length;
       expect((await auditClientPartner(tenant.org.id)).runtimeProfileVerified).toBe(false);
-      await withSystem((db) => db.query("update hermes_gateways set provisioner_isolation_verified_at = now() where id = $1", [gatewayId]));
+      await withSystem((db) => db.query("update hermes_gateways set provisioner_isolation_verified_at = now(), profile_creation_status = 'unverified' where id = $1", [gatewayId]));
+      expect((await auditClientPartner(tenant.org.id)).runtimeProfileVerified).toBe(false);
+      await withSystem((db) => db.query("update hermes_gateways set profile_creation_status = 'restricted_service_verified', gateway_type = 'single_profile' where id = $1", [gatewayId]));
+      expect((await auditClientPartner(tenant.org.id)).runtimeProfileVerified).toBe(false);
+      await withSystem((db) => db.query("update hermes_gateways set gateway_type = 'multiplexed_profiles' where id = $1", [gatewayId]));
       expect((await auditClientPartner(crypto.randomUUID())).runtimeProfileVerified).toBe(false);
       expect(isolated.requests).toHaveLength(start);
       isolated.setRunToolScopeNoTools(PROFILE, true);

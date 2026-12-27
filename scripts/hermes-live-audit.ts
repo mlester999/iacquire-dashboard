@@ -217,8 +217,9 @@ export async function auditClientPartner(workspaceId: string) {
        join organizations o on o.id = p.org_id
        join hermes_gateways g on g.id = a.hermes_gateway_id
        where a.org_id = $1 and o.kind = 'client' and a.role_key = $2
-         and nullif(trim(a.hermes_profile), '') is not null and a.credential_id is not null
-         and g.status = 'connected' and g.provisioner_isolation_verified_at is not null
+         and a.hermes_profile like 'c-%' and a.credential_id is not null
+         and g.status = 'connected' and g.gateway_type = 'multiplexed_profiles'
+         and g.profile_creation_status = 'restricted_service_verified' and g.provisioner_isolation_verified_at is not null
          and rtrim(g.base_url,'/') = rtrim(a.hermes_base_url,'/')
          and not exists (
            select 1 from agent_instances other join organizations org on org.id = other.org_id
