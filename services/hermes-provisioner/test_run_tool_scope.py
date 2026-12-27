@@ -5,8 +5,12 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib.util
+import json
+import sys
 import unittest
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).parent
 OVERLAY = ROOT / "catalog-overlay-v0225"
@@ -30,9 +34,63 @@ class RunToolScopeTests(unittest.TestCase):
         self.assertEqual(scope.toolsets_for_scope(["memory", "web"], None), ["memory", "web"])
         self.assertEqual(scope.toolsets_for_scope(None, None), None)
 
-    def test_scope_is_refused_when_session_authority_owns_execution(self):
+    def test_only_the_patched_local_authority_can_claim_support(self):
         self.assertTrue(scope.no_tool_scope_supported(None))
         self.assertFalse(scope.no_tool_scope_supported(object()))
+        modules = {name: ModuleType(name) for name in (
+            "gateway", "gateway.session_authority", "gateway.platforms", "gateway.platforms.api_server_runs",
+            "gateway.run_turn", "gateway.session_api_turn", "gateway.session_ingress", "gateway.session_execution",
+        )}
+        class Authority:
+            runner = SimpleNamespace(_get_proxy_url=lambda: None)
+        modules["gateway.session_authority"].SessionAuthority = Authority
+        for key, module in modules.items():
+            module.IACQUIRE_QUEUE_SCOPE_V1 = True
+            if "." in key:
+                parent, attribute = key.rsplit(".", 1)
+                setattr(modules[parent], attribute, module)
+        with patch.dict(sys.modules, modules):
+            self.assertTrue(scope.no_tool_scope_supported(Authority()))
+            modules["gateway.session_ingress"].IACQUIRE_QUEUE_SCOPE_V1 = False
+            self.assertFalse(scope.no_tool_scope_supported(Authority()))
+            modules["gateway.session_ingress"].IACQUIRE_QUEUE_SCOPE_V1 = True
+            Authority.runner._get_proxy_url = lambda: "remote"
+            self.assertFalse(scope.no_tool_scope_supported(Authority()))
+
+    def test_recovered_admissions_are_isolated_from_prior_and_parallel_runs(self):
+        scoped = {"api_turn_v1": {"run_owner_scope": "owner", "iacquire_tool_scope": "no_tools"}}
+        unscoped = {"api_turn_v1": {"settings": {}}}
+
+        async def execute(payload):
+            restored = json.loads(json.dumps(payload))
+            with scope.scoped_run_tool_scope(scope.scope_for_admission(restored, True)):
+                await asyncio.sleep(0)
+                return await asyncio.to_thread(scope.toolsets_for_current_run, ["memory"])
+
+        async def check():
+            with scope.scoped_run_tool_scope("no_tools"):
+                self.assertEqual(await asyncio.gather(execute(unscoped), execute(scoped)), [["memory"], []])
+            self.assertEqual(await execute(scoped), [])
+            self.assertEqual(await execute(unscoped), ["memory"])
+            self.assertIsNone(scope.current_run_tool_scope())
+        asyncio.run(check())
+        for value in (False, None, "web", {}, ["no_tools"]):
+            with self.assertRaises(ValueError):
+                scope.scope_for_admission({"api_turn_v1": {"run_owner_scope": "owner", "iacquire_tool_scope": value}}, True)
+        with self.assertRaises(ValueError):
+            scope.scope_for_admission(scoped, False)
+        with self.assertRaises(ValueError):
+            scope.scope_for_admission({"api_turn_v1": {"iacquire_tool_scope": "no_tools"}}, True)
+
+    def test_fresh_scoped_agent_rejects_inline_dispatch_and_nonempty_catalogs(self):
+        clean = SimpleNamespace(tools=[], valid_tool_names=set())
+        with scope.scoped_run_tool_scope("no_tools"):
+            scope.guard_tool_free_agent(clean)
+            with self.assertRaises(RuntimeError):
+                clean._execute_tool_calls("memory", [])
+            for tools, names in ((["memory"], set()), ([], {"web"})):
+                with self.assertRaises(RuntimeError):
+                    scope.guard_tool_free_agent(SimpleNamespace(tools=tools, valid_tool_names=names))
 
     def test_scope_flows_into_the_long_lived_run_task_and_resets_afterward(self):
         async def read_scope():
@@ -53,8 +111,11 @@ class RunToolScopeTests(unittest.TestCase):
         ast.parse(model_tools)
         self.assertIn("parse_run_tool_scope(", api_server)
         self.assertIn('"run_tool_scope_no_tools"', api_server)
+        self.assertIn('"X-Hermes-Session-Key" in request.headers', api_server)
+        self.assertIn("guard_tool_free_agent(agent)", api_server)
         self.assertIn("toolsets_for_current_run(enabled_toolsets)", api_server)
-        self.assertIn("current_run_tool_scope()", model_tools)
+        definitions = model_tools.split("def get_tool_definitions(", 1)[1]
+        self.assertLess(definitions.index("current_run_tool_scope()"), definitions.index("_tool_defs_cache.get"))
         self.assertIn("Tool execution is disabled for this run.", model_tools)
 
 

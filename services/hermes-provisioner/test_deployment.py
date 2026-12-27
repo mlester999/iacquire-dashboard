@@ -20,14 +20,20 @@ CATALOG_OVERLAY_V0215_SHA256 = {
     "tools/mcp_tool.py": "144bed331c2e4f9577e8b82564a714b8bfdc9beb172e477568e8925b4c9a9c0a",
 }
 CATALOG_OVERLAY_V0225_SHA256 = {
-    "gateway/platforms/api_server.py": "8f687c01c32eccd5644ceec8f4ad7eaf6ec42de96cd3403b4d3cab6b92d32322",
-    "model_tools.py": "2e2bdc4d77a1f9a672ce1de79ae77929e5ea226370263bea9d949c01e233965d",
+    "gateway/platforms/api_server.py": "fe05d13ba9b11d73250372ef488d9bfbd5d4274d6d2f9f1a8b45b19e2e06c7bc",
+    "model_tools.py": "5aff58b62c5e3bb321a1dda64dc3581b89cb8366e4668bced6a34f6d7c9984a2",
     "gateway/platforms/api_server_tool_catalog.py": "53682d305a91b802055bf00dfeee615045f3668a17a57b2c6e5cffdc13798327",
-    "gateway/platforms/api_server_run_tool_scope.py": "c8e63b7b5d070b4e2438e2cebe788f8bf246dcaeff12e056e9eea4f4f7457855",
+    "gateway/platforms/api_server_run_tool_scope.py": "70f1aec63392f5b222314556e4c3452763669e9c0ed9072367b941d34db0af69",
+    "install_queue_scope.py": "edbfb5a2e0cc11bce1cf5d9b601cdf5cad28484ed7fe86e4b29db0b138c1d637",
 }
 CATALOG_OVERLAY_V0225_UPSTREAM_SHA256 = {
     "gateway/platforms/api_server.py": "71ac56c28683aa6b935a432b58e5bfe3753492363ef2cf9f8853b121d0e8214f",
     "model_tools.py": "da5b7db1b05de615658e56c4172426ed82099a093c5b586e48e65ef930b778c8",
+    "gateway/platforms/api_server_runs.py": "a9c3b02e51407ca30fc948753149984c0ec75dcc047763cf75a356c1baaba466",
+    "gateway/session_api_turn.py": "16e42f8daaa93d3d800cdbfd64a7df9424a02f0aa231e7e8409d80a511171d34",
+    "gateway/session_ingress.py": "e8b038cbaff9eaced033051b14cf6973395b16106c23c1af1034d281bae467b8",
+    "gateway/session_execution.py": "7c1e294795003b329cc9639fe27e9b8b8fdfbd9b1e3106fcfbd6c8e06f670a60",
+    "gateway/run_turn.py": "d26c177a4c0edcdd8f901d4b1b7db789c1aa534d72177645afdab32af5509b7d",
 }
 
 
@@ -315,6 +321,7 @@ class ClientRuntimeDeploymentTests(unittest.TestCase):
         self.assertIn('v26.12.1', dockerfile)
         self.assertIn("catalog-overlay-v0225", dockerfile)
         self.assertIn("verify_overlay.py", dockerfile)
+        self.assertIn("install_queue_scope.py /opt/hermes", dockerfile)
         self.assertIn("_handle_tools", dockerfile)
         self.assertIn("update_last_resolved", dockerfile)
         self.assertIn("test -x /opt/hermes/bin/hermes", dockerfile)

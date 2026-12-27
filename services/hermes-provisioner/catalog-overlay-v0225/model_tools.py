@@ -225,6 +225,9 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
     update_last_resolved=False lets read-only inventory callers avoid changing the
     process-global last-tool snapshot used by interactive CLI features.
     """
+    # Stop before probing or updating the profile's shared schema cache.
+    if current_run_tool_scope() == "no_tools":
+        return []
     def compute():
         return _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
                                          skip_tool_search_assembly=skip_tool_search_assembly,

@@ -11,6 +11,7 @@ RUN install -d -o 10000 -g 10000 -m 0711 /opt/data && \
     test "$(stat -c '%u:%g:%a' /opt/data)" = "10000:10000:711"
 COPY --chown=0:0 services/hermes-provisioner/catalog-overlay-v0225/ /opt/iacquire-hermes/catalog-overlay/
 RUN /opt/hermes/.venv/bin/python /opt/iacquire-hermes/catalog-overlay/verify_overlay.py /opt/hermes /opt/iacquire-hermes/catalog-overlay
+RUN /opt/hermes/.venv/bin/python -B /opt/iacquire-hermes/catalog-overlay/install_queue_scope.py /opt/hermes
 RUN test -x /opt/hermes/bin/hermes && test -x /opt/hermes/docker/entrypoint-dispatch.sh
 RUN set -eu; \
     cp /opt/iacquire-hermes/catalog-overlay/model_tools.py /opt/hermes/model_tools.py; \

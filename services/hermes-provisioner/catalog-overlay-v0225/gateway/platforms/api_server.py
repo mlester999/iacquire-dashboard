@@ -141,7 +141,7 @@ from gateway.platforms import api_server_room_dispatch as _room_dispatch
 from gateway.platforms import api_server_room_grants as _room_grants
 from gateway.platforms import api_server_runs as _api_runs
 from gateway.platforms.api_server_run_tool_scope import (
-    current_run_tool_scope, no_tool_scope_supported, parse_run_tool_scope,
+    current_run_tool_scope, guard_tool_free_agent, no_tool_scope_supported, parse_run_tool_scope,
     scoped_run_tool_scope, toolsets_for_current_run,
 )
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
@@ -2362,6 +2362,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             agent_kwargs["service_tier"] = request_service_tier
         agent = AIAgent(**agent_kwargs)
         if current_run_tool_scope() == "no_tools":
+            guard_tool_free_agent(agent)
             original_run_conversation = agent.run_conversation
 
             def _run_conversation_without_tools(*args, **kwargs):
@@ -4470,16 +4471,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _error_response(
                 "This gateway cannot safely apply a per-run tool scope to session-authority turns.",
                 409, code="run_tool_scope_unavailable")
-        if _api_runs._uses_room_run_auth(self, request) or any(
-            body.get(field) for field in (
+        if "X-Hermes-Session-Key" in request.headers or _api_runs._uses_room_run_auth(self, request) or any(
+            field in body for field in (
                 "session_id", "previous_response_id", "hosted_room_dispatch", "_room_execution_policy")
         ):
             return _error_response(
                 "A no-tools run cannot be routed through a room grant or a separate Hermes session.",
                 409, code="run_tool_scope_route_unsupported")
         with scoped_run_tool_scope(scope):
-            # api_server_runs creates the long-lived asyncio task before returning. ContextVars
-            # are captured by that task, then _create_agent applies the scope before model setup.
+            # Direct runs inherit this binding. A queued run also records the validated
+            # scope on its admission, so another worker can restore it after a restart.
             return await _api_runs._handle_runs(self, request, _api_server=sys.modules[__name__])
 
     def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
