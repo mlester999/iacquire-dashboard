@@ -437,6 +437,12 @@ describe("what kind of reply each message is", () => {
     expect(screen.getByText(/This AI profile couldn't finish the request/)).toBeInTheDocument();
   });
 
+  it("does not claim an empty stopped message was written by a model", () => {
+    renderChat({ initialConversation: saved([reply("stopped", "", { v: 1, class: "model_response" }, { status: "cancelled", run_id: "r1" })]) });
+    expect(chips()).toEqual([]);
+    expect(screen.getByText("Stopped before a reply was written.")).toBeInTheDocument();
+  });
+
   it("shows the chip from the ready event while the reply is still streaming, and keeps it when the reply finishes", async () => {
     const events = [
       { type: "ready", conversationId: "c3", userMessageId: "u3", assistantMessageId: "a3", runId: "r3", evidence: { v: 1, class: "model_response", records: { readAt: "2026-10-21T03:58:00.000Z", areas: [{ id: "work_board", state: "empty" }] } } },

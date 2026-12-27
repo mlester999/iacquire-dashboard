@@ -874,7 +874,9 @@ function AssistantBubble({
   onRegenerate: () => void;
 }) {
   const [copied, setCopied] = React.useState(false);
-  const thinking = streaming && !message.content;
+  const hasText = message.content.trim().length > 0;
+  const thinking = streaming && !hasText;
+  const evidence = !hasText && message.evidence?.class === "model_response" ? null : message.evidence;
   return (
     <div className="group flex items-start gap-3 sm:gap-3.5">
       {!thinking && <span className="mt-1 grid size-9 shrink-0 place-items-center rounded-xl border border-line bg-surface-2/70 shadow-[inset_0_1px_0_rgb(255_255_255/.7)]"><AgentAvatar role={meta} size="sm" /></span>}
@@ -903,7 +905,7 @@ function AssistantBubble({
           />
         ) : (
           <div className={cn("rounded-2xl border border-line/80 bg-surface px-4 py-3 text-ink shadow-[0_5px_20px_-17px_rgb(20_30_60/.3)] sm:px-5 sm:py-4", message.status === "failed" && "border-danger/25 bg-danger-soft/30 shadow-none")}>
-            {message.content ? <Markdown>{message.content}</Markdown> : message.status === "cancelled" ? <p className="text-[14px] italic text-muted">Stopped before a reply was written.</p> : null}
+            {hasText ? <Markdown>{message.content}</Markdown> : message.status === "cancelled" ? <p className="text-[14px] italic text-muted">Stopped before a reply was written.</p> : null}
             {streaming && message.content && <span className="ml-0.5 inline-block h-4 w-[2px] translate-y-0.5 animate-pulse bg-primary align-middle" aria-hidden />}
             {message.status === "failed" && (
               <div className={cn("flex items-start gap-2 text-[14px] text-danger-ink", message.content && "mt-3 border-t border-line pt-3")}>
@@ -914,10 +916,10 @@ function AssistantBubble({
           </div>
         )}
         {message.work_job_id && <WorkJobPanel jobId={message.work_job_id} className="mt-2" compact />}
-        {!thinking && message.status !== "failed" && message.evidence && <EvidenceChip evidence={message.evidence} timeZone={timeZone} className="mt-2" />}
+        {!thinking && message.status !== "failed" && evidence && <EvidenceChip evidence={evidence} timeZone={timeZone} className="mt-2" />}
         {!streaming && (
           <div className="mt-2 flex min-h-7 items-center gap-1 text-faint">
-            {message.content && (
+            {hasText && (
               <Tooltip content={copied ? "Copied" : "Copy"}>
                 <button
                   type="button"

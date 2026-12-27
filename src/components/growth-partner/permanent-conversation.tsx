@@ -106,7 +106,7 @@ function friendlyError(errorCode: string | null) {
     partner_paused: "The Partner was paused before it could start this reply.",
     partner_migration: "The Partner needs a profile review before it can answer this question.",
     partner_changed: "Your Partner connection changed. Review setup before trying again.",
-    partner_connection_required: "Your question is saved. Ask your workspace admin to check the Partner connection before retrying.",
+    partner_connection_required: "Your question is saved. Check the Partner connection before retrying.",
     partner_connection_unverified: "We couldn't verify your Partner connection. Your question is saved. Try again in a moment.",
     usage_limit: "Your workspace has reached its AI usage limit. Ask your workspace admin about capacity.",
     interrupted: "The response stopped before it finished. You can try again.",
@@ -149,6 +149,9 @@ function ConversationTimeline({
         const isUser = message.role === "user";
         const isNotice = message.role === "notice";
         const streaming = message.status === "streaming";
+        const hasText = message.content.trim().length > 0;
+        // The ready frame can describe a planned model turn that never reaches the model.
+        const evidence = !hasText && message.evidence?.class === "model_response" ? null : message.evidence;
         const retryCandidate = message.role === "assistant" && message.runId && message.canControlRun
           && message.errorCode !== "persistence_unconfirmed" && message.errorCode !== "tool_scope_violation"
           && (message.status === "failed" || message.status === "cancelled");
@@ -164,9 +167,10 @@ function ConversationTimeline({
                 {message.status !== "complete" && <Badge tone={message.status === "streaming" ? "primary" : "warning"}>{message.status === "streaming" ? "In progress" : message.status === "failed" ? "Interrupted" : message.status === "cancelled" ? "Stopped" : message.status}</Badge>}
               </header>
               <div className={isNotice ? "rounded-xl border border-line bg-surface-2 px-4 py-3 text-[13px] text-muted" : isUser ? "rounded-2xl rounded-tr-md border border-primary/15 bg-primary-soft/60 px-4 py-3 text-[14px] text-ink" : "rounded-2xl rounded-tl-md border border-line bg-surface px-4 py-3 text-[14px] text-ink shadow-soft"}>
-                {message.content && <Markdown className="[overflow-wrap:anywhere]">{message.content}</Markdown>}
-                {!message.content && !streaming && message.status === "complete" && <p>No message text was saved.</p>}
-                {streaming && (!message.content || message.activity || message.awaitingApproval) && (
+                {hasText && <Markdown className="[overflow-wrap:anywhere]">{message.content}</Markdown>}
+                {!hasText && message.status === "complete" && <p>No message text was saved.</p>}
+                {!hasText && message.status === "cancelled" && <p className="text-[13px] text-muted">No reply text was saved.</p>}
+                {streaming && (!hasText || message.activity || message.awaitingApproval) && (
                   <p className="flex flex-wrap items-center gap-2 text-[13px] text-muted [overflow-wrap:anywhere]">
                     <span aria-hidden className="size-2 shrink-0 rounded-full bg-primary motion-safe:animate-pulse" />
                     {message.awaitingApproval ? "Waiting for a decision." : message.activity || "Working on a response…"}
@@ -175,7 +179,7 @@ function ConversationTimeline({
                       : "An owner or admin can review this request.")}
                   </p>
                 )}
-                {message.evidence && <EvidenceChip evidence={message.evidence} timeZone={timeZone} className="mt-3" />}
+                {evidence && <EvidenceChip evidence={evidence} timeZone={timeZone} className="mt-3" />}
                 {message.workJobId && <div className="mt-3 text-[13px]"><Link href={`/work?job=${encodeURIComponent(message.workJobId)}`} prefetch={false} className="font-medium text-primary-ink underline underline-offset-2">{message.workJobRunning ? "View work in progress" : "View work"}</Link></div>}
                 {canViewApprovals && message.evidence?.ledger && <div className="mt-2 text-[13px]"><Link href="/approvals" prefetch={false} className="font-medium text-primary-ink underline underline-offset-2">Open ledger evidence</Link></div>}
                 {retryCandidate && message.retryable === false ? (

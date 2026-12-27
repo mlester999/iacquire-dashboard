@@ -102,6 +102,8 @@ try {
       await send.click();
       await button("Stop response").click();
       await page.getByText("Stopped", { exact: true }).waitFor();
+      const labels = page.locator('[data-evidence-class="model_response"]');
+      check("Only the two saved answers are attributed after Stop", await labels.count() === 2 && await page.getByText("No reply text was saved.").isVisible());
       await editor.fill("This stays a draft");
       await page.waitForFunction(() => !document.querySelector("#growth-partner-message")?.form?.querySelector("button[type=submit]")?.disabled);
       check("Stop on a separate server frees the composer", (await counts()).stops === 1 && (await counts()).sends === 3);
@@ -109,12 +111,14 @@ try {
       await editor.fill("Which appointment needs preparation?");
       await send.click();
       await page.getByText("Draft only.", { exact: true }).waitFor();
-      await page.getByText(/Your question is saved. Ask your workspace admin/).waitFor();
+      const rejected = page.getByText("Your question is saved. Check the Partner connection before retrying.", { exact: true });
+      await rejected.waitFor();
       await editor.fill("Save this draft while the connection is checked.");
       await editor.press("Enter");
       check("Rejected connection pauses every send", await send.isDisabled() && (await counts()).sends === 4);
       check("A short multiline draft stays readable", await editor.evaluate((field) => field.scrollHeight <= field.clientHeight + 1));
-      check("One inline explanation for the rejected turn", await page.getByText(/Your question is saved. Ask your workspace admin/).count() === 1);
+      check("One inline explanation for the rejected turn", await rejected.count() === 1);
+      check("The rejected turn has no model attribution", await labels.count() === 2);
       await screenshot("connection");
       const draft = await editor.inputValue();
       await editor.fill("Review the saved draft.\n".repeat(32));

@@ -64,7 +64,7 @@ window.fetch = async (input, init) => {
   const path = String(input);
   if (path === "/api/chat/runs/" + current?.runId + "/stop" && current && active && init?.method === "POST") {
     stops++;
-    Object.assign(current, { status: "cancelled", content: "Response stopped." });
+    Object.assign(current, { status: "cancelled", content: "" });
     // A second server can confirm Stop without closing the first stream.
     return Response.json({ ok: true });
   }
@@ -86,17 +86,18 @@ window.fetch = async (input, init) => {
   const answer: Message = {
     ...base, id: "reply-" + index, createdAt: new Date(Date.parse(base.createdAt) + 1).toISOString(),
     role: "assistant", status: "streaming", runId: "run-" + index, content: "", canControlRun: true,
+    evidence: { v: 1, class: "model_response" },
   };
   data.messages.push(user, answer);
   current = answer;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       active = controller;
-      emit({ type: "ready", userMessageId: user.id, assistantMessageId: answer.id, runId: answer.runId, conversationId });
+      emit({ type: "ready", userMessageId: user.id, assistantMessageId: answer.id, runId: answer.runId, conversationId, evidence: answer.evidence });
       if (connectionBlocked) {
         Object.assign(answer, { status: "failed", errorCode: "partner_connection_required", retryable: true });
         emit({ type: "error", code: "partner_connection_required", retryable: true,
-          message: "Your question is saved. Ask your workspace admin to check the Partner connection before retrying." });
+          message: "Your question is saved. Check the Partner connection before retrying." });
         controller.close();
         active = undefined;
         return;

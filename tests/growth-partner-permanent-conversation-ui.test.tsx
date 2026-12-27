@@ -580,6 +580,26 @@ describe("Growth Partner live progress and recovery", () => {
     expect(screen.getByRole("textbox", { name: "Message the AI Growth Partner" })).toHaveProperty("disabled", false);
   });
 
+  it.each(["failed", "cancelled", "complete"] as const)("does not attribute an empty %s reply to a model after reload", (status) => {
+    const blank = {
+      ...reply, status, content: " \n ", canControlRun: false,
+      evidence: { v: 1 as const, class: "model_response" as const },
+    };
+    const { container } = render(<PermanentGrowthPartnerConversation {...props} initial={{ ...empty, messages: [blank] }} />);
+    expect(container.querySelector('[data-evidence-class="model_response"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    if (status === "cancelled") expect(screen.getByText("No reply text was saved.")).toBeTruthy();
+    if (status === "complete") expect(screen.getByText("No message text was saved.")).toBeTruthy();
+    if (status === "failed") expect(screen.getByText(/The member who started it/)).toBeTruthy();
+  });
+
+  it("keeps attribution for a stopped reply that already contains model text", () => {
+    const partial = { ...reply, status: "cancelled" as const, evidence: { v: 1 as const, class: "model_response" as const } };
+    const { container } = render(<PermanentGrowthPartnerConversation {...props} initial={{ ...empty, messages: [partial] }} />);
+    expect(container.querySelector('[data-evidence-class="model_response"]')).toBeTruthy();
+    expect(screen.queryByText("No reply text was saved.")).toBeNull();
+  });
+
   it("keeps progress, approval, Unicode and evidence intact across split stream frames", async () => {
     const { fetchMock, sendFrame } = startStream();
     const { container } = render(<PermanentGrowthPartnerConversation {...props} initialInput="Give me an update" />);
@@ -587,7 +607,7 @@ describe("Growth Partner live progress and recovery", () => {
     sendFrame(ready);
     sendFrame({ type: "activity", label: "Checking your pipeline…" });
     expect(await screen.findByText("Checking your pipeline…")).toBeTruthy();
-    expect(container.querySelector('[data-evidence-class="model_response"]')).toBeTruthy();
+    expect(container.querySelector('[data-evidence-class="model_response"]')).toBeNull();
     sendFrame({ type: "approval", approvalId: "proposal", title: "Decision needed" });
     sendFrame({ type: "activity", label: "Waiting for your approval…" });
     expect((await screen.findByRole("link", { name: "Review approval" })).getAttribute("href")).toBe("/approvals");
@@ -597,6 +617,7 @@ describe("Growth Partner live progress and recovery", () => {
     sendFrame({ type: "snapshot", content: "Partial" });
     sendFrame({ type: "delta", text: " answer" });
     expect(await screen.findByText("Partial answer")).toBeTruthy();
+    expect(container.querySelector('[data-evidence-class="model_response"]')).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Review approval" })).toBeNull();
     sendFrame({ type: "done", content: "Final answer", evidence: { v: 1, class: "system_notice" } });
     expect(await screen.findByText("Final answer")).toBeTruthy();
@@ -628,7 +649,8 @@ describe("Growth Partner live progress and recovery", () => {
     sendFrame(ready);
     sendFrame({ type: "error", code: "partner_connection_required", message: "Connection needs review.", retryable: true });
     expect(await screen.findByText("Draft only.")).toBeTruthy();
-    expect(screen.getByText(/Your question is saved. Ask your workspace admin/)).toBeTruthy();
+    expect(screen.getByText(/Your question is saved. Check the Partner connection/)).toBeTruthy();
+    expect(screen.queryByText(/Written by AI/)).toBeNull();
     const input = screen.getByLabelText("Message the AI Growth Partner") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "A new draft" } });
     fireEvent.keyDown(input, { key: "Enter" });

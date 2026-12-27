@@ -3978,7 +3978,7 @@ export function friendlyChatFailure(errorCode: string, agentRole: WorkforceRoleK
       partner_paused: "Your AI Growth Partner is paused. You can still review saved messages.",
       partner_migration: "Review previous profiles in the Control Center before asking your Partner a new question.",
       partner_changed: "Your Partner connection changed. Review setup before trying again.",
-      partner_connection_required: "Your question is saved. Ask your workspace admin to check the Partner connection before retrying.",
+      partner_connection_required: "Your question is saved. Check the Partner connection before retrying.",
       partner_connection_unverified: "We couldn't verify your Partner connection. Your question is saved. Try again in a moment.",
       usage_limit: "Your workspace has reached its AI usage limit. Ask your workspace admin about capacity.",
       start_failed: "Your AI Growth Partner couldn't start working on this. Please try again.",
